@@ -599,13 +599,14 @@ class P2pReduce:
         #: ``cudaIpcOpenMemHandle`` 在本卡上按段基址映射，若从缓存段中间切出 ``flags``，
         #: 对端写 flag 会落进错误的权重内存。
         self._slot_bytes = 2 * self._buf_stride * 2  # bf16 = 2 bytes
-        self._flag_bytes = (self.world + 2) * 8      # int64 = 8 bytes
-        #: 解码单行（``rows == 1``）的四槽输出环：每层最多两次归约，四槽保证跨层 ``carry``
-        #: 在下一层 ``in_ln`` 消费前绝不被覆写，同时消除每层 ``torch.empty``。
+        self._flag_bytes = (self.world + 4) * 8      # int64 = 8 bytes（含两阶段块计数槽）
+        #: 解码单行（``rows == 1``）与小批（``rows <= 16``）的四槽输出环：每层最多两次归约，
+        #: 四槽保证跨层 ``carry`` 在下一层 ``in_ln`` 消费前绝不被覆写，消除每层 ``torch.empty``。
         self._out_ring = tuple(
             torch.empty((1, self.hidden), dtype=torch.bfloat16, device="cuda")
             for _ in range(4))
         self._out_ring_1d = tuple(t.view(-1) for t in self._out_ring)
+        self._out_rings: dict[int, tuple[torch.Tensor, ...]] = {}
         self._slot_ptr = [0] * self.world
         self._flag_ptr = [0] * self.world
         self._slot_ptr[self.rank] = self._shim.alloc(self._slot_bytes)
@@ -653,7 +654,7 @@ class P2pReduce:
             ``(blocks, threads)``。
         """
         threads = 256
-        if total <= 2048 * 4:
+        if total <= 2048 * 2:
             return 1, threads
         blocks = max(1, min(16, (total + threads * 8 - 1) // (threads * 8)))
         return blocks, threads
@@ -715,6 +716,14 @@ class P2pReduce:
         if rows == 1:
             slot_idx = self._round & 3
             out = self._out_ring_1d[slot_idx] if is_1d else self._out_ring[slot_idx]
+        elif rows <= 16:
+            ring = self._out_rings.get(rows)
+            if ring is None:
+                ring = tuple(
+                    torch.empty((rows, self.hidden), dtype=torch.bfloat16, device=src.device)
+                    for _ in range(4))
+                self._out_rings[rows] = ring
+            out = ring[self._round & 3]
         else:
             out = torch.empty_like(src)
         if _EP_TRACE and (self._round <= 4 or self._round % 40 in (0, 1)):
@@ -726,7 +735,7 @@ class P2pReduce:
             self._flag_ptr[0], self._flag_ptr[1], self._flag_ptr[2], self._flag_ptr[3],
             self._buf_stride, rows * self.hidden,
             self.rank, self._round, blocks, threads, self._get_stream() or 0)
-        if self._round % 200 == 0 or _EP_CHECK:
+        if self._round % 2000 == 0 or _EP_CHECK:
             ab = self.abort_round()
             if ab != 0:
                 raise RuntimeError(
@@ -734,6 +743,96 @@ class P2pReduce:
                     f"(abort published at round {ab}) "
                     f"on rank {self.rank}: a peer left the barrier")
         return out
+
+    def all_gather_bf16(self, local: torch.Tensor,
+                        out: torch.Tensor | None = None) -> torch.Tensor:
+        """把各 rank 的局部列分片 ``[rows, local_n]`` 拼回 ``[rows, 4 * local_n]``。
+
+        复用同一组 IPC 槽区与单调轮次，供 TP4 切分的 ``lm_head`` 在设备侧直接拼接词表
+        logits，主机全程不参与。
+
+        Args:
+            local: 本 rank 局部结果，bf16 ``[local_n]`` 或 ``[rows, local_n]``，CUDA。
+            out: 可选目的地，形状与最终拼接结果一致；提供时直接原地写入，省掉额外拷贝。
+
+        Returns:
+            拼接后的完整 bf16 张量。
+
+        Raises:
+            ValueError: dtype、维度或总元素数超出槽区容量。
+        """
+        if local.dtype != torch.bfloat16 or local.dim() not in (1, 2):
+            raise ValueError(
+                f"p2p all_gather_bf16 expects 1D/2D bf16, got {tuple(local.shape)} {local.dtype}")
+        is_1d = local.dim() == 1
+        rows = 1 if is_1d else int(local.shape[0])
+        local_n = int(local.shape[-1])
+        local_total = rows * local_n
+        if local_total <= 0 or local_total > self._max_elems:
+            raise ValueError(
+                f"p2p all_gather payload {rows}x{local_n}={local_total} exceeds "
+                f"slot capacity {self._max_elems}")
+        src = local if local.is_contiguous() else local.contiguous()
+        out_shape = (local_n * self.world,) if is_1d else (rows, local_n * self.world)
+        if out is None:
+            out = torch.empty(out_shape, dtype=torch.bfloat16, device=src.device)
+        elif tuple(out.shape) != out_shape or out.dtype != torch.bfloat16 or not out.is_contiguous():
+            raise ValueError(
+                f"p2p all_gather out mismatch: got {tuple(out.shape)} {out.dtype} "
+                f"(contiguous={out.is_contiguous()}), want {out_shape} bf16")
+        blocks, threads = self._grid(local_total)
+        self._round += 1
+        self._shim.allgather_bf16(
+            src.data_ptr(), out.data_ptr(),
+            self._slot_ptr[0], self._slot_ptr[1], self._slot_ptr[2], self._slot_ptr[3],
+            self._flag_ptr[0], self._flag_ptr[1], self._flag_ptr[2], self._flag_ptr[3],
+            self._buf_stride, rows, local_n,
+            self.rank, self._round, blocks, threads, self._get_stream() or 0)
+        if self._round % 2000 == 0 or _EP_CHECK:
+            ab = self.abort_round()
+            if ab != 0:
+                raise RuntimeError(
+                    f"p2p all_gather rendezvous aborted at round {self._round} "
+                    f"(abort published at round {ab}) "
+                    f"on rank {self.rank}: a peer left the barrier")
+        return out
+
+    def next_out(self, rows: int, is_1d: bool = False) -> tuple[int, torch.Tensor]:
+        """推进一轮并返回本轮使用的四槽输出环缓冲，供融合 C ABI 层驱动复用。
+
+        Args:
+            rows: 本次解码行数（``1..16``）。
+            is_1d: ``rows == 1`` 时是否返回一维 ``[hidden]`` 视图。
+
+        Returns:
+            ``(round, out_tensor)``。
+        """
+        self._round += 1
+        r = self._round
+        if rows == 1:
+            slot_idx = r & 3
+            out = self._out_ring_1d[slot_idx] if is_1d else self._out_ring[slot_idx]
+        else:
+            ring = self._out_rings.get(rows)
+            if ring is None:
+                ring = tuple(
+                    torch.empty((rows, self.hidden), dtype=torch.bfloat16, device="cuda")
+                    for _ in range(4))
+                self._out_rings[rows] = ring
+            out = ring[r & 3]
+        return r, out
+
+    def check_abort(self) -> None:
+        """按固定间隔抽检中止锁存，发现对端退出时立刻抛错。"""
+        last = getattr(self, "_last_abort_check", 0)
+        if self._round - last >= 2000 or _EP_CHECK:
+            self._last_abort_check = self._round
+            ab = self.abort_round()
+            if ab != 0:
+                raise RuntimeError(
+                    f"p2p rendezvous aborted at round {self._round} "
+                    f"(abort published at round {ab}) "
+                    f"on rank {self.rank}: a peer left the barrier")
 
     def abort_round(self) -> int:
         """读回本卡的中止锁存轮次（0 表示未中止）。"""
@@ -761,6 +860,7 @@ class P2pReduce:
         self._flag_ptr[self.rank] = 0
         self._out_ring = ()
         self._out_ring_1d = ()
+        self._out_rings.clear()
 
     def _dump_prof(self) -> None:
         """把内核环形探针一次读回，按「载荷写完 / flag 发出 / 等到齐」两段统计。

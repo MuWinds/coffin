@@ -340,15 +340,15 @@ class PagedKVCache:
             v: ``[nkv, hd]`` 的 int8 value 行。
             sv: ``[nkv]`` 的 fp32 value 反量化 scale。
         """
-        li = torch.full_like(slot, layer)
-        # 单槽位形状优先走一次启动的融合入口（``bops.kv_pool_store``，省掉这次
-        # ``full_like`` 与四次 ``index_put_``，每步 10 层共 50 次发射）；形状不合或扩展
-        # 缺失时 ``store`` 返回 False/None，照旧逐张量写回。
+        # 优先走一次启动的融合入口（``bops.kv_pool_store``，省掉 ``full_like`` 与四次
+        # ``index_put_``，每步 10 层共 50 次发射）；形状不合或扩展缺失时 ``store`` 返回
+        # False/None，照旧逐张量写回。
         store = _fused_store()
         if (store is not None
                 and store(k, v, sk, sv, slot, self.k, self.v, self.kscale, self.vscale,
                           layer, self.head_major)):
             return
+        li = torch.full_like(slot, layer)
         if self.head_major:
             self.k[li, :, slot] = k
             self.v[li, :, slot] = v
@@ -373,6 +373,11 @@ class PagedKVCache:
             v: ``[T, nkv, hd]`` 的 int8 value。
             sv: ``[T, nkv]`` 的 fp32 value scale。
         """
+        store = _fused_store()
+        if (store is not None
+                and store(k, v, sk, sv, slots, self.k, self.v, self.kscale, self.vscale,
+                          layer, self.head_major)):
+            return
         li = torch.full_like(slots, layer)
         if self.head_major:
             self.k[li, :, slots] = k
@@ -390,8 +395,8 @@ class PagedKVCache:
         """把某一层的一个 token 按 ``B`` 行各写到各自的 ``slots``（``[B]``）。
 
         :meth:`write_slot` 的批处理版本：``k``/``v`` 是 ``[B, nkv, hd]`` 的
-        int8，scale 是 ``[B, nkv]``，所以所有行用每个池张量一次带下标写入就够，
-        而不是 ``B`` 次独立启动。
+        int8，scale 是 ``[B, nkv]``，优先走多行融合入口一次写入，避免 ``full_like``
+        加四次 ``index_put_``。
 
         Args:
             layer: 在全注意力层里的下标。
@@ -401,6 +406,11 @@ class PagedKVCache:
             v: ``[B, nkv, hd]`` 的 int8 value。
             sv: ``[B, nkv]`` 的 fp32 value scale。
         """
+        store = _fused_store()
+        if (store is not None
+                and store(k, v, sk, sv, slots, self.k, self.v, self.kscale, self.vscale,
+                          layer, self.head_major)):
+            return
         li = torch.full_like(slots, layer)
         if self.head_major:
             self.k[li, :, slots] = k

@@ -177,9 +177,21 @@ occamy 1.0（MoE）共用 Qwen3.5 那一族的线格式，模板来源却不同�
 
 | `COFFIN_PARALLEL` | 切什么 | 生成期能不能并发多条请求 |
 | --- | --- | --- |
-| `tp`（默认） | 张量并行，每层跨卡归约 | 不能：每步都要 gloo 归约，集合顺序会被打断 |
+| `tp`（默认） | 张量并行，每层跨卡归约 | 能：归约走设备侧 P2P，gloo 只剩请求广播；P2P 没起来时自动退回串行 |
 | `pp` | 按层切分，段间走 UDP | 能 |
 | `ep` | 专家并行，每卡持全部层、只切专家 | 能（跨卡归约已搬到设备 P2P） |
+
+TP4 能并发的条件是：`COFFIN_TP_COLLECTIVE` 不是 `gloo`、world=4、启动自检通过
+（日志里 `[tp] p2p combine ready`）。自检失败会退回 CPU 归约，服务随之回到「一次生成
+独占广播循环」的老形态，`--max-num-seqs` 就只有 1 的效果。
+
+并发时四个 rank 的准入顺序由一条**提交门**保证：非 0 rank 的广播循环等这条请求真的
+进了本地调度器，才去收下一条广播。批组成因此在四张卡上一致；P2P 归约按轮次自旋等
+对端，某一端落后只是等，不会算错。
+
+TP 下的视觉塔是**每个 rank 完整一份**（不分片、视觉侧没有归约），所以产物里必须有
+`model.visual.*`：用 `tools/quant_disk.py --include-vision`。`--vision-int8` 与 TP
+互斥，加载器会直接拒绝。细节与验证方法见 `docs/TP4-BATCH-VISION.md`。
 
 现成脚本在 `tools/`，做的是同一件事：挑健康卡、错峰启动各 rank、等 socket、跑一组请求、收工。
 
@@ -217,7 +229,7 @@ bash tools/launch_occamy_pp.sh
 | `--no-prefix-cache` | 开 | 关掉分页基数缓存；agent 反复重发自己的对话时这是最贵的一项 |
 | `--block-size` | 64 | KV 块粒度 |
 | `--snapshots` / `--snapshot-interval` | 8 / 2048 | 循环态快照预算与间隔，快照点就是后续请求能复用的接点 |
-| `--max-num-seqs` | 1 | 大于 1 才有批解码步；请求仍排队，调度器最多准入这么多 |
+| `--max-num-seqs` | 1 | 大于 1 才有批解码步；请求仍排队，调度器最多准入这么多。TP4 上还要求 P2P 归约可用（见第 5 节） |
 | `--prefill-quantum` | 2048 | 一个请求每步最多预填充多少 token，防止长 prompt 堵住短 prompt |
 
 投机解码
@@ -237,7 +249,7 @@ bash tools/launch_occamy_pp.sh
 | `--image-min-pixels` | 65536 | 放大后的最小尺寸，一张图至少 64 token |
 | `--max-images` | 4 | 单请求图片数（四张 1 MP 已近 4k 图像 token） |
 | `--max-image-bytes` | 8 MiB | 单图解码字节上限 |
-| `--vision-int8` | 关 | 视觉塔二维权重压到 int8，按 GEMM 逐个解量化 |
+| `--vision-int8` | 关 | 视觉塔二维权重压到 int8，按 GEMM 逐个解量化；张量并行下不可用（视觉塔不分片） |
 
 后端与图
 

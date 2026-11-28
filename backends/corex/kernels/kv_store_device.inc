@@ -49,25 +49,27 @@ __global__ void kv_pool_store_kernel(int layer, const void* __restrict__ slot_in
                                      const int8_t* __restrict__ v,
                                      const float* __restrict__ ks,
                                      const float* __restrict__ vs,
-                                     int nslots, int head_major,
+                                     int nslots, int head_major, int hd,
                                      int8_t* __restrict__ kc, int8_t* __restrict__ vc,
                                      float* __restrict__ ksc, float* __restrict__ vsc) {
     const int h = (int)blockIdx.x;
-    const int hd = (int)blockDim.x;
-    const int slot = slot64 ? (int)reinterpret_cast<const long long*>(slot_in)[0]
-                            : reinterpret_cast<const int*>(slot_in)[0];
+    const int row = (int)blockIdx.y;
+    const int nkv = (int)gridDim.x;
+    const int slot = slot64 ? (int)reinterpret_cast<const long long*>(slot_in)[row]
+                            : reinterpret_cast<const int*>(slot_in)[row];
     const long long cell = head_major
-        ? (long long)((layer * gridDim.x + h) * nslots + slot)
-        : (long long)(((long long)layer * nslots + slot) * gridDim.x + h);
+        ? (long long)(((long long)layer * nkv + h) * nslots + slot)
+        : (long long)(((long long)layer * nslots + slot) * nkv + h);
     const long long dst = cell * hd;
-    const long long src = (long long)h * hd;
+    const long long src_h = (long long)row * nkv + h;
+    const long long src = src_h * hd;
     for (int i = (int)threadIdx.x; i < hd; i += (int)blockDim.x) {
         kc[dst + i] = k[src + i];
         vc[dst + i] = v[src + i];
     }
     if (threadIdx.x == 0) {
-        ksc[cell] = ks[h];
-        vsc[cell] = vs[h];
+        ksc[cell] = ks[src_h];
+        vsc[cell] = vs[src_h];
     }
 }
 

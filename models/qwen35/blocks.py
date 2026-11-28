@@ -21,6 +21,7 @@ from __future__ import annotations
 import torch
 
 from backends import ops as bops
+from int8_weights import QWeight, QWeightMoE
 from models.qwen35.batch import batch_proj, wide_proj
 from models.qwen35.full_attn import FullAttn
 from models.qwen35.linear_attn import LinearAttn
@@ -144,6 +145,200 @@ class Layer:
             self.mix = LinearAttn(sd, f"{p}.linear_attn", cfg, bench)
         else:
             self.mix = FullAttn(sd, f"{p}.self_attn", cfg, bench, max_seq, paged)
+        #: TP4 融合解码 C ABI 句柄及缓冲版本签名（缓冲重分配时自动重建）。
+        self._tp4_shim = None
+        self._tp4_stream = None
+        self._tp4_mix_handle = 0
+        self._tp4_mix_sig = None
+        self._tp4_moe_handle = 0
+        self._tp4_keep: list[torch.Tensor] = []
+        self._tp4_disabled = False
+
+    def _free_tp4(self) -> None:
+        """释放本层持有的 TP4 融合解码 C ABI 句柄。"""
+        shim = self._tp4_shim
+        if shim is not None:
+            if self._tp4_mix_handle:
+                shim.free(self._tp4_mix_handle)
+            if self._tp4_moe_handle:
+                shim.free(self._tp4_moe_handle)
+        self._tp4_mix_handle = 0
+        self._tp4_mix_sig = None
+        self._tp4_moe_handle = 0
+        self._tp4_keep = []
+
+    @staticmethod
+    def _extract_qweight(proj) -> QWeight | None:
+        """兼容 ``GEMV`` / ``GEMVGroup`` / ``RowParallelProjection``，提取底层 ``QWeight``。"""
+        inner = getattr(proj, "g", proj)
+        q = getattr(inner, "q", None)
+        if isinstance(q, QWeight):
+            return q
+        w = getattr(inner, "w", None)
+        return w if isinstance(w, QWeight) else None
+
+    def _pin_contig(self, t: torch.Tensor) -> torch.Tensor:
+        """返回连续张量；若新分配了副本则挂入 ``_tp4_keep`` 防止被 GC 导致悬空指针。"""
+        if t.is_contiguous():
+            return t
+        c = t.contiguous()
+        self._tp4_keep.append(c)
+        return c
+
+    def _ensure_tp4(self, cos_tbl: torch.Tensor | None = None,
+                    sin_tbl: torch.Tensor | None = None):
+        """按需构建本层的 TP4 融合解码 C ABI 句柄；不满足前提时返回 ``None``。"""
+        if self._tp4_disabled:
+            return None
+        mlp = self.mlp
+        if not isinstance(mlp, SparseMoE) or not mlp._is_tp:
+            self._tp4_disabled = True
+            return None
+        p2p = getattr(mlp.parallel, "_p2p", None)
+        if p2p is None:
+            self._tp4_disabled = True
+            return None
+        if self._tp4_shim is None:
+            try:
+                import backends.corex as _corex
+
+                self._tp4_shim = _corex._tp4_decode_ops()
+                self._tp4_stream = _corex._stream
+                self._tp4_unroll = int(_corex._GEMV_NK_UNROLL or 4)
+                self._tp4_width = int(_corex._GEMV_NK_WIDTH or 0)
+            except Exception:                                 # noqa: BLE001
+                self._tp4_disabled = True
+                return None
+
+        shim = self._tp4_shim
+        s0, s1, s2, s3 = p2p._slot_ptr
+        f0, f1, f2, f3 = p2p._flag_ptr
+
+        if self._tp4_moe_handle == 0:
+            sgu = self._extract_qweight(mlp.shared_gate_up)
+            sdn = self._extract_qweight(mlp.shared_down)
+            if (not isinstance(mlp.gate_up, QWeightMoE)
+                    or not isinstance(mlp.down, QWeightMoE)
+                    or sgu is None or sdn is None
+                    or mlp.router.w.dtype != torch.bfloat16
+                    or mlp.hidden % 128 != 0 or mlp.inter % 128 != 0):
+                self._tp4_disabled = True
+                return None
+            # 缓存设备侧连续 fp32 门权重与路由器权重，保证在句柄存活期内指针稳定。
+            if getattr(mlp, "_gate_w32_dev", None) is None:
+                mlp._gate_w32_dev = mlp._gate_w32.to(device=self.post_ln.g.device).contiguous()
+            router_w = self._pin_contig(mlp.router.w)
+            gu_nk = mlp.gate_up.nk_stack()
+            dn_nk = mlp.down.nk_stack()
+            self._tp4_keep.extend((gu_nk, dn_nk))
+            self._tp4_moe_handle = shim.moe_prepare(
+                self.post_ln.g.data_ptr(), router_w.data_ptr(),
+                sgu.wq.data_ptr(), sgu.scale.data_ptr(),
+                sdn.wq.data_ptr(), sdn.scale.data_ptr(),
+                mlp._gate_w32_dev.data_ptr(),
+                gu_nk.data_ptr(), mlp.gate_up.scale.data_ptr(),
+                dn_nk.data_ptr(), mlp.down.scale.data_ptr(),
+                s0, s1, s2, s3, f0, f1, f2, f3,
+                p2p._buf_stride, p2p.rank,
+                mlp.hidden, mlp.num_experts, mlp.top_k,
+                mlp.inter, sdn.k, 1e-6, self._tp4_unroll, self._tp4_width,
+            )
+
+        mix = self.mix
+        if isinstance(mix, LinearAttn):
+            sig = (mix.conv_state.data_ptr(), mix.state.data_ptr())
+            if self._tp4_mix_handle == 0 or self._tp4_mix_sig != sig:
+                if self._tp4_mix_handle:
+                    shim.free(self._tp4_mix_handle)
+                    self._tp4_mix_handle = 0
+                qkv = self._extract_qweight(mix.qkvzb_a)
+                op = self._extract_qweight(mix.out_proj)
+                if qkv is None or op is None:
+                    self._tp4_disabled = True
+                    return None
+                conv_w = self._pin_contig(mix.conv_w)
+                neg_expA = self._pin_contig(mix.neg_expA)
+                dt_bias = self._pin_contig(mix.dt_bias)
+                self._tp4_mix_handle = shim.lin_prepare(
+                    self.in_ln.g.data_ptr(),
+                    qkv.wq.data_ptr(), qkv.scale.data_ptr(),
+                    conv_w.data_ptr(), neg_expA.data_ptr(), dt_bias.data_ptr(),
+                    mix.norm.w.data_ptr(),
+                    op.wq.data_ptr(), op.scale.data_ptr(),
+                    mix.conv_state.data_ptr(), mix.state.data_ptr(),
+                    s0, s1, s2, s3, f0, f1, f2, f3,
+                    p2p._buf_stride, p2p.rank,
+                    mlp.hidden, mix.num_k, mix.num_v, mix.dk, mix.dv,
+                    float(mix.qscale), 1e-6, self._tp4_unroll, self._tp4_width,
+                )
+                self._tp4_mix_sig = sig
+        else:
+            pool = mix.pool
+            if pool is None or cos_tbl is None or sin_tbl is None:
+                return None
+            sig = (pool.k.data_ptr(), pool.pos2slot.data_ptr(),
+                   mix.part_acc.data_ptr(), mix.part_ml.data_ptr(),
+                   cos_tbl.data_ptr(), sin_tbl.data_ptr())
+            if self._tp4_mix_handle == 0 or self._tp4_mix_sig != sig:
+                if self._tp4_mix_handle:
+                    shim.free(self._tp4_mix_handle)
+                    self._tp4_mix_handle = 0
+                qkv = self._extract_qweight(mix.qkv)
+                op = self._extract_qweight(mix.o_proj)
+                if qkv is None or op is None:
+                    self._tp4_disabled = True
+                    return None
+                self._tp4_mix_handle = shim.full_prepare(
+                    self.in_ln.g.data_ptr(),
+                    qkv.wq.data_ptr(), qkv.scale.data_ptr(),
+                    mix.q_norm.g.data_ptr(), mix.k_norm.g.data_ptr(),
+                    cos_tbl.data_ptr(), sin_tbl.data_ptr(),
+                    op.wq.data_ptr(), op.scale.data_ptr(),
+                    pool.k.data_ptr(), pool.v.data_ptr(),
+                    pool.kscale.data_ptr(), pool.vscale.data_ptr(),
+                    pool.pos2slot.data_ptr(),
+                    mix.part_acc.data_ptr(), mix.part_ml.data_ptr(),
+                    s0, s1, s2, s3, f0, f1, f2, f3,
+                    p2p._buf_stride, p2p.rank,
+                    mlp.hidden, mix.nh, mix.nkv, mix.hd, mix.rot,
+                    mix.pidx, mix.max_seq, pool.num_slots,
+                    1 if pool.head_major else 0, int(mix.part_acc.shape[-2]),
+                    float(mix.scale), 1e-6, self._tp4_unroll, self._tp4_width,
+                )
+                self._tp4_mix_sig = sig
+        return shim, p2p, self._tp4_stream() or 0
+
+    def _run_tp4_decode(self, x: torch.Tensor, carry: torch.Tensor | None,
+                        rows: int, is_1d: bool, row_off: int,
+                        cos_tbl: torch.Tensor | None, sin_tbl: torch.Tensor | None,
+                        pos: torch.Tensor | None, ctx_lens: torch.Tensor | None,
+                        rope_delta: torch.Tensor | None, map_rows: int):
+        """单层 TP4 融合解码：2 次 ctypes 调用走完本层 mixer + MoE + 2 次 P2P。"""
+        if rows < 1 or rows > 8 or not x.is_cuda or x.dtype != torch.bfloat16:
+            return None
+        ready = self._ensure_tp4(cos_tbl, sin_tbl)
+        if ready is None:
+            return None
+        shim, p2p, stream = ready
+        x_ptr = x.data_ptr()
+        c_ptr = 0 if carry is None else carry.data_ptr()
+        r1, h_out = p2p.next_out(rows, is_1d)
+        if self.type == "linear_attention":
+            shim.lin_run(self._tp4_mix_handle, x_ptr, c_ptr, h_out.data_ptr(),
+                         rows, row_off, r1, stream)
+        else:
+            shim.full_run(
+                self._tp4_mix_handle, x_ptr, c_ptr, h_out.data_ptr(),
+                pos.data_ptr(),
+                0 if ctx_lens is None else ctx_lens.data_ptr(),
+                0 if rope_delta is None else rope_delta.data_ptr(),
+                rows, row_off, map_rows, r1, stream,
+            )
+        r2, mlp_out = p2p.next_out(rows, is_1d)
+        shim.moe_run(self._tp4_moe_handle, x_ptr, h_out.data_ptr(), mlp_out.data_ptr(),
+                     rows, r2, stream)
+        p2p.check_abort()
+        return x, mlp_out
 
     def _add_then_norm(self, ln: RMSNorm, x: torch.Tensor, add: torch.Tensor,
                        out: torch.Tensor) -> torch.Tensor:
@@ -208,6 +403,14 @@ class Layer:
         Returns:
             ``(x, mlp 输出)``：残差流与本层 MLP 的结果，后者留给下一层累加。
         """
+        # TP4 解码整层融合快路径：2 次 ctypes 走完 in_ln + mixer + P2P + post_ln + MoE + P2P，
+        # 彻底消除逐算子 Python 派发与四卡间派发抖动。
+        fused = self._run_tp4_decode(
+            x, carry, 1, x.dim() == 1, self.mix.prefill_row,
+            ctx[1], ctx[2], ctx[0], None, ctx[4] if len(ctx) > 4 else None, 0,
+        )
+        if fused is not None:
+            return fused
         normed = (self.in_ln(x) if carry is None
                   else self._add_then_norm(self.in_ln, x, carry, carry))
         h = self.mix(normed, *ctx)
@@ -389,6 +592,14 @@ class Layer:
         Returns:
             ``(x, mlp 输出)``，后者留给下一层累加。
         """
+        if verify_slot is None and len(ctx) >= 4 and ctx[3] is not None:
+            fused = self._run_tp4_decode(
+                x, carry, int(x.shape[0]), False, 0,
+                ctx[0], ctx[1], positions, ctx[3],
+                ctx[4] if len(ctx) > 4 else None, 1,
+            )
+            if fused is not None:
+                return fused
         normed = (self.in_ln(x) if carry is None
                   else self._add_then_norm(self.in_ln, x, carry, carry))
         if self.type == "linear_attention":

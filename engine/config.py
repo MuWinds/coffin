@@ -15,6 +15,7 @@ Constraints:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 
@@ -37,7 +38,11 @@ class EngineConfig:
     #: 这就是 KV 池放得下和放不下的区别。
     quant: bool = True
     #: 全注意力层从共享的分页 int8 池里取 KV。
-    prefix_cache: bool = True
+    #:
+    #: 环境变量 ``COFFIN_NO_PREFIX_CACHE=1`` 可以把它关掉：关掉只停掉基数树对
+    #: 已缓存前缀的复用（分页块池照旧），用来分辨「第二次发同一个长前缀就出
+    #: 乱码」到底是不是快照复原的问题。
+    prefix_cache: bool = not os.environ.get("COFFIN_NO_PREFIX_CACHE")
     #: 每个 KV 块的 token 数。要让 ``max_seq`` 能按它整除，基数树才落得在块边界
     #: 上；64 是快照间隔的下限。
     block_size: int = 64

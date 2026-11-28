@@ -29,6 +29,43 @@ import torch.distributed as dist
 
 from int8_weights import QWeight, QWeightMoE
 
+#: 不参与 W8A8 的两个张量：输入嵌入与独立输出头。它们承载的是整个词表上的分布，
+#: 一行/一列的误差会被每一步采样放大；实测量化之后生成会在 100 token 上下塌成
+#: 重复（「西湖、西湖、西湖」、harness 长 prompt 整段 "The The The…"）。enginex
+#: 那套基线这两个张量一直是 bf16，这里对齐它：其余投影照旧走 int8。
+_DENSE_HEAD_KEYS = ("model.language_model.embed_tokens.weight", "lm_head.weight")
+
+#: 反量化时的行块大小。8192 行 x 2560 宽的 fp32 临时量约 84 MB，整矩阵一次反量化
+#: 则要 2.5 GB——在每张 32 GB 的卡上同时装四个 rank 时这个峰值不能忽略。
+_DENSIFY_ROWS = 8192
+
+
+def _densify(value, rows: int = _DENSIFY_ROWS):
+    """把 int8 ``QWeight`` 按逐输出行的 scale 还原成 bf16；稠密张量原样返回。
+
+    Args:
+        value: ``QWeight``，或已经是稠密的张量。
+        rows: 每次反量化的行数，只影响临时量峰值，不影响结果。
+
+    Returns:
+        与本 rank 分片同形的 bf16 张量。
+    """
+    if not isinstance(value, QWeight):
+        return value
+    n, k = value.n, value.k
+    out = torch.empty((n, k), dtype=torch.bfloat16, device=value.wq.device)
+    for i in range(0, n, rows):
+        j = min(i + rows, n)
+        out[i:j] = (value.wq[i:j].float() * value.scale[i:j, None]).to(torch.bfloat16)
+    return out
+
+
+#: 一次 P2P 归约最多带多少行。``0`` 表示不切片（原行为：整个 ``[C, hidden]`` 一次
+#: 送进内核，大载荷自动走两阶段 RS+AG）。预填充的大 M 需要按行切片时用
+#: ``COFFIN_TP_REDUCE_TILE`` 打开，切到 16 行以下就总是落在只有解码用过的那条
+#: 单阶段路径上。
+_REDUCE_TILE = int(os.environ.get("COFFIN_TP_REDUCE_TILE", "0") or 0)
+
 
 class ParallelContext:
     """一个 rank 的主机通信上下文，进程组由启动器创建。"""
@@ -137,15 +174,15 @@ class ParallelContext:
 
             for _fn in (_corex._gemm_ops, _corex._w8a8_ops, _corex._gemv_ops,
                         _corex._norm_ops, _corex._conv_ops, _corex._attn_ops,
-                        _corex._solve_ops, _corex._moe_ops):
+                        _corex._solve_ops, _corex._moe_ops, _corex._tp4_decode_ops):
                 _fn()
             dist.barrier()
 
             from models.qwen35.ep import P2pReduce
 
             p2p = P2pReduce(self.rank, self.world_size, max_rows, int(hidden))
-            # 启动自检：同时验单块（decode）与多块（prefill）两轮归约，并把双缓冲
-            # 奇偶半区都预热一遍；任一卡拓扑不通或结果不对立刻暴露在装载期。
+            # 启动自检：同时验单块（decode）、两阶段 RS+AG（prefill）与列拼接 All-Gather
+            # （切分 lm_head），并把双缓冲奇偶半区预热一遍；任一卡异常立刻暴露在装载期。
             probe_val = float(self.rank + 1)
             expect = float(self.world_size * (self.world_size + 1) // 2)
             p1 = torch.full((1, int(hidden)), probe_val, dtype=torch.bfloat16, device="cuda")
@@ -153,14 +190,22 @@ class ParallelContext:
             p2 = torch.full((min(64, max_rows), int(hidden)), probe_val,
                             dtype=torch.bfloat16, device="cuda")
             o2 = p2p.all_reduce_sum(p2)
+            ag_in = torch.full((2, 1024), probe_val, dtype=torch.bfloat16, device="cuda")
+            ag_out = p2p.all_gather_bf16(ag_in)
             torch.cuda.synchronize()
             ab = p2p.abort_round()
             err1 = float((o1.float() - expect).abs().max())
             err2 = float((o2.float() - expect).abs().max())
-            if ab != 0 or err1 > 1e-2 or err2 > 1e-2:
+            ag_expect = torch.cat([
+                torch.full((2, 1024), float(r + 1), dtype=torch.float32, device="cuda")
+                for r in range(self.world_size)
+            ], dim=-1)
+            err3 = float((ag_out.float() - ag_expect).abs().max())
+            if ab != 0 or err1 > 1e-2 or err2 > 1e-2 or err3 > 1e-2:
                 p2p.close()
                 raise RuntimeError(
-                    f"p2p startup self-test failed (abort={ab} err1={err1:.3e} err2={err2:.3e})")
+                    f"p2p startup self-test failed (abort={ab} err1={err1:.3e} "
+                    f"err2={err2:.3e} err3={err3:.3e})")
             dist.barrier()
             self._p2p = p2p
         except Exception as exc:                              # noqa: BLE001
@@ -193,9 +238,54 @@ class ParallelContext:
             rows = 1 if tensor.dim() == 1 else int(tensor.shape[0])
             if rows <= p2p.rows:
                 self.sum_calls += 1
+                if _REDUCE_TILE > 0 and rows > _REDUCE_TILE:
+                    # 预填充的大 M 分片归约：P2P 内核在大载荷上走两阶段 RS+AG，而这条
+                    # 路径只有解码那样的小 M 被反复验过。按行切片之后每次调用都落在
+                    # 「小载荷单阶段」的成熟路径上，代价是多几次发射。
+                    add_c = None if add is None else (
+                        add if add.is_contiguous() else add.reshape(tensor.shape).contiguous())
+                    out = torch.empty_like(tensor)
+                    for r0 in range(0, rows, _REDUCE_TILE):
+                        r1 = min(r0 + _REDUCE_TILE, rows)
+                        out[r0:r1] = p2p.all_reduce_sum(
+                            tensor[r0:r1].contiguous(),
+                            add=None if add_c is None else add_c[r0:r1])
+                    return out
                 return p2p.all_reduce_sum(tensor, add=add)
         src = tensor if add is None else (tensor + add.reshape(tensor.shape))
         return self.reduce(src.float()).to(tensor.dtype)
+
+    def all_gather_vocab(self, local: torch.Tensor,
+                         out: torch.Tensor | None = None) -> torch.Tensor:
+        """把各 rank 局部词表 logits 沿最后一维拼回完整词表，优先走设备侧 P2P。
+
+        Args:
+            local: 本 rank 的局部 logits，``[vocab // world]`` 或 ``[rows, vocab // world]``。
+            out: 可选目的地；非空时原地写入，避免额外一次全词表拷贝。
+
+        Returns:
+            完整词表 logits，形状 ``[..., vocab]``，与 ``local`` 同设备、同 dtype。
+        """
+        p2p = self._p2p
+        if p2p is not None and local.is_cuda and local.dtype == torch.bfloat16:
+            rows = 1 if local.dim() == 1 else int(local.shape[0])
+            if rows * int(local.shape[-1]) <= p2p._max_elems:
+                self.sum_calls += 1
+                return p2p.all_gather_bf16(local, out=out)
+        # 无设备侧 P2P 时走 CPU Gloo；Gloo 不认 bf16，借 int16 视图按原位宽无损透传。
+        src = local.contiguous()
+        is_bf16 = src.dtype == torch.bfloat16
+        host = src.view(torch.int16).cpu() if is_bf16 else src.cpu()
+        parts = [torch.empty_like(host) for _ in range(self.world_size)]
+        dist.all_gather(parts, host)
+        merged = torch.cat(parts, dim=-1)
+        if is_bf16:
+            merged = merged.view(torch.bfloat16)
+        self.sum_calls += 1
+        if out is not None:
+            out.copy_(merged)
+            return out
+        return merged.to(local.device)
 
     def reduce(self, tensor: torch.Tensor, *, maximum: bool = False) -> torch.Tensor:
         """在 CPU 上以 fp32 做全归约，回传本 rank 当前流。
@@ -831,6 +921,14 @@ def shard_weight(key: str, value, cfg: dict, rank: int, world_size: int):
     """
     if world_size < 1 or not 0 <= rank < world_size:
         raise ValueError("invalid rank/world_size")
+    if key.startswith("model.visual."):
+        # 视觉塔在**每个 rank 上都留完整一份**：每张卡自己编码图像，四份嵌入必须
+        # 逐位相同，预填充行才对得上，而这条路上没有任何视觉侧的归约。按下面文本
+        # 的后缀规则切它（``.mlp.down_proj`` / ``.self_attn.o_proj`` / ``.fc`` 之类）
+        # 只会得到「形状合法、每张卡只有一部分塔」的模型：四条 prompt 的图像 token
+        # 各不相同，再被文本层的跨卡归约加起来。它不报错，输出只会越写越不像话。
+        # 所以视觉张量在这里直接原样返回，分片规则只作用于文本参数。
+        return value
     axis, ranges = None, None
     # ``QWeight`` 把形状放在 ``.n`` / ``.k`` 上，没有 ``.shape``；两处都读成 ``[N, K]``，
     # 下面的分片判据因此对稠密、int8、packed W4 三种存储一视同仁。融合专家栈
@@ -870,6 +968,10 @@ def shard_weight(key: str, value, cfg: dict, rank: int, world_size: int):
         else:
             raise ValueError(
                 f"{key}: num_key_value_heads={kv} cannot be split across {world_size} ranks")
+    elif key == "lm_head.weight" and shape[0] % world_size == 0:
+        # 非绑定输出头按词表轴等分，每卡只算 1/world_size 行再 P2P all-gather 拼接，
+        # 既降显存（Occamy 省 381 MB/卡）又把解码/批解码 lm_head 计算压到 1/4。
+        axis, ranges = 0, _ranges([shape[0]], rank, world_size)
     elif key.endswith((".mlp.gate_proj.weight", ".mlp.up_proj.weight",
                        ".self_attn.q_proj.weight", ".linear_attn.in_proj_z.weight",
                        ".linear_attn.in_proj_a.weight", ".linear_attn.in_proj_b.weight",
@@ -1077,6 +1179,10 @@ def load_weights(model_dir: str | Path, device: torch.device,
                     value = QWeight.from_nk(value, scale)
                 if parallel.mode == "tp":
                     value = shard_weight(key, value, cfg, parallel.rank, parallel.world_size)
+                if key in _DENSE_HEAD_KEYS:
+                    # 在分片之后做：每卡只反量化自己那份（输出头 1/4 词表、嵌入整份），
+                    # 峰值和耗时都是原来的 1/world_size。
+                    value = _densify(value)
                 if isinstance(value, QWeight):
                     value = QWeight(value.wq.to(device), value.scale.to(device))
                 elif isinstance(value, QWeightMoE):

@@ -166,8 +166,15 @@ __device__ __forceinline__ void stage_at(int8_t* sa, const int8_t* __restrict__ 
         unsigned v = 0;
         if (gk < K && gn4 < m_end) {
             const int8_t* p = at + (size_t)gk * (size_t)rows + gn4;
-            if (((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) && (gn4 + 3 < m_end)) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+            if (((addr & 3u) == 0u) && (gn4 + 3 < m_end)) {
                 v = *reinterpret_cast<const unsigned*>(p);
+            } else if ((gn4 + 3 < m_end) &&
+                       ((size_t)gk * (size_t)rows + (size_t)gn4 + 6 < (size_t)K * (size_t)rows)) {
+                // 非 4 对齐内部段：用两次对齐 32 位读拼接，避开 4 次逐字节加载退化。
+                const unsigned shift = (unsigned)(addr & 3u) * 8u;
+                const unsigned* ap = reinterpret_cast<const unsigned*>(addr & ~uintptr_t(3u));
+                v = (ap[0] >> shift) | (ap[1] << (32u - shift));
             } else {
                 const unsigned b0 = (unsigned)(uint8_t)p[0];
                 const unsigned b1 = (gn4 + 1 < m_end) ? (unsigned)(uint8_t)p[1] : 0u;
@@ -373,6 +380,120 @@ __global__ void moe_grouped_i8_tcu_kernel(const int8_t* __restrict__ at, int row
         }
         store_epi_rows<XT>(acc, out, xs, ws_for_e, mt0 + 64 * wm, n0 + 64 * wn, r1, N);
     }
+}
+
+// @brief 在设备侧构建 ``(expert, mt0)`` 分片任务表，消除热门专家单块串行长尾。
+//
+// 单块 256 线程在 ~5 us 内扫完 ``offsets[0..E]`` 并生成所有有效 ``TBM`` 行片，
+// 后续张量核按固定上界网格发射、零 D2H 同步。
+__global__ void build_moe_tcu_tiles_kernel(const int* __restrict__ offsets, int rows,
+                                           int experts, int tbm,
+                                           int2* __restrict__ tasks,
+                                           int* __restrict__ num_tasks) {
+    if (blockIdx.x != 0) return;
+    __shared__ int s_base;
+    if (threadIdx.x == 0) s_base = 0;
+    __syncthreads();
+
+    for (int e0 = 0; e0 < experts; e0 += (int)blockDim.x) {
+        const int e = e0 + (int)threadIdx.x;
+        int r0 = 0;
+        int r1 = 0;
+        int nt = 0;
+        if (e < experts) {
+            r0 = offsets[e];
+            r1 = min(offsets[e + 1], rows);
+            if (r1 > r0) nt = (r1 - r0 + tbm - 1) / tbm;
+        }
+        // 块内独占前缀和（256 线程只需 8 步，零原子竞争且保专家序）。
+        __shared__ int s_scan[256];
+        s_scan[threadIdx.x] = nt;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            const int v = ((int)threadIdx.x >= off) ? s_scan[threadIdx.x - off] : 0;
+            __syncthreads();
+            s_scan[threadIdx.x] += v;
+            __syncthreads();
+        }
+        const int my_off = s_base + s_scan[threadIdx.x] - nt;
+        for (int k = 0; k < nt; ++k) {
+            tasks[my_off + k] = make_int2(e, r0 + k * tbm);
+        }
+        __syncthreads();
+        if (threadIdx.x == 255) s_base += s_scan[255];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *num_tasks = s_base;
+}
+
+// @brief 按 M-tile 任务表并行执行的分组 W8A8 张量核，支持 ``TBM=64/128`` 与 ``TBN=256/512``。
+template <typename XT, int TBM, int TBN>
+__global__ void moe_grouped_i8_tcu_tiled_kernel(const int8_t* __restrict__ at, int rows,
+                                                const int8_t* __restrict__ wstack,
+                                                XT* __restrict__ out,
+                                                const float* __restrict__ xs,
+                                                const float* __restrict__ ws,
+                                                const int* __restrict__ offsets,
+                                                const int2* __restrict__ tasks,
+                                                const int* __restrict__ num_tasks,
+                                                int K, int N) {
+    const int tid_blk = (int)blockIdx.y;
+    if (tid_blk >= *num_tasks) return;
+    const int2 task = tasks[tid_blk];
+    const int e = task.x;
+    const int mt0 = task.y;
+    const int r1 = min(offsets[e + 1], rows);
+    if (mt0 >= r1) return;
+
+    constexpr int WRt = TBM / 64;
+    constexpr int WCt = TBN / 64;
+    constexpr int NTH = WRt * WCt * 64;
+    constexpr int SAt = WRt * (MI8_BK / 16) * 1024;
+    constexpr int SBt = WCt * (MI8_BK / 16) * 1024;
+    extern __shared__ int8_t smem[];
+    int8_t* sa = smem;
+    int8_t* sb = smem + 2 * SAt;
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 6;
+    const int wm = warp / WCt;
+    const int wn = warp % WCt;
+    const int n0 = (int)blockIdx.x * TBN;
+    const int8_t* wbase = wstack + (size_t)e * (size_t)N * (size_t)K;
+    const float* ws_for_e = ws + (size_t)e * (size_t)N;
+
+    v4i32 acc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        acc[i].x = 0; acc[i].y = 0; acc[i].z = 0; acc[i].w = 0;
+    }
+    stage_at<MI8_BK, TBM, NTH>(sa, at, mt0, r1, rows, 0, K, tid);
+    stage_act<MI8_BK, TBN, NTH>(sb, wbase, n0, 0, N, K, tid);
+    __syncthreads();
+
+    const int nk = (K + MI8_BK - 1) / MI8_BK;
+    for (int kb = 0; kb < nk; ++kb) {
+        const int cur = kb & 1;
+        if (kb + 1 < nk) {
+            stage_at<MI8_BK, TBM, NTH>(sa + (cur ^ 1) * SAt, at, mt0, r1, rows,
+                                       (kb + 1) * MI8_BK, K, tid);
+            stage_act<MI8_BK, TBN, NTH>(sb + (cur ^ 1) * SBt, wbase, n0,
+                                        (kb + 1) * MI8_BK, N, K, tid);
+        }
+        const int8_t* wa = sa + cur * SAt + wm * (MI8_BK / 16) * 1024;
+        const int8_t* wb = sb + cur * SBt + wn * (MI8_BK / 16) * 1024;
+        unsigned a0[4], a1[4], b0[4], b1[4];
+#pragma unroll
+        for (int t = 0; t < MI8_BK / 32; ++t) {
+            ld_a(a0, wa + t * 2048);
+            ld_a(a1, wa + t * 2048 + 1024);
+            ld_b(b0, wb + t * 2048);
+            ld_b(b1, wb + t * 2048 + 1024);
+            mma_tile(a0, a1, b0, b1, acc);
+        }
+        __syncthreads();
+    }
+    store_epi_rows<XT>(acc, out, xs, ws_for_e, mt0 + 64 * wm, n0 + 64 * wn, r1, N);
 }
 
 // @brief ``[rows, K]`` int8 -> ``[K, rows]``，64x64 分块走共享内存。

@@ -39,11 +39,13 @@ Constraints:
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
 from utils import chat_protocol
+from utils.tool_xml import parse_block as parse_xml_block
 
 
 @dataclass
@@ -183,6 +185,135 @@ def _spans(text: str, marker_block: dict[str, str], open_key: str,
         pos = end + (len(close_tag) if text.startswith(close_tag, end) else 0)
 
 
+def _repair_name(name: str, specs: dict[str, dict[str, str]] | None) -> str:
+    """把写坏的工具名拉回 schema 里的名字：只认唯一候选，含糊的一律不修。
+
+    实测的坏名字是被截断的片段（``list`` ← ``list_dir``、``me`` ←
+    ``read_image``）。能唯一对上一个声明的名字就修，否则原样返回。
+
+    Args:
+        name: 从 ``<function=名字>`` 里读到的原文。
+        specs: 工具 schema 的 ``函数名 -> 参数类型`` 表；``None`` 表示没有 schema。
+
+    Returns:
+        修好的名字，或原文。
+    """
+    if not specs or name in specs:
+        return name
+    key = name.strip().strip("_").lower()
+    if not key:
+        return name
+    cand = [s for s in specs
+            if s.lower() == key or s.lower().startswith(key) or s.lower().endswith(key)]
+    return cand[0] if len(cand) == 1 else name
+
+
+def _fit_by_args(name: str, args: dict[str, Any],
+                 specs: dict[str, dict[str, str]] | None) -> str:
+    """名字没声明过时，用参数名把调用拉回唯一一个声明过的工具。
+
+    实测的形状是模型把「跑一条命令」写成 ``<functionterminal_call>``，参数却是
+    ``{"command": ..., "description": ...}``——名字是编的，参数是真的。参数名集合
+    恰好只落在一个工具的声明参数里时，那个工具就是它想要的；落在多个工具上或者
+    一个都落不上时原样返回，不做猜测。
+
+    Args:
+        name: 解析出来的工具名，可能不在 schema 里。
+        args: 同一块里取出的参数。
+        specs: 工具 schema 的 ``函数名 -> 参数类型`` 表；``None`` 表示没有 schema。
+
+    Returns:
+        拉回来的工具名，或原文。
+    """
+    if not specs or name in specs:
+        return name
+    keys = {k for k in args if isinstance(k, str)}
+    if not keys:
+        return name
+    fit = [fn for fn, props in specs.items() if keys <= set(props)]
+    if len(fit) != 1:
+        return name
+    # 单个参数也对得上不算数：``{"path": ...}`` 同时落在 glob 与 grep 上就是一种。
+    # 两个以上参数、或者名字本身与候选有共同前缀时才算，避免把 ``<function=list>``
+    # 这种截断名字强行贴到某个工具上。
+    head = name.strip("_").lower()
+    if len(keys) >= 2 or (head[:3] and fit[0].lower().startswith(head[:3])):
+        return fit[0]
+    return name
+
+
+def _keep_declared(name: str, args: dict[str, Any],
+                   specs: dict[str, dict[str, str]] | None) -> dict[str, Any]:
+    """把标签残渣从参数里剔掉，声明过的参数一律保留。
+
+    模型会把参数标签套错：``<function=terminal_list>`` 里再写一层
+    ``<parameter=terminal_list>``，重建后取出的参数名就是工具名本身，值还是下一个
+    标签的原文。这种「键等于工具名、值还是半个标签」的项一定不是参数，留在
+    ``arguments`` 里会把真正合法的参数一起带脏；其余未声明的键照旧保留，因为不少
+    工具的参数表是开放的（``additionalProperties``），按声明筛会误删。
+
+    Args:
+        name: 已经定型的工具名。
+        args: 取出的参数。
+        specs: 工具 schema；``None`` 时不处理。
+
+    Returns:
+        去掉残渣的新字典。
+    """
+    if not args:
+        return args
+    props = (specs or {}).get(name) or {}
+    out: dict[str, Any] = {}
+    for k, v in args.items():
+        residue = (isinstance(v, str) and v.lstrip().startswith("<")
+                   and ("parameter" in v or "</" in v))
+        if residue and (k == name or k not in props):
+            continue
+        if k == name and k not in props:     # 参数名被写成了工具名本身
+            continue
+        out[k] = v
+    return out
+
+
+def _block_args(block: str, name: str,
+                specs: dict[str, dict[str, str]] | None) -> dict[str, Any]:
+    """从一个畸形块里取参数：先找内嵌 JSON 的 ``arguments``，再退回裸参数标签。
+
+    Args:
+        block: ``<tool_call>`` 块原文。
+        name: 已经认下来的工具名，用来按 schema 定型裸参数。
+        specs: 工具 schema；``None`` 表示没有 schema。
+
+    Returns:
+        参数字典；两种都取不到时为空字典。
+    """
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", block):
+        try:
+            obj, _ = dec.raw_decode(block[m.start():])
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        for key in ("arguments", "parameters", "input"):
+            val = obj.get(key)
+            if isinstance(val, str):
+                try:
+                    val = json.loads(val)
+                except Exception:
+                    continue
+            if isinstance(val, dict):
+                return val
+    args: dict[str, Any] = {}
+    for pm in re.finditer(
+            r"<\s*param" + r"eter\s*(?:=\s*|name\s*=\s*[\"']?)([A-Za-z_][\w.-]*)[\"']?\s*>"
+            r"(.*?)(?:</\s*param" + r"eter\s*>|$)", block, re.S):
+        pname, raw = pm.group(1), pm.group(2)
+        args[pname] = chat_protocol.convert_param(
+            raw, chat_protocol.param_type(specs, name, pname))
+    return args
+
+
 def _parse_block(block: str, markers: dict[str, str] | None,
                  specs: dict[str, dict[str, str]] | None) -> list[ToolCall]:
     """解析一个 ``<tool_call>`` 块的内部，先试模板形式。
@@ -205,6 +336,13 @@ def _parse_block(block: str, markers: dict[str, str] | None,
     fns = _spans(block, mk, "function_open", (mk["function_open"],))
     if fns:
         for name, body in fns:
+            name = _repair_name(name, specs)
+            if not name:
+                # 空名字的函数块（模型把 ``<function=名字>`` 写成了 ``<function=>``）
+                # 不能变成调用：OpenAI 的 name 是必填，空名字会被客户端当成
+                # unknown tool，而按 toolCallId 对齐工具来源的 harness 会判整轮
+                # 会话失败。enginex 的 qwen3_coder 同样不产出这种调用。
+                continue
             args: dict[str, Any] = {}
             for pname, raw in _spans(body, mk, "param_open",
                                      (mk["param_open"], mk["function_close"])):
@@ -216,6 +354,76 @@ def _parse_block(block: str, markers: dict[str, str] | None,
             calls.append(ToolCall(name=name, arguments=args,
                                   raw=f"{mk['function_open']}{name}{mk['function_close']}"))
         return calls
+    if specs:
+        # 与流式路径同一套退化写法：``<tool_call>\n<list_dir>\n<parameter=path>``，
+        # 函数名被写成了标签、没有 ``<function=``。名字在 schema 里认得出就收下。
+        head = block.lstrip()
+        if head.startswith("<"):
+            gt = head.find(">")
+            nl = head.find("\n")
+            if gt > 0 and (nl < 0 or gt < nl):
+                cand = head[1:gt].strip()
+                if cand in specs:
+                    body = head[gt + 1:]
+                    args: dict[str, Any] = {}
+                    for pname, raw in _spans(body, mk, "param_open",
+                                             (mk["param_open"], mk["function_close"])):
+                        args[pname] = chat_protocol.convert_param(
+                            raw, chat_protocol.param_type(specs, cand, pname))
+                    calls.append(ToolCall(name=cand, arguments=args,
+                                          raw=f"<{cand}>"))
+                    return calls
+    glued = re.search(r"<\s*function([A-Za-z_][\w.-]*)\s*>", block)
+    if glued:
+        # 名字和 ``function`` 粘在一起的退化写法：``<functionterminal_call>``。
+        # 名字本身可能是编的（``terminal_call`` 不在 schema 里），先照原样命名，
+        # 由 :func:`_fit_by_args` 按参数名决定它到底是哪个工具；对不上时整块退回。
+        name = glued.group(1)
+        calls.append(ToolCall(name=name, arguments=_block_args(block, name, specs),
+                              raw=block.strip()))
+        return calls
+    inv = re.search(r"<\s*invoke_name\s*>\s*([A-Za-z_][\w.-]*)\s*<", block)
+    if inv and (not specs or inv.group(1) in specs):
+        # anthropic 式协议的退化写法：``<invoke_name>名字`` + ``<arguments>{...}``。
+        name = inv.group(1)
+        am = re.search(r"<\s*arguments\s*>(.*?)(?:</\s*arguments\s*>|$)",
+                       block[inv.end():], re.S)
+        args: dict[str, Any] = {}
+        if am:
+            try:
+                parsed = json.loads(am.group(1).strip() or "{}")
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                args = parsed
+        calls.append(ToolCall(name=name, arguments=args, raw=block.strip()))
+        return calls
+    dec = json.JSONDecoder()
+    for mm in re.finditer(r"\{", block):
+        # opencode/json 式：``{"name": "plugin_manager", "arguments": {...}}``。
+        try:
+            obj, _ = dec.raw_decode(block[mm.start():])
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+            continue
+        name = obj["name"].strip()
+        if specs and name not in specs:
+            continue
+        calls.append(ToolCall(name=name,
+                              arguments=_block_args(block, name, specs),
+                              raw=block.strip()))
+        return calls
+    if specs:
+        # 名字混在正文里的退化（``{"function": read_file>``）：整块里恰好只出现
+        # 一个声明过的工具名时才认，含糊的不猜。
+        hits = [s for s in specs
+                if re.search(r"(?<![\w.-])" + re.escape(s) + r"(?![\w.-])", block)]
+        if len(hits) == 1:
+            calls.append(ToolCall(name=hits[0],
+                                  arguments=_block_args(block, hits[0], specs),
+                                  raw=block.strip()))
+            return calls
     try:
         obj = json.loads(block.strip())
     except Exception:
@@ -286,7 +494,36 @@ def parse_tool_calls(text: str, tools=None,
     specs = None if tools is None else chat_protocol.param_types(tools)
     calls: list[ToolCall] = []
     for block in _blocks(text, markers):
-        calls.extend(_parse_block(block, markers, specs))
+        # expat 优先：把块重建成合法文档后由真正的 XML 解析器认结构，参数里的
+        # ``<``、错位的闭合标签都不会打坏它。解析不出来（没有函数、或者重建
+        # 之后仍然不合法）才退回宽松扫描与救回。
+        xml_calls = parse_xml_block(block, specs)
+        if xml_calls is not None:
+            ok = True
+            fixed = []
+            for name, args in xml_calls:
+                name = _fit_by_args(_repair_name(name, specs), args, specs)
+                if specs and name not in specs:
+                    ok = False
+                    break
+                fixed.append(ToolCall(name=name,
+                                      arguments=_keep_declared(name, args, specs),
+                                      raw=""))
+            if ok:
+                calls.extend(fixed)
+                continue
+        salvaged = _parse_block(block, markers, specs)
+        # 回落路径同样要过 schema：实测里 ``<function=list>`` 会被救回成
+        # ``list``（既不唯一对应 ``list_dir``，也不是声明过的工具），这种块
+        # 必须整块退回正文，否则客户端收到的是 ``unknown tool "list"``。
+        fitted = []
+        for c in salvaged:
+            c.name = _fit_by_args(c.name, c.arguments, specs)
+            c.arguments = _keep_declared(c.name, c.arguments, specs)
+            fitted.append(c)
+        if specs and any(c.name not in specs for c in fitted):
+            continue
+        calls.extend(fitted)
     return calls
 
 

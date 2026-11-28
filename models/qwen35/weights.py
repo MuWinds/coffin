@@ -99,7 +99,13 @@ def load_weights(model_dir: str | Path, prefix: str = "model.language_model.",
     parallel = context()
     if parallel is not None:
         if not quant or vision_quant:
-            raise ValueError("tensor parallel W4 loading requires quant=True and dense vision")
+            raise ValueError(
+                "tensor parallel loading requires quant=True and a dense (fp16) "
+                "vision tower: the TP loader shards text parameters only, so an int8 "
+                "vision tower would arrive as one rank's share of a tower that is "
+                "never reduced back together. Quantise the directory with "
+                "tools/quant_disk.py --include-vision (it writes model.visual.* "
+                "as bf16) and drop --vision-int8.")
         return load_parallel_weights(model_dir, _device, parallel, vision=vision)
     if quantized_load.is_quantized_dir(model_dir):
         return quantized_load.load(

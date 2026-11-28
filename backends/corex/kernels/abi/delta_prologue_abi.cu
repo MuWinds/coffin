@@ -78,9 +78,10 @@ extern "C" int coffin_delta_prologue(const void* q, const void* k, const void* v
     return cx::finish(e);
 }
 
-// @brief 批处理版的同一个前处理，``rows`` 是网格的 y 轴。
+// @brief 批处理版的同一个前处理，``rows`` 是网格的 y 轴，支持带行间距的列切片视图。
 //
 // @param rows 批行数。
+// @param ldq,ldk,ldv,ldb,lda 五个输入的行步长（单位元素）。
 // 其余参数同 :func:`coffin_delta_prologue`，只是各自多一个前导行维度。
 // @return ``0`` 成功。
 extern "C" int coffin_delta_prologue_batch(const void* q, const void* k, const void* v,
@@ -88,6 +89,8 @@ extern "C" int coffin_delta_prologue_batch(const void* q, const void* k, const v
                                            const void* dt_bias, void* q_out, void* k_out,
                                            void* v_out, void* beta, void* g, double qscale,
                                            int rep, int rows, int nv, int dk, int dv,
+                                           long long ldq, long long ldk, long long ldv,
+                                           long long ldb, long long lda,
                                            void* stream, char* err, int errlen) {
     const cx::Err e{err, errlen};
     if (!q || !k || !v || !b || !a || !neg_expA || !dt_bias || !q_out || !k_out || !v_out ||
@@ -97,6 +100,10 @@ extern "C" int coffin_delta_prologue_batch(const void* q, const void* k, const v
     if (rows <= 0 || nv <= 0 || dk <= 0 || dv <= 0 || rep <= 0) {
         return cx::fail(e, "rows/nv/dk/dv/rep must be positive, got %d/%d/%d/%d/%d", rows, nv,
                         dk, dv, rep);
+    }
+    if (ldq < 0 || ldk < 0 || ldv < 0 || ldb < 0 || lda < 0) {
+        return cx::fail(e, "row strides must be non-negative, got %lld/%lld/%lld/%lld/%lld",
+                        ldq, ldk, ldv, ldb, lda);
     }
     const int threads = head_threads(dk);
     const size_t smem = (size_t)2 * threads * sizeof(float);
@@ -108,7 +115,7 @@ extern "C" int coffin_delta_prologue_batch(const void* q, const void* k, const v
         reinterpret_cast<const float*>(dt_bias), reinterpret_cast<float*>(q_out),
         reinterpret_cast<float*>(k_out), reinterpret_cast<float*>(v_out),
         reinterpret_cast<float*>(beta), reinterpret_cast<float*>(g), (float)qscale, nv, dk, dv,
-        rep);
+        rep, ldq, ldk, ldv, ldb, lda);
     return cx::finish(e);
 }
 

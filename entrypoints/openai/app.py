@@ -38,6 +38,38 @@ from utils import chat_protocol
 
 SOCK = os.environ.get("ENGINE_SOCK", "/tmp/qwen35.sock")
 STATE: dict = {}
+
+#: 串行化 chat 准入的闸门；原因见 ``do_POST`` 里那段注释。
+_CHAT_GATE = threading.Lock()
+
+#: 最近请求体的落盘目录：出问题时按原样重放比猜 payload 快得多。
+_REQ_DIR = os.path.expandvars("$HOME/coffin-work/occamy/work/reqs")
+_REQ_KEEP = 10
+
+
+def _dump_request(body: dict) -> None:
+    """把一条 chat 请求体存成文件，只保留最近 ``_REQ_KEEP`` 条。
+
+    Args:
+        body: 已解析的请求体。带图请求的 base64 可能很大，超过 4 MB 时只记
+            下键名和长度，不落全文。
+    """
+    try:
+        os.makedirs(_REQ_DIR, exist_ok=True)
+        name = time.strftime("%H%M%S", time.localtime()) + "-%d.json" % os.getpid()
+        raw = json.dumps(body, ensure_ascii=False)
+        if len(raw) > 4 * 1024 * 1024:
+            raw = json.dumps({"truncated_chars": len(raw), "keys": sorted(body)},
+                             ensure_ascii=False)
+        tmp = os.path.join(_REQ_DIR, name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(raw)
+        os.replace(tmp, os.path.join(_REQ_DIR, name))
+        files = sorted(f for f in os.listdir(_REQ_DIR) if f.endswith(".json"))
+        for old in files[: max(0, len(files) - _REQ_KEEP)]:
+            os.remove(os.path.join(_REQ_DIR, old))
+    except Exception:  # 诊断用的旁路，绝不允许影响请求本身
+        pass
 MAX_IMAGE_BYTES = _request.MAX_IMAGE_BYTES
 MAX_IMAGES = _request.MAX_IMAGES
 MAX_IMAGE_TOTAL_BYTES = _request.MAX_IMAGE_TOTAL_BYTES
@@ -205,8 +237,17 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body()
         if body is None:
             return
+        _dump_request(body)
         try:
-            self._chat(body)
+            # 同一时刻只放一条 chat 进来：TP 的批解码每步都要在 gloo 上
+            # ``broadcast(agreed)`` 一次，而 rank0 派发下一条请求用的是
+            # ``broadcast_object_list``；两个线程同时打同一个 gloo 进程组时集合
+            # 会交错，对端收到截断的 pickle（``UnpicklingError: unpickling stack
+            # underflow``）后整组 rank 直接掉线——客户端看到的就是
+            # ``Connection reset by peer``。串行化准入是最便宜的止损，等引擎侧把
+            # 两处集合统一到一把锁之后再放开。
+            with _CHAT_GATE:
+                self._chat(body)
         except (BrokenPipeError, ConnectionResetError):
             print(f"[http] {self.address_string()} client hung up", flush=True)
         # 一个坏请求绝不能杀死整个服务，所以这里捕获所有异常并回 500。
@@ -348,7 +389,10 @@ class Handler(BaseHTTPRequestHandler):
                         "invalid_request_error" if int(out.get("status") or 500) < 500
                         else "server_error")
             return
-        calls = out.get("tool_calls") or []
+        # 空名字的调用不能出现在响应里：OpenAI 的 name 是必填，客户端会把它
+        # 当成 unknown tool。engine 侧解析已经过滤过一次，这里再挡一次。
+        calls = [c for c in (out.get("tool_calls") or [])
+                 if ((c.get("function") or {}).get("name") or "").strip()]
         if single_call and len(calls) > 1:      # parallel_tool_calls: false
             calls = calls[:1]
         text = out.get("text") or ""
@@ -422,6 +466,25 @@ class Handler(BaseHTTPRequestHandler):
         # 被拒的带图请求因此能拿到真正的 400/503 和 OpenAI 客户端期待的 JSON
         # 错误体，而不是一个 200 的 SSE 流里塞着错误事件——那种东西没有客户端
         # 会重试，也没法有效上报。
+        def emit_tool(deltas) -> None:
+            """发出工具解析器的产出，畸形调用退回成正文。
+
+            ``ToolStream`` 在调用块里没有函数名时返回 ``{"content": ...}``：那
+            不是 tool_calls 增量，必须按 content 发。enginex 的 qwen3_coder 对这
+            种输入交出的也是正文，外壳照做，客户端因此能重试，而不是收到一条
+            ``name=""`` 的调用（那会被当成 unknown tool，按 toolCallId 对齐工具
+            来源的 harness 还会直接判整轮会话失败）。
+
+            Args:
+                deltas: ``ToolStream.push`` / ``finish`` 返回的增量列表。
+            """
+            for td in deltas:
+                if "content" in td:
+                    emit([{"index": 0, "delta": {"content": td["content"]},
+                           "finish_reason": None}])
+                else:
+                    emit([{"index": 0, "delta": td, "finish_reason": None}])
+
         lines = STATE["engine"].stream(req)
         try:
             first = next(lines)
@@ -465,8 +528,7 @@ class Handler(BaseHTTPRequestHandler):
                 delta_r, delta_c, delta_t = flt.push(piece)
                 # 工具解析器只吃答案段：推理里写出来的调用不能被执行。
                 if tstream is not None and delta_t:
-                    for td in tstream.push(delta_t):
-                        emit([{"index": 0, "delta": td, "finish_reason": None}])
+                    emit_tool(tstream.push(delta_t))
                 if delta_r:
                     # 推理段边产生边发出，带思考面板的客户端因此能实时显示
                     # （而且永远不会混进 content）
@@ -498,7 +560,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
             return
-        has_calls = bool(done.get("tool_calls"))
+        # 空名字的调用一律不算调用：engine 侧解析已过滤（见 utils.tool_call），
+        # 这里再挡一次，免得兜底路径把一条 name="" 的调用发出去。
+        calls = [c for c in (done.get("tool_calls") or [])
+                 if ((c.get("function") or {}).get("name") or "").strip()]
+        has_calls = bool(calls)
         if flt is not None:
             tail_r, tail_c, tail_t = flt.finish(has_calls)
             if tail_r:      # 流在推理段内部就结束了
@@ -507,12 +573,9 @@ class Handler(BaseHTTPRequestHandler):
             if tail_c:
                 emit([{"index": 0, "delta": {"content": tail_c}, "finish_reason": None}])
             if tstream is not None and tail_t:
-                for td in tstream.push(tail_t):
-                    emit([{"index": 0, "delta": td, "finish_reason": None}])
+                emit_tool(tstream.push(tail_t))
         if tstream is not None:
-            for td in tstream.finish():          # 调用被截断：把已有的部分收尾
-                emit([{"index": 0, "delta": td, "finish_reason": None}])
-        calls = done.get("tool_calls") or []
+            emit_tool(tstream.finish())          # 调用被截断：把已有的部分收尾
         if single_call and len(calls) > 1:       # parallel_tool_calls: false
             calls = calls[:1]
         if calls and (tstream is None or not tstream.emitted_any):

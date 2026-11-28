@@ -55,6 +55,17 @@ class SamplingParams:
     ignore_eos: bool = False
     eos: set[int] = field(default_factory=set)
     deadline: float = 0.0
+    #: 核采样阈值。官方 Occamy 的推荐是 0.95：1.0 温度下 24.8 万词表的长尾会把
+    #: 输出拉到中英日混排（实测「杭州ด assol访问时间 appraisal…」），0 则退化成
+    #: 只看 argmax。
+    top_p: float = 1.0
+    #: 先截到前 k 个候选再做核采样。官方给 20，这个值同时决定采样的成本：
+    #: k=20 只排序 20 个数，不截则每步要排整张词表。
+    top_k: int = 0
+    #: 出现惩罚：历史上出现过的 token 的 logit 减去这个值（OpenAI 语义）。
+    #: 官方给 1.5，它是长生成不打转的主要手段——greedy 下「西湖、西湖、西湖」
+    #: 与「# # # #」这类循环，多半就是缺了它。
+    presence_penalty: float = 0.0
 
 
 class Sequence:
@@ -177,6 +188,19 @@ class Sequence:
             向上取整后的块数。最后一个不满的块按整块计，因为 KV 是按整块分配的。
         """
         return (self.num_tokens + block_size - 1) // block_size
+
+    def penalty_ids(self, window: int = 1024) -> set[int]:
+        """最近出现过的 token，供 presence penalty 使用。
+
+        Args:
+            window: 只回看最近这么多个 token。
+
+        Returns:
+            去重后的 token id 集合。只取最近的一段而不是整段历史：整段历史的
+            ``set`` 每一步都要重建，16K 上下文下每 token 要多花几毫秒，而循环
+            几乎只由最近几十个 token 造成。
+        """
+        return set(self.token_ids[-window:])
 
     def append_token(self, token_id: int) -> None:
         """追加一个解码出来的 token。

@@ -28,6 +28,7 @@ Constraints:
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import time
@@ -186,6 +187,13 @@ class Qwen35:
         else:
             self.lm_head = self.embed
             self.head_is_tied = True
+        #: TP 下非绑定 ``lm_head`` 按词表轴分片时为真，投影后需跨卡 all-gather 拼回完整词表。
+        self._lm_head_sharded = (
+            not self.head_is_tied
+            and self.parallel is not None
+            and self.parallel.mode == "tp"
+            and self.lm_head.shape[0] * self.parallel.world_size == self.vocab
+        )
         self.mtp = MTP(sd, self.cfg, bench, max_seq) if "mtp.fc.weight" in sd else None
         #: 视觉张量留在常驻字典里，但只在第一次图像请求时才变成视觉塔（见
         #: ``enable_vision``）；纯文本服务端因此背着那 0.62 GiB，却从不构建该模块。
@@ -517,6 +525,90 @@ class Qwen35:
                 mix.conv_state[row].zero_()
         self.rope_delta[row].zero_()
 
+    def _project_logits(self, h: torch.Tensor, out: torch.Tensor | None = None, *,
+                        prefill: bool = False) -> torch.Tensor:
+        """把归一化后的末层隐状态投到完整词表 logits；TP 切分头时自动设备侧拼接。
+
+        Args:
+            h: 归一化后的隐状态，``[hidden]`` 或 ``[rows, hidden]``。
+            out: 可选目的地；非空时原地写入，避免额外一次词表拷贝。
+            prefill: 多行批输入时走 ``lm_head.prefill``（小 M 仍自动进批 GEMV）。
+
+        Returns:
+            完整词表 logits，``[vocab]`` 或 ``[rows, vocab]``。
+        """
+        local = self.lm_head.prefill(h) if prefill else self.lm_head(h)
+        if self._lm_head_sharded:
+            return self.parallel.all_gather_vocab(local, out=out)
+        if out is not None:
+            out.copy_(local)
+            return out
+        return local
+
+    def _run_tp4_all_layers(self, x: torch.Tensor, rows: int, is_1d: bool,
+                            row_off: int, pos: torch.Tensor,
+                            ctx_lens: torch.Tensor | None,
+                            rope_delta: torch.Tensor | None,
+                            map_rows: int) -> torch.Tensor | None:
+        """单次 C ABI 调用连续执行全部层的 TP4 解码，消除层间 Python 循环与四卡偏斜。"""
+        if (self.pipe is not None or not self.layers or rows < 1 or rows > 8
+                or not x.is_cuda or x.dtype != torch.bfloat16):
+            return None
+        pool = self.pool
+        if pool is None:
+            return None
+        first_mix = self.layers[0].mix
+        sig = (
+            pool.k.data_ptr(), pool.pos2slot.data_ptr(),
+            self.cos_tbl.data_ptr(), self.sin_tbl.data_ptr(),
+            first_mix.state.data_ptr()
+            if isinstance(first_mix, LinearAttn)
+            else first_mix.part_acc.data_ptr(),
+        )
+        plan = getattr(self, "_tp4_all_plan", None)
+        if plan is None or plan[0] != sig:
+            n = len(self.layers)
+            kinds = (ctypes.c_int * n)()
+            mix_h = (ctypes.c_uint64 * n)()
+            moe_h = (ctypes.c_uint64 * n)()
+            shim = p2p = stream_fn = None
+            for i, layer in enumerate(self.layers):
+                ready = layer._ensure_tp4(self.cos_tbl, self.sin_tbl)
+                if ready is None:
+                    self._tp4_all_plan = (sig, None)
+                    return None
+                shim, p2p, _ = ready
+                stream_fn = layer._tp4_stream
+                kinds[i] = 0 if layer.type == "linear_attention" else 1
+                mix_h[i] = layer._tp4_mix_handle
+                moe_h[i] = layer._tp4_moe_handle
+            h_buf = torch.empty((8, self.hidden), dtype=torch.bfloat16, device=x.device)
+            c_buf = torch.empty((8, self.hidden), dtype=torch.bfloat16, device=x.device)
+            plan = (
+                sig,
+                (shim, p2p, stream_fn, n, kinds, mix_h, moe_h,
+                 ctypes.addressof(kinds), ctypes.addressof(mix_h), ctypes.addressof(moe_h),
+                 h_buf, c_buf),
+            )
+            self._tp4_all_plan = plan
+        body = plan[1]
+        if body is None:
+            return None
+        shim, p2p, stream_fn, n, _k, _mh, _oh, k_ptr, mh_ptr, oh_ptr, h_buf, c_buf = body
+        start_round = p2p._round
+        shim.decode_layers(
+            n, k_ptr, mh_ptr, oh_ptr,
+            x.data_ptr(), h_buf.data_ptr(), c_buf.data_ptr(),
+            pos.data_ptr(),
+            0 if ctx_lens is None else ctx_lens.data_ptr(),
+            0 if rope_delta is None else rope_delta.data_ptr(),
+            rows, row_off, map_rows, start_round,
+            stream_fn() or 0,
+        )
+        p2p._round = start_round + 2 * n
+        p2p.check_abort()
+        return c_buf[0] if is_1d else c_buf[:rows]
+
     def _forward(self) -> None:
         """单流路径（预填充/暂存行）上的一个 token。
 
@@ -532,30 +624,31 @@ class Qwen35:
         else:
             x = self.pipe.await_relay((1, self.hidden), self.pipe.rank - 1,
                                       _device, D).view(-1)
-        # 步内只查一次 RoPE 表。8 个全注意力层原先各自算 ``pos1 + rope_delta`` 再各查
-        # 两张表（每步 8×(1+2) = 24 次发射），用的却是**同一个**下标 —— ``pos1`` 和
-        # ``rope_delta1`` 在层循环里都不动。提到循环外，每步 3 次。
-        # 逐位不变：同一个下标张量、同一张表、同一个 ``index_select``。
-        # ``COFFIN_NO_ROPE_HOIST=1`` 回到逐层查表，用来量这处图改动值多少。
-        if _ROPE_HOIST:
-            idx1 = self.pos1 + self.rope_delta1
-            rope = (self.rope_delta1, self.cos_tbl.index_select(0, idx1),
-                    self.sin_tbl.index_select(0, idx1))
-        else:
-            rope = (self.rope_delta1, None, None)
-        ctx = (self.pos1, self.cos_tbl, self.sin_tbl, self.mask_idx, *rope)
-        # 层与层之间的残差相加留给下一层的 ``in_ln`` 折进同一次发射；只有最后一层的
-        # MLP 输出没人接了，在这里补一次相加。
-        carry = None
-        for layer in self.layers:
-            x, carry = layer.step(x, ctx, carry)
+        carry = self._run_tp4_all_layers(
+            x, 1, True, pr, self.pos1, None, self.rope_delta1, 0,
+        )
+        if carry is None:
+            # 步内只查一次 RoPE 表。8 个全注意力层原先各自算 ``pos1 + rope_delta`` 再各查
+            # 两张表（每步 8×(1+2) = 24 次发射），用的却是**同一个**下标 —— ``pos1`` 和
+            # ``rope_delta1`` 在层循环里都不动。提到循环外，每步 3 次。
+            if _ROPE_HOIST:
+                idx1 = self.pos1 + self.rope_delta1
+                rope = (self.rope_delta1, self.cos_tbl.index_select(0, idx1),
+                        self.sin_tbl.index_select(0, idx1))
+            else:
+                rope = (self.rope_delta1, None, None)
+            ctx = (self.pos1, self.cos_tbl, self.sin_tbl, self.mask_idx, *rope)
+            # 层与层之间的残差相加留给下一层的 ``in_ln`` 折进同一次发射；只有最后一层的
+            # MLP 输出没人接了，在这里补一次相加。
+            for layer in self.layers:
+                x, carry = layer.step(x, ctx, carry)
         self.pos1.add_(1)
         if self.pipe is None:
             if x.dtype == self.norm.g.dtype and carry.dtype == self.norm.g.dtype:
                 h_out = self.norm.add_residual(x, carry, carry)
             else:
                 h_out = self.norm(x + carry)
-            self.logits_single.copy_(self.lm_head(h_out))
+            self._project_logits(h_out, out=self.logits_single)
             return
         # 段间只传激活：中间段把 hidden 交给下一段，末段把 logits 送回 rank 0。
         # 末段必须在这里早退，否则它会去等一个永远不会来的回包。
@@ -597,12 +690,23 @@ class Qwen35:
             x = self.pipe.await_relay((rows, self.hidden), self.pipe.rank - 1,
                                       _device, D)
         positions = self.pos[:rows]
-        ctx = (self.cos_tbl, self.sin_tbl, self.mask_idx, self.ctx_lens,
-               self.rope_delta)
-        carry = None
-        for layer in self.layers:
-            x, carry = layer.step_batch(x, positions, ctx, carry)
-        # 末层的 MLP 输出没人接，补一次相加；段间传的必须是完整残差流。
+        carry = self._run_tp4_all_layers(
+            x, rows, False, 0, positions, self.ctx_lens, self.rope_delta, 1,
+        )
+        if carry is None:
+            ctx = (self.cos_tbl, self.sin_tbl, self.mask_idx, self.ctx_lens,
+                   self.rope_delta)
+            for layer in self.layers:
+                x, carry = layer.step_batch(x, positions, ctx, carry)
+        # 末层的 MLP 输出没人接，补一次相加；非流水路径直接融合进末层 RMSNorm。
+        if self.pipe is None:
+            if x.dtype == self.norm.g.dtype and carry.dtype == self.norm.g.dtype:
+                h_out = self.norm.add_residual(x, carry, carry)
+            else:
+                h_out = self.norm(x + carry)
+            self._project_logits(h_out, out=self.logits_out[:rows], prefill=True)
+            self.pos[:rows].add_(1)
+            return
         x = x + carry
         if self.pipe is not None:
             # 与 ``_verify_impl`` 同一套走法：末段把 hidden 回给各段、各段自己算 logits。
@@ -820,10 +924,11 @@ class Qwen35:
             # 因果注意力的查询切块：每块只读到自己的最后一个位置，score 块里被掩掉的那
             # 一半因此根本不会被构造。切块坐标在主机侧算成整数，每层不会多一次设备同步。
             # key 范围和查询范围都是*绝对*位置，缓存切片和 mask_idx 就是按它索引的。
+            # 始终构造至少一个切块坐标，避免短分块（n_loc <= Q）在 FullAttn 里退回
+            # ``int(positions[0])`` 触发每层两次 D2H 同步。
             n_loc, base = c1 - c0, pos0 + c0
-            tiles = ([(q0, min(q0 + Q, n_loc), base, base + min(q0 + Q, n_loc))
-                      for q0 in range(0, n_loc, Q)]
-                     if n_loc > Q else None)
+            tiles = [(q0, min(q0 + Q, n_loc), base, base + min(q0 + Q, n_loc))
+                     for q0 in range(0, n_loc, Q)]
             layer_ctx = ctx
             rope = None
             if mm is not None:
@@ -877,7 +982,7 @@ class Qwen35:
             # 流水模式在函数开头就按 token 早退了；还能走到这里说明分块路径和流水被同时
             # 打开，而那条路的段间分块边界没有核对过，宁可响亮地失败。
             raise RuntimeError("pipeline prefill must take the per-token path")
-        return self.lm_head(self.norm(last))
+        return self._project_logits(self.norm(last))
 
     @torch.no_grad()
     def prefill_group(self, seqs: list, snapshot_interval: int | None = None):
@@ -1036,11 +1141,10 @@ class Qwen35:
                     ropes.append(None)
                 positions.append(torch.arange(base, base + length,
                                               dtype=torch.long, device=_device))
-                # 绝对 key 范围：一个切块只读到自己的末尾。
+                # 绝对 key 范围：始终提供切块坐标，消除短分块在 FullAttn 里的 D2H 同步。
                 tiles.append(
                     [(q0, min(q0 + Q, length), base, base + min(q0 + Q, length))
-                     for q0 in range(0, length, Q)]
-                    if length > Q else None)
+                     for q0 in range(0, length, Q)])
                 starts.append(starts[-1] + length)
             total = starts[-1]
             if first:
@@ -1095,12 +1199,17 @@ class Qwen35:
         # 路径处理 n 为 2/4/8 的情形；其他计数退回逐行单个 GEMV（这里重要的是日常
         # 的 bucket 大小）。
         if pipe is None:
-            # 单卡保留原来的批处理 lm_head 读取：[n, hidden] -> [n, vocab]。
+            # 单卡与张量并行共用这里：n 为 2/4/8 时一次批处理 GEMV 读完整份输出头。
+            # 必须用 ``lm_head`` 而不是 ``embed``：绑定与否是 checkpoint 的属性，
+            # occamy 1.0 的输出头是独立的一份权重（``head_is_tied=False``），拿嵌入
+            # 矩阵算出来的 logits 形状完全正确、内容却是另一份矩阵——而单条请求走
+            # ``logits()`` 不会经过这里，所以这个错只在两条以上并发请求被分组预填充
+            # 时才现形。绑定模型上 ``lm_head is embed``，改成它不改变任何数值。
             last = torch.stack([self.norm(h) for h in last_hidden])
             if n in (2, 4, 8):
-                logits = self.embed.prefill(last)
+                logits = self._project_logits(last, prefill=True)
                 return [logits[i] for i in range(n)], states_at
-            return [self.lm_head(last[i]) for i in range(n)], states_at
+            return [self._project_logits(last[i]) for i in range(n)], states_at
         # 流水线：末段算完把每条序列的最后一个 hidden 回传给其余各段，各段用自己那份
         # ``lm_head`` 算 logits —— 与单序列 ``prefill`` 的收尾同一套约定。这样每段
         # 返回的 logits 一致，非首段也不需要 ``embed``（它在这些段上是 None）。
@@ -1805,7 +1914,7 @@ class Qwen35:
         x = x + carry
         if self.pipe is None:
             self.verify_hidden.copy_(x)
-            self.verify_logits.copy_(self.lm_head.prefill(self.norm(x)))
+            self._project_logits(self.norm(x), out=self.verify_logits, prefill=True)
             return
         nxt = self.pipe.rank + 1
         if nxt >= self.pipe.world_size:
@@ -2069,6 +2178,11 @@ class Qwen35:
         self._verify_batch_graphs = {}
         if self.mtp is not None:
             self.mtp.close()
+        self._tp4_all_plan = None
+        for layer in self.layers:
+            free_tp4 = getattr(layer, "_free_tp4", None)
+            if free_tp4 is not None:
+                free_tp4()
         self.layers = []
         self.embed = None
         self.lm_head = None

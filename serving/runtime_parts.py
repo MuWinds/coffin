@@ -299,7 +299,7 @@ class RuntimeGenerationMixin:
 
     def _blocking_generate(self, prompt_ids: list[int], max_new: int,
                            temperature: float, deadline: float = 0.0, mm=None,
-                           on_submitted=None):
+                           on_submitted=None, space: dict | None = None):
         """提交一个请求，一直收 token 到引擎说完成。
 
         Args:
@@ -318,7 +318,7 @@ class RuntimeGenerationMixin:
                 可以重新发起一个新请求，但这条序列不能再用。
         """
         seq, out_q = self._submit(prompt_ids,
-                                  self._sampling(max_new, temperature, deadline), mm=mm)
+                                  self._sampling(max_new, temperature, deadline, space), mm=mm)
         # 请求已经进引擎了：准入顺序从这一刻起固定，调用方可以放开那把罩住整次生成的锁。
         # 锁只该保证「四个 rank 看到同一个顺序」，不该保证「整条生成独占」。
         if on_submitted is not None:
@@ -362,19 +362,37 @@ class RuntimeGenerationMixin:
         return max(0, min(int(max_new), room)), int(max_new) > room
 
     def _sampling(self, max_new: int, temperature: float,
-                  deadline: float = 0.0) -> SamplingParams:
+                  deadline: float = 0.0, space: dict | None = None) -> SamplingParams:
         """构造引擎调度器看到的、按请求生效的解码策略。
+
+        默认值取官方 Occamy 的推荐解码（``temperature=1.0``、``top_p=0.95``、
+        ``top_k=20``、``presence_penalty=1.5``）。这四项缺一不可：只给温度会在
+        24.8 万词表的长尾里乱蹦，只给 greedy 又会在长生成里打转。请求里显式给了
+        哪一项就覆盖哪一项。
 
         Args:
             max_new: 输出预算，已经过 ``_room`` 夹紧。
             temperature: 0 表示贪心，也正是投机路径的开启条件。
             deadline: 以 epoch 秒计的截止时间，0 表示不限。
+            space: 请求里的采样覆盖项，``None`` 表示全用默认。
 
         Returns:
             采样参数，附上本服务完整的停止 id 集合，这样每条路径都会停在模板自己的
             轮次结束 token 上。
         """
+        space = space or {}
+        top_p = float(space.get("top_p", 0.95))
+        top_k = int(space.get("top_k", 20) or 0)
+        # 带工具时罚项默认必须是 0。模板把工具格式说明原样写进 system，里面就有
+        # ``<tool_call>`` ``<function=...>`` ``<parameter=...>`` 和全部工具名；罚项是
+        # 按「这个 token 在上下文里出现过」扣分的，于是标签自己被打分，模型被逼去
+        # 造替代写法：实测同一个 12.8K 的 agent 历史，``presence_penalty=1.5`` 下 12
+        # 次里 4 次吐出 ``<env_name>``/``read``/``project_structure`` 这类标签漂移或
+        # 干脆把原始 XML 当正文；改成 0 之后 9/9 全是 schema 里合法的调用。
+        tools = bool(space.get("tools"))
+        penalty = float(space.get("presence_penalty", 0.0 if tools else 1.5) or 0.0)
         return SamplingParams(temperature=temperature, max_tokens=max_new,
+                              top_p=top_p, top_k=top_k, presence_penalty=penalty,
                               eos=set(self.eos), deadline=deadline)
 
     def _deadline(self, req: dict) -> float:
@@ -406,7 +424,7 @@ class RuntimeGenerationMixin:
     @torch.inference_mode()
     def _generate(self, prompt_ids: list[int], max_new: int, temperature: float,
                   deadline: float = 0.0, mm=None,
-                  on_submitted=None) -> tuple[list[int], float, float]:
+                  on_submitted=None, space: dict | None = None) -> tuple[list[int], float, float]:
         """走引擎的批处理路径做非流式生成。
 
         Args:
@@ -424,7 +442,7 @@ class RuntimeGenerationMixin:
             RuntimeError: 引擎为这个请求报了错。
         """
         return self._blocking_generate(prompt_ids, max_new, temperature, deadline,
-                                       mm=mm, on_submitted=on_submitted)
+                                       mm=mm, on_submitted=on_submitted, space=space)
 
     @torch.inference_mode()
     def _spec_generate(self, prompt_ids: list[int], max_new: int, k: int,
@@ -883,7 +901,9 @@ class RuntimeChatMixin:
                    "status": exc.status}
             return
         n, window_full = self._room(len(ids), req.get("max_new"))
-        temp = float(req.get("temperature", 0.0))
+        # OpenAI 的默认温度本来就是 1.0；官方 Occamy 也按 1.0 + top_p/top_k/出现
+        # 惩罚采样。请求里给了具体值才覆盖。
+        temp = float(req.get("temperature", 1.0))
         deadline = self._deadline(req)
         yield {"type": "start", "n_prompt": len(ids), "max_new": n,
                # 由 prompt 本身判断，而不是靠字符串结尾猜：模板可能把开标记和换行
@@ -896,7 +916,7 @@ class RuntimeChatMixin:
                "n_images": mm.num_images if mm is not None else 0,
                "image_tokens": len(mm) if mm is not None else 0}
         t0 = time.time()
-        seq, out_q = self._submit(ids, self._sampling(n, temp, deadline), mm=mm)
+        seq, out_q = self._submit(ids, self._sampling(n, temp, deadline, req), mm=mm)
         # 与 _blocking_generate 同理：请求进了引擎，准入顺序已定，锁可以放开了。
         if on_submitted is not None:
             on_submitted()
@@ -1109,7 +1129,8 @@ class RuntimeChatMixin:
             except MMError as exc:
                 return {"ok": False, "error": str(exc), "status": exc.status}
             n, window_full = self._room(len(ids), req.get("max_new"))
-            temp = float(req.get("temperature", 0.0))
+            # 与流式路径一致：默认 1.0 + top_p 0.95 + top_k 20 + 出现惩罚 1.5。
+            temp = float(req.get("temperature", 1.0))
             deadline = self._deadline(req)
             k = int(req.get("spec_k", self.spec_k))
             spec = None
@@ -1118,7 +1139,7 @@ class RuntimeChatMixin:
                 spec = self.model.spec_stats
             else:
                 out, t_pre, t_dec = self._generate(ids, n, temp, deadline, mm=mm,
-                                                   on_submitted=on_submitted)
+                                                   on_submitted=on_submitted, space=req)
             raw = self.tok.decode(out, skip_special_tokens=False)
             full = prefix + raw
             thinking, answer = self._split(full, thinking_on)

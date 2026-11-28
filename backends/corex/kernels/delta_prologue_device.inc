@@ -221,10 +221,11 @@ __global__ void delta_prep_seq_kernel(const float* __restrict__ qkv,
     }
 }
 
-// @brief 批处理预处理：每个（行，值头）一个 block。
+// @brief 批处理预处理：每个（行，值头）一个 block，支持带行间距的列切片视图。
 //
-// @param q,k [B, nkeys, dk] fp32；``v`` [B, nv, dv] fp32。
-// @param b,a [B, nv] bf16。
+// @param q,k [B, nkeys, dk] fp32（内两维连续，行距 ``ldq`` / ``ldk``）。
+// @param v [B, nv, dv] fp32（内两维连续，行距 ``ldv``）。
+// @param b,a [B, nv] bf16（行距 ``ldb`` / ``lda``）。
 // @param q_out,k_out [B, nv, dk] fp32；``v_out`` [B, nv, dv] fp32。
 // @param beta,g [B, nv] fp32。
 __global__ void prologue_batch_kernel(const float* __restrict__ q,
@@ -237,14 +238,16 @@ __global__ void prologue_batch_kernel(const float* __restrict__ q,
                                       float* __restrict__ q_out, float* __restrict__ k_out,
                                       float* __restrict__ v_out, float* __restrict__ beta,
                                       float* __restrict__ g, float qscale, int nv, int dk,
-                                      int dv, int rep) {
+                                      int dv, int rep, long long ldq, long long ldk,
+                                      long long ldv, long long ldb, long long lda) {
     const int row = blockIdx.y;
     const int vh = blockIdx.x;
     const int t = threadIdx.x;
     const int kh = vh / rep;
-    const size_t head = ((size_t)row * (nv / rep) + kh) * dk;
-    const float qv = t < dk ? q[head + t] : 0.f;
-    const float kv = t < dk ? k[head + t] : 0.f;
+    const size_t q_head = (size_t)row * (size_t)ldq + (size_t)kh * dk;
+    const size_t k_head = (size_t)row * (size_t)ldk + (size_t)kh * dk;
+    const float qv = t < dk ? q[q_head + t] : 0.f;
+    const float kv = t < dk ? k[k_head + t] : 0.f;
 
     extern __shared__ float sh[];
     float* red = sh;
@@ -257,11 +260,13 @@ __global__ void prologue_batch_kernel(const float* __restrict__ q,
         q_out[out_head * dk + t] = qv * rsqrtf(ssq + L2_EPS) * qscale;
         k_out[out_head * dk + t] = kv * rsqrtf(ssk + L2_EPS);
     }
-    if (t < dv) v_out[out_head * dv + t] = v[out_head * dv + t];
+    if (t < dv) v_out[out_head * dv + t] = v[(size_t)row * (size_t)ldv + (size_t)vh * dv + t];
     if (t == 0) {
         const size_t bi = (size_t)row * nv + vh;
-        beta[bi] = 1.f / (1.f + __expf(-CxScalar<uint16_t>::to_float(b[bi])));
-        const float av = CxScalar<uint16_t>::to_float(a[bi]) + dt_bias[vh];
+        beta[bi] = 1.f / (1.f + __expf(-CxScalar<uint16_t>::to_float(
+                                    b[(size_t)row * (size_t)ldb + vh])));
+        const float av =
+            CxScalar<uint16_t>::to_float(a[(size_t)row * (size_t)lda + vh]) + dt_bias[vh];
         g[bi] = neg_expA[vh] * softplus(av);
     }
 }

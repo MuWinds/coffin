@@ -63,13 +63,13 @@ extern "C" int coffin_kv_store(const void* k, const void* v, const void* ks, con
     return cx::finish(e);
 }
 
-// @brief paged 池的一次写入。**可失败**：形状或层号不合返回非 0，不写错误缓冲。
+// @brief paged 池的单行或多行写入。**可失败**：形状或层号不合返回非 0，不写错误缓冲。
 //
-// @param k ``[nkv, hd]`` int8 key 行。
-// @param v 同形状的 value 行。
-// @param ks ``[nkv]`` fp32 key scale。
+// @param k ``[rows, nkv, hd]``（或 ``rows == 1`` 时的 ``[nkv, hd]``）int8 key。
+// @param v 同形状的 value。
+// @param ks ``[rows, nkv]``（或 ``[nkv]``）fp32 key scale。
 // @param vs 同形状的 value scale。
-// @param slot ``[1]`` int32 或 int64 槽位号，设备上读。
+// @param slot ``[rows]`` int32 或 int64 槽位号，设备上读。
 // @param kc ``[layers, slots, nkv, hd]`` 或 ``[layers, nkv, slots, hd]`` int8 池。
 // @param vc 同上。
 // @param ksc 池的 scale（单元号无 ``hd`` 后缀）。
@@ -80,6 +80,7 @@ extern "C" int coffin_kv_store(const void* k, const void* v, const void* ks, con
 // @param layer 池层轴下标。
 // @param head_major 池是否按 ``[layers, nkv, slots, hd]`` 排。
 // @param slot64 槽位号是否 int64。
+// @param rows 写入行数（单 token 解码为 1，批解码为 B，预填充为 T）。
 // @param stream 目标流。
 // @param err 错误缓冲，可为空（本出口只在参数为空时写）。
 // @param errlen 错误缓冲字节数。
@@ -87,17 +88,18 @@ extern "C" int coffin_kv_store(const void* k, const void* v, const void* ks, con
 extern "C" int coffin_kv_pool_store(const void* k, const void* v, const void* ks, const void* vs,
                                     const void* slot, void* kc, void* vc, void* ksc, void* vsc,
                                     int nkv, int hd, int nslots, int layer, int head_major,
-                                    int slot64, void* stream, char* err, int errlen) {
+                                    int slot64, int rows, void* stream, char* err, int errlen) {
     const cx::Err e{err, errlen};
     if (!k || !v || !ks || !vs || !slot || !kc || !vc || !ksc || !vsc) {
         return cx::fail(e, "k, v, scales, slot and all pool buffers must be non-null");
     }
-    if (nkv <= 0 || hd <= 0 || nslots <= 0 || layer < 0) return 1;
+    if (nkv <= 0 || hd <= 0 || nslots <= 0 || layer < 0 || rows <= 0 || rows > 65535) return 1;
     const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-    kv_pool_store_kernel<<<nkv, hd, 0, s>>>(
+    const int threads = hd < 64 ? 64 : (hd > 512 ? 512 : hd);
+    kv_pool_store_kernel<<<dim3(nkv, rows), threads, 0, s>>>(
         layer, slot, slot64, reinterpret_cast<const int8_t*>(k),
         reinterpret_cast<const int8_t*>(v), reinterpret_cast<const float*>(ks),
-        reinterpret_cast<const float*>(vs), nslots, head_major,
+        reinterpret_cast<const float*>(vs), nslots, head_major, hd,
         reinterpret_cast<int8_t*>(kc), reinterpret_cast<int8_t*>(vc),
         reinterpret_cast<float*>(ksc), reinterpret_cast<float*>(vsc));
     return cx::finish(e);

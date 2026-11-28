@@ -46,6 +46,7 @@ from cxrt.linalg import Cublas, GemmOps
 from cxrt.moe import MoeOps, MoeShim, load_moe_shim
 from cxrt.p2p import P2pShim, load_p2p_shim
 from cxrt.solve import SolveOps, SolveShim, load_solve_shim
+from cxrt.tp4_decode import Tp4DecodeShim, load_tp4_decode_shim
 from cxrt.w8a8 import W8A8Ops, W8A8Shim, load_w8a8_shim
 from cxrt.norm import RMSNormOps
 from cxrt.shim import NormShim, Shim, load_norm_shim
@@ -58,9 +59,9 @@ __all__ = [
     "HostBuffer",
     "I8", "I32", "I64", "MoeOps", "MoeShim", "NormShim", "P2pShim", "RMSNormOps", "RtError", "Runtime",
     "ShapeError",
-    "Shim", "SolveOps", "SolveShim", "Stream", "U8", "U32", "W8A8Ops", "W8A8Shim",
+    "Shim", "SolveOps", "SolveShim", "Stream", "Tp4DecodeShim", "U8", "U32", "W8A8Ops", "W8A8Shim",
     "build", "build_gemm", "cache_key", "corex_root", "kernels_dir", "load_attn_shim", "load_conv_shim", "load_gemv_shim",
-    "load_moe_shim", "load_norm_shim", "load_p2p_shim", "load_solve_shim", "load_w8a8_shim", "open_runtime",
+    "load_moe_shim", "load_norm_shim", "load_p2p_shim", "load_solve_shim", "load_tp4_decode_shim", "load_w8a8_shim", "open_runtime",
 ]
 
 #: 默认目标 ISA。CoreX 的 ``clang`` 用 ``--cuda-gpu-arch=ivcore10``。
@@ -239,6 +240,17 @@ class Runtime:
             name="coffin_p2p",
         )
         return load_p2p_shim(lib)
+
+    def build_tp4_decode(self, arch: str = DEFAULT_ARCH) -> Tp4DecodeShim:
+        """编（或复用）``abi/tp4_decode_abi.cu`` 并绑成 TP4 解码融合层驱动面。"""
+        root = kernels_dir()
+        lib = build(
+            sources=[root / "abi" / "tp4_decode_abi.cu"],
+            includes=[root],
+            arch=arch,
+            name="coffin_tp4_decode",
+        )
+        return load_tp4_decode_shim(lib)
 
     def build_gemm(self, lib: str | None = None) -> GemmOps:
         """绑定预填充 GEMM 的库面，不编任何内核、不 import torch。

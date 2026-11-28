@@ -42,6 +42,10 @@ class P2pShim:
             "coffin_p2p_combine_bf16",
             [p, p, p, u64, u64, u64, u64, u64, u64, u64, u64, ll, ll, i, ll, i, i, p],
         )
+        self.allgather_bf16 = shim.export(
+            "coffin_p2p_allgather_bf16",
+            [p, p, u64, u64, u64, u64, u64, u64, u64, u64, ll, ll, ll, i, ll, i, i, p],
+        )
         self.path = shim.path
 
     def alloc(self, nbytes: int) -> int:

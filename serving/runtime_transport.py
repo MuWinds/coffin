@@ -25,10 +25,33 @@ import torch
 
 import backends
 
+from .ctl import CtlHub, CtlServer
 from .runtime_service import Server
 from .runtime_support import MMError
 
 _TP_LOCK = threading.Lock()
+
+#: rank 0 侧的控制通道。请求派发只往这里写，不再走 ``broadcast_object_list``；单进程
+#: 服务下为 ``None``。见 :mod:`ctl` 里为什么不能用集合操作做这件事。
+_CTL: CtlHub | None = None
+
+
+def _ctl_send(req: dict) -> None:
+    """把一条请求派发给其它 rank。
+
+    Args:
+        req: 请求字典。
+    """
+    assert _CTL is not None, "TP 派发前必须先建好控制通道"
+    _CTL.send(req)
+
+#: 非 0 rank 的广播循环等「本地已提交」的上限（秒）。提交本身只是一次入队，但它要
+#: 拿引擎锁，而引擎锁正被当前那一步占着——一步可能是一整个 2048 token 的预填充块
+#: （实测 321 token / 3.2 s，线性外推一块约 20 s），所以下限按「块」估而不是按
+#: 「一条请求」估。真超时说明这条请求根本没进调度器，此时继续收下一条广播只会让
+#: 四个 rank 的批组成永久分叉，停服比带着错位的 rank 继续跑安全。
+#: `COFFIN_SUBMIT_GATE_S` 可覆盖。
+_SUBMIT_GATE_S = float(os.environ.get("COFFIN_SUBMIT_GATE_S", "120") or "120")
 
 
 def _init_tensor_parallel():
@@ -56,17 +79,25 @@ def _init_tensor_parallel():
     return rank, world, dist
 
 
-def _run_request(srv_model: "Server", req: dict):
+def _run_request(srv_model: "Server", req: dict, on_submitted=None):
     """在所有 rank 上按同序执行请求，只有 rank 0 使用返回值。
 
     集合操作只有两部分：请求广播（本函数外层）与模型内部的跨卡归约。归约由每个
     rank 唯一的 engine loop 线程发出，所以多条生成线程并发只是各自等自己的输出队列，
-    不会交错集合顺序——这正是 ``pp`` 与 ``ep`` 可以并发、而 ``tp`` 不可以的原因。
+    不会交错集合顺序——这正是 ``pp``、``ep`` 以及设备侧 P2P 归约下的 ``tp`` 可以
+    并发的原因（见 :func:`_concurrent_parallel`）。
+
+    Args:
+        srv_model: 本进程的服务对象。
+        req: 广播过来的请求字典。
+        on_submitted: 请求真正排进本地调度器时调用一次。广播循环用它把「准入顺序」
+            钉在「广播顺序」上：不等这一下，两条请求的提交线程谁先拿到引擎锁就是
+            运气，四个 rank 的批组成会分叉。
     """
     if req.get("op") == "chat_stream":
-        yield from srv_model.stream_chat(req)
+        yield from srv_model.stream_chat(req, on_submitted=on_submitted)
         return
-    result = srv_model.handle(req)
+    result = srv_model.handle(req, on_submitted=on_submitted)
     yield result
 
 
@@ -83,56 +114,104 @@ def _concurrent_parallel() -> bool:
       判据没跟着改，于是 ``ep`` 一直走「整次生成独占广播循环」的老路——
       ``--max-num-seqs`` 因此形同虚设（实测 M=1/2/4/8/16 的聚合吞吐恒为 26.5 tok/s，
       请求严格串行）。
-    * ``tp`` 每步都要 gloo 归约 ⇒ 保持同步，多个生成线程会打乱集合顺序。
+    * ``tp`` 同一套话：跨卡归约搬进设备内存之后（``parallel.init_p2p``），40 层
+      每步的上百次归约全部在 P2P 核里完成，gloo 在服务期只剩启动握手。所以 TP4 也
+      能并发。**但只有 P2P 真的起来时才成立**：``COFFIN_TP_COLLECTIVE=gloo``、
+      world 不是 4、或启动自检失败退回到 CPU 归约时，每层仍是一次
+      ``dist.all_reduce``，多个生成线程会把集合顺序交错开，那时必须保持整次
+      生成独占广播循环。
 
-    剩下的唯一风险是「同一批请求在四个 rank 上被看到的步不同」。EP 每层的 combine
-    本身是一次跨 rank 屏障，四个 rank 因此始终处在同一步的同一个层上；广播又是
-    gloo 集合操作，到达各 rank 的时间差在亚毫秒量级，而一步是 30 ms 量级。落在
-    步边界那一瞬的竞态仍然理论存在，所以 ``--max-num-seqs`` 打开时必须盯逐字一致性
-    （见 ``docs/occamy/EP4.md``），不能只看吞吐。
+    剩下的唯一风险是「同一批请求在四个 rank 上被看到的步不同」。跨卡归约本身是
+    一次屏障，四个 rank 因此始终处在同一个归约轮次上；派发走 Unix socket，到达
+    各 rank 的时间差在亚毫秒量级，而一步是 20 ms 量级。真正会让批组成分叉的是
+    **准入顺序**，所以并发路线上每个 rank 都要等本地的提交完成再收下一条请求
+    （见 :func:`_tp_worker` 的准入门）。
 
     Returns:
         允许并发返回 ``True``。
     """
-    return os.environ.get("COFFIN_PARALLEL", "tp") in ("pp", "ep")
+    mode = os.environ.get("COFFIN_PARALLEL", "tp")
+    if os.environ.get("COFFIN_TP_SERIAL") == "1":
+        # 应急闸：把 TP 退回「整次生成独占调度循环」的老路。派发已经走 socket、
+        # 温度采样已经走共享内存信箱，都不占 gloo；这闸现在只剩一个用处——后端
+        # 没起 P2P、每层退回 ``dist.all_reduce`` 时，避免多个生成线程把集合顺序
+        # 交错。
+        return False
+    if mode in ("pp", "ep"):
+        return True
+    if mode != "tp":
+        return False
+    from models.qwen35.parallel import context
+
+    parallel = context()
+    return (parallel is not None and parallel.mode == "tp"
+            and getattr(parallel, "_p2p", None) is not None)
 
 
 def _tp_worker(srv_model: "Server", dist) -> None:
-    """等待 rank 0 广播请求，并在本地推进同一份服务状态。
+    """从控制通道取请求，并在本地推进同一份服务状态。
 
-    ``broadcast_object_list`` 是集合操作：只要有一个 rank 还卡在上一条请求的生成里，
-    rank 0 的下一条广播就会阻塞，批处理于是永远凑不到第二条序列（实测 ``running``
-    恒为 1，四路并发请求的总墙钟正好是单条的 4 倍）。所以非 0 rank 的广播循环**不能**
-    等生成结束——生成交给独立线程，循环立刻回到下一次广播。
+    派发走 :mod:`ctl` 的 Unix socket，而不是 ``broadcast_object_list``：后者是集合
+    操作，和模型内部走 gloo 的通信共用同一个进程组，两条路径同时发出就会把对端的
+    接收缓冲打坏（``invalid load key, '\\x00'`` / ``unpickling stack underflow``），
+    整组 rank 随之掉线。socket 只是「复制一段 JSON」，没有集合语义，也没有要排的队。
 
-    哪条拓扑能这么做见 :func:`_concurrent_parallel`。
+    非 0 rank 收到请求后**不能**等生成结束——生成交给独立线程，循环立刻回去收下一条
+    （``broadcast_object_list`` 时代这么做的原因见 git 历史）。哪条拓扑能这么做见
+    :func:`_concurrent_parallel`。
+
+    并发不等于「准入也乱序」：线程起来之后先等 ``submitted`` 事件（由
+    ``handle`` / ``stream_chat`` 在请求真正进调度器那一刻置位），再收下一条请求。
+    于是四个 rank 的准入门是串行的、顺序与派发一致，而生成仍是并行的。
     """
     concurrent = _concurrent_parallel()
     srv_model.start()
+    if concurrent and os.environ.get("RANK") == "0":
+        print(f"[serve] {os.environ.get('COFFIN_PARALLEL', 'tp')} request concurrency "
+              f"on: generation keeps its own collective order, admission stays "
+              f"ordered by the submit gate", flush=True)
+    ctl = CtlServer(int(os.environ.get("RANK", "0")))
+    ctl.listen()
+    ctl.accept()
     pending: list[threading.Thread] = []
 
-    def _generate(req: dict) -> None:
+    def _generate(req: dict, submitted: threading.Event | None = None) -> None:
         """在独立线程里把一条请求跑完；非 0 rank 不使用返回值。"""
         try:
             result = None
-            for result in _run_request(srv_model, req):
+            for result in _run_request(srv_model, req, on_submitted=None if submitted is None
+                                       else submitted.set):
                 pass
             if isinstance(result, dict) and result.get("stopping"):
                 srv_model.stop()
         except Exception:
             srv_model.stop()
             raise
+        finally:
+            # 提交失败（渲染、图像解码、容量拒绝）也要放行广播循环，否则整个 rank
+            # 会卡在这里等一个永远不会置位的事件；那种失败在 rank 0 上会作为错误
+            # 回复发给客户端，不需要每个 rank 都跟着停。
+            if submitted is not None:
+                submitted.set()
 
     while True:
-        payload = [None]
-        dist.broadcast_object_list(payload, src=0)
-        req = payload[0]
+        req = ctl.recv()
+        if req is None:
+            break
         if not concurrent or req.get("op") in _SYNCHRONOUS_OPS:
             _generate(req)
             continue
-        thread = threading.Thread(target=_generate, args=(req,), daemon=True)
+        submitted = threading.Event()
+        thread = threading.Thread(target=_generate, args=(req, submitted), daemon=True)
         thread.start()
+        if not submitted.wait(_SUBMIT_GATE_S):
+            print(f"[serve] {req.get('op')} was not admitted within "
+                  f"{_SUBMIT_GATE_S:.0f}s; stopping so the ranks stay aligned",
+                  flush=True)
+            srv_model.stop()
+            return
         pending = [t for t in pending if t.is_alive()] + [thread]
+    ctl.close()
     dist.destroy_process_group()
 
 
@@ -230,6 +309,14 @@ def serve(model_dir: str, max_seq: int, bench: bool, sock_path: str,
     print(f"[serve] listening on {sock_path}", flush=True)
     srv_model.start()
 
+    # 控制通道要在收第一条请求之前就建好：派发不再走集合广播，对端没连上的话请求
+    # 会直接发不出去。放在 start() 之后，是因为对端的 accept 也在 start() 之后。
+    global _CTL
+    if tp is not None:
+        _CTL = CtlHub(tp[1])
+        _CTL.connect()
+        print(f"[serve] control channel ready: {tp[1] - 1} peer ranks", flush=True)
+
     # accept 超时是循环发现 ``_stop`` 的唯一办法：阻塞式 accept 会让 socket 在
     # 收到 ``stop`` 之后继续开着，直到恰好有新的客户端连上来。
     srv.settimeout(0.5)
@@ -277,8 +364,6 @@ def _serve_connection(srv_model: "Server", conn: socket.socket) -> None:
         if req.get("op") == "chat_stream":
             # 每个 token 一行回复，客户端才能把它们当作 SSE 转发出去。
             if tp:
-                import torch.distributed as dist
-
                 released: list[bool] = []
 
                 def _release() -> None:
@@ -288,7 +373,7 @@ def _serve_connection(srv_model: "Server", conn: socket.socket) -> None:
 
                 _TP_LOCK.acquire()
                 try:
-                    dist.broadcast_object_list([req], src=0)
+                    _ctl_send(req)
                     for line in srv_model.stream_chat(req, on_submitted=_release):
                         conn.sendall((json.dumps(line, ensure_ascii=False) + "\n").encode())
                 finally:
@@ -302,9 +387,7 @@ def _serve_connection(srv_model: "Server", conn: socket.socket) -> None:
         if tp:
             # 这把锁只该保证「四个 rank 看到同一个准入顺序」，不该保证「整条生成独占」：
             # 罩住整次生成的话，引擎一步里永远只凑得到一条序列，--max-num-seqs 形同虚设。
-            # 所以广播与提交在锁内，收 token 在锁外——提交那一刻起顺序就已经固定了。
-            import torch.distributed as dist
-
+            # 所以派发与提交在锁内，收 token 在锁外——提交那一刻起顺序就已经固定了。
             released: list[bool] = []
 
             def _release() -> None:
@@ -315,7 +398,7 @@ def _serve_connection(srv_model: "Server", conn: socket.socket) -> None:
 
             _TP_LOCK.acquire()
             try:
-                dist.broadcast_object_list([req], src=0)
+                _ctl_send(req)
                 rep = srv_model.handle(req, on_submitted=_release)
             finally:
                 _release()

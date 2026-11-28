@@ -18,9 +18,11 @@ Constraints:
 from __future__ import annotations
 
 import json
+import re
 import uuid
 
 from utils import chat_protocol
+from utils.tool_xml import parse_block as parse_xml_block
 
 #: 兼容旧引用：工具调用开标记的后备值。
 TOOL_OPEN = chat_protocol.DEFAULT_MARKERS["tool_open"]
@@ -276,6 +278,235 @@ class ToolStream:
         # 拼出来的 ``arguments`` 不是合法 JSON。
         self.args_open = False
         self.emitted_any = False
+        #: 当前 ``<tool_call>`` 块在缓冲区里的起点；块内始终没有 ``<function=名字>``
+        #: 时，整块要退回成正文（见 ``_drain`` 的 ``malformed`` 分支）。
+        self.call_at = -1
+        #: ``seed`` 的长度。种子里的 ``<tool_call>`` 是 prompt 里的强制开头，退回
+        #: 正文时不能再把它复制一遍。
+        self.seed_len = len(self.buf)
+        #: 当前调用块已经被判定为畸形（没有函数名），等到 ``</tool_call>`` 再整块退回。
+        self.malformed = False
+        #: 块内还没有名字时留一份原文，``</tool_call>`` 到了做最后一次救回。
+        self.block_text = ""
+        #: 块级解析开关：默认走「攒整块 + expat」那条（对齐 vLLM 的 qwen3_xml），
+        #: 逐字符状态机只作为 ``False`` 时的旧路径保留。
+        self.deferred = True
+        self.block_from = self.pos
+        if self.buf.rstrip().endswith(self.markers["tool_open"]):
+            # seed 是 ``tool_choice: required`` 的强制开头，生成从块内开始。
+            self.in_call = True
+            self.call_at = 0
+            self.block_from = len(self.buf)
+
+    _INVOKE_NAME = re.compile(r"<\s*invoke_name\s*>\s*([A-Za-z_][\w.-]*)\s*<")
+    _INVOKE_ARGS = re.compile(r"<\s*arguments\s*>(.*?)(?:</\s*arguments\s*>|$)", re.S)
+    #: 裸的参数对：``<parameter=名字>值``，闭合标记可有可无（截断时没有）。
+    _PARAM = re.compile(
+        r"<\s*param" + r"eter\s*(?:=\s*|name\s*=\s*[\"']?)([A-Za-z_][\w.-]*)[\"']?\s*>"
+        r"(.*?)(?:</\s*param" + r"eter\s*>|$)",
+        re.S)
+
+    def _emit_block(self, block: str, out: list[dict]) -> None:
+        """把一整块原文变成 0 或 1 个调用，发不出调用就退回正文。"""
+        mk = self.markers
+        xml_calls = parse_xml_block(block, self.specs)
+        calls: list[tuple[str, dict]] = []
+        if xml_calls:
+            calls = [(self._repair_name(n), a) for n, a in xml_calls]
+        else:
+            salv = self._salvage(block)
+            if salv:
+                calls = [(self._repair_name(salv[0]), salv[1])]
+        if calls and self.specs:
+            fitted = [(self._fit_by_args(self._repair_name(n), a), a) for n, a in calls]
+            calls = [(n, self._keep_declared(n, a)) for n, a in fitted]
+            bad = [n for n, _ in calls if n not in self.specs]
+            if bad:
+                calls = []
+        if not calls:
+            head = "" if self.call_at < self.seed_len else mk["tool_open"]
+            print(f"[tool] unsalvageable block -> content: "
+                  f"{block[:200]!r}", flush=True)
+            out.append(self._text(head + block))
+            self.in_call = False
+            return
+        for name, args in calls:
+            self.index += 1
+            self.call_id = "call_" + uuid.uuid4().hex[:24]
+            d = self._delta("", name)
+            if d:
+                out.append(d)
+            d = self._delta(json.dumps(args, ensure_ascii=False))
+            if d:
+                out.append(d)
+        self.in_call = False
+
+    def _repair_name(self, name: str) -> str:
+        """把写坏的工具名拉回 schema 里的名字：只认唯一候选，含糊的一律不动。
+
+        实测的坏名字是被截断的片段（``list`` ← ``list_dir``、``me`` ←
+        ``read_image``）。能唯一对上声明的名字就修；对上多个或对不上，原样返回，
+        由调用点决定退回正文。
+
+        Args:
+            name: 从 ``<function=名字>`` 里读到的原文。
+
+        Returns:
+            修好的名字，或原文。
+        """
+        if not self.specs or name in self.specs:
+            return name
+        key = name.strip().strip("_").lower()
+        if not key:
+            return name
+        cand = [s for s in self.specs
+                if s.lower() == key or s.lower().startswith(key)
+                or s.lower().endswith(key)]
+        return cand[0] if len(cand) == 1 else name
+
+    def _fit_by_args(self, name: str, args: dict) -> str:
+        """名字没声明过时，用参数名把调用拉回唯一一个声明过的工具。
+
+        实测的形状是模型把「跑一条命令」写成 ``<functionterminal_call>``，参数却是
+        ``{"command": ..., "description": ...}``——名字是编的，参数是真的。参数名集合
+        恰好只落在一个工具的声明参数里时，那个工具就是它想要的；落在多个工具上或者
+        一个都落不上时原样返回。
+
+        Args:
+            name: 解析出来的工具名，可能不在 schema 里。
+            args: 同一块里取出的参数。
+
+        Returns:
+            拉回来的工具名，或原文。
+        """
+        if not self.specs or name in self.specs:
+            return name
+        keys = {k for k in args if isinstance(k, str)}
+        if not keys:
+            return name
+        fit = [fn for fn, props in self.specs.items() if keys <= set(props)]
+        if len(fit) != 1:
+            return name
+        head = name.strip("_").lower()
+        if len(keys) >= 2 or (head[:3] and fit[0].lower().startswith(head[:3])):
+            return fit[0]
+        return name
+
+    def _keep_declared(self, name: str, args: dict) -> dict:
+        """把标签残渣从参数里剔掉，声明过的参数一律保留。
+
+        模型会把参数标签套错：``<function=terminal_list>`` 里再写一层
+        ``<parameter=terminal_list>``，重建后取出的参数名就是工具名本身，值还是下一个
+        标签的原文。这种「键等于工具名、值还是半个标签」的项一定不是参数；其余未
+        声明的键照旧保留，不少工具的参数表是开放的，按声明筛会误删。
+
+        Args:
+            name: 已经定型的工具名。
+            args: 取出的参数。
+
+        Returns:
+            去掉残渣的新字典。
+        """
+        if not args:
+            return args
+        props = self.specs.get(name) or {}
+        out: dict = {}
+        for k, v in args.items():
+            residue = (isinstance(v, str) and v.lstrip().startswith("<")
+                       and ("parameter" in v or "</" in v))
+            if residue and (k == name or k not in props):
+                continue
+            if k == name and k not in props:     # 参数名被写成了工具名本身
+                continue
+            out[k] = v
+        return out
+
+    def _args_from(self, block: str, name: str) -> dict | None:
+        """从一个畸形块里取出参数：先找内嵌的 JSON，再退回 ``<parameter=...>``。
+
+        Args:
+            block: ``<tool_call>`` 块原文。
+            name: 已经认下来的工具名，用来按 schema 定型裸参数。
+
+        Returns:
+            参数字典；两种都取不到时为空字典。
+        """
+        dec = json.JSONDecoder()
+        for m in re.finditer(r"\{", block):
+            try:
+                obj, _ = dec.raw_decode(block[m.start():])
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            for key in ("arguments", "parameters", "input"):
+                val = obj.get(key)
+                if isinstance(val, str):
+                    try:
+                        val = json.loads(val)
+                    except Exception:
+                        continue
+                if isinstance(val, dict):
+                    return val
+        args: dict[str, Any] = {}
+        for pm in self._PARAM.finditer(block):
+            pname, raw = pm.group(1), pm.group(2)
+            args[pname] = chat_protocol.convert_param(
+                raw, chat_protocol.param_type(self.specs, name, pname))
+        return args
+
+    def _salvage(self, block: str) -> tuple[str, dict] | None:
+        """块内始终没有 ``<function=名字>`` 时，整块原文里再认一次名字和参数。
+
+        实测的退化写法有四种，按可信度依次试：名字和 ``function`` 粘在一起
+        （``<functionterminal_call>``）、anthropic 式 ``<invoke_name>``、正文里内嵌
+        的 opencode/json 式 ``{"name": ..., "arguments": {...}}``、以及整块里唯一
+        出现一个声明过的工具名。名字认不出的一律不猜：宁可退回正文，也不伪造
+        客户端不认识的调用。
+
+        Args:
+            block: ``<tool_call>`` 标签之间的原文。
+
+        Returns:
+            ``(工具名, 参数)``；认不出来时为 ``None``。
+        """
+        def known(name: str) -> bool:
+            return not self.specs or name in self.specs
+
+        m = re.search(r"<\s*function([A-Za-z_][\w.-]*)\s*>", block)
+        if m:
+            # 名字可能是编出来的（``terminal_call`` 并不在 schema 里），先照原样
+            # 命名，由调用点的 ``_fit_by_args`` 按参数名决定它到底是哪个工具。
+            name = m.group(1)
+            return name, self._args_from(block, name)
+        m = self._INVOKE_NAME.search(block)
+        if m and known(m.group(1)):
+            name = m.group(1)
+            am = self._INVOKE_ARGS.search(block[m.end():])
+            if am:
+                try:
+                    args = json.loads(am.group(1).strip() or "{}")
+                except Exception:
+                    args = {}
+                if isinstance(args, dict) and args:
+                    return name, args
+            return name, self._args_from(block, name)
+        dec = json.JSONDecoder()
+        for mm in re.finditer(r"\{", block):
+            try:
+                obj, _ = dec.raw_decode(block[mm.start():])
+            except Exception:
+                continue
+            if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+                continue
+            name = obj["name"].strip()
+            if known(name):
+                return name, self._args_from(block, name)
+        hits = [s for s in self.specs
+                if re.search(r"(?<![\w.-])" + re.escape(s) + r"(?![\w.-])", block)]
+        if len(hits) == 1:
+            return hits[0], self._args_from(block, hits[0])
+        return None
 
     def _delta(self, arguments: str, name: str | None = None) -> dict | None:
         """构造一条 ``tool_calls`` 增量；该被压掉时返回 ``None``。
@@ -300,6 +531,22 @@ class ToolStream:
             tc["type"] = "function"
         self.emitted_any = True
         return {"tool_calls": [tc]}
+
+    def _text(self, text: str) -> dict:
+        """把一段退化的调用整块交回正文。
+
+        与 ``_delta`` 的载荷区分开：``{"content": ...}`` 走 content 通道，不是
+        ``tool_calls``。enginex 的 qwen3_coder 解析器在同样输入下给出的也是正文，
+        外壳照做，客户端因此看到一段读不懂的文本、可以重试，而不是一条
+        ``name=""`` 的调用。
+
+        Args:
+            text: 要退回的原文，含 ``<tool_call>`` 标记本身。
+
+        Returns:
+            ``{"content": text}``。
+        """
+        return {"content": text}
 
     def _value_fragment(self, text: str) -> list[dict]:
         """吃进原始取值文本，把此刻已经定型的参数片段发出去。
@@ -417,6 +664,32 @@ class ToolStream:
             return None
         return head_end, self.buf[start:head_end].strip()
 
+    def _bare_name_tag(self) -> tuple[str, int] | None:
+        """缓冲区里最靠前的一个「裸名字标签」：``<名字>``，名字必须是 schema 里的工具。
+
+        只认一个完整的开标签（同一行、有 ``>``），所以正文里的 ``<file>`` 之类
+        不会误命中；名字取自 ``self.specs``，未声明的名字一律不认。
+
+        Returns:
+            ``(工具名, 标签之后的下标)``；没有这样的标签时为 ``None``。
+        """
+        start = self.pos
+        while True:
+            i = self.buf.find("<", start)
+            if i < 0:
+                return None
+            j = self.buf.find(">", i)
+            newline = self.buf.find("\n", i)
+            if j < 0:
+                return None
+            if 0 <= newline < j:                # 跨行：这一截不是标签
+                start = i + 1
+                continue
+            name = self.buf[i + 1:j].strip()
+            if name in self.specs:
+                return name, j + 1
+            start = i + 1
+
     def _next_marker(self) -> tuple[int, str, str] | None:
         """缓冲区里最靠前的下一个结构标记。
 
@@ -443,6 +716,55 @@ class ToolStream:
                 best = (i, kind, name)
         return best
 
+    def _drain_deferred(self, final: bool) -> list[dict]:
+        """攒整块、块尾一次性解析（对齐 vLLM 的 ``qwen3_xml`` 延迟解析）。
+
+        块内不再按字符推状态机：``<tool_call>`` 到 ``</tool_call>`` 之间的原文
+        整体交给 :func:`utils.tool_xml.parse_block`。参数里的裸 ``<``、写错位置
+        的闭合、缺等号的开标签都由那次重建吸收掉，只有整块认不出调用时才退回
+        正文——这比逐字符扫描更不容易被脏字符带偏。
+
+        Args:
+            final: 流末尾时为 ``True``；此时把没闭合的块按截断处理。
+
+        Returns:
+            本趟产出的增量。
+        """
+        mk = self.markers
+        open_tag, close_tag = mk["tool_open"], mk["tool_close"]
+        out: list[dict] = []
+        while True:
+            if not self.in_call:
+                i = self.buf.find(open_tag, self.pos)
+                if i < 0:
+                    # 尾部可能正是一个没写完的开标记，先扣着。
+                    keep = len(open_tag) - 1
+                    safe = max(self.pos, len(self.buf) - keep)
+                    if safe > self.pos:
+                        out.append(self._text(self.buf[self.pos:safe]))
+                        self.pos = safe
+                    break
+                if i > self.pos:
+                    out.append(self._text(self.buf[self.pos:i]))
+                self.call_at = i
+                self.pos = i + len(open_tag)
+                self.block_from = self.pos
+                self.in_call = True
+                continue
+            j = self.buf.find(close_tag, self.block_from)
+            if j < 0:
+                if final:
+                    block = self.buf[self.block_from:]
+                    self.pos = len(self.buf)
+                    self._emit_block(block, out)
+                break
+            block = self.buf[self.block_from:j]
+            self.pos = j + len(close_tag)
+            self._emit_block(block, out)
+            if self.max_calls is not None and self.index + 1 >= self.max_calls:
+                break
+        return out
+
     def _drain(self, final: bool) -> list[dict]:
         """按缓冲区当前的进展推进状态机。
 
@@ -453,6 +775,8 @@ class ToolStream:
         Returns:
             本趟产出的增量，按发出顺序排列。
         """
+        if self.deferred:
+            return self._drain_deferred(final)
         mk = self.markers
         out: list[dict] = []
         while True:
@@ -465,6 +789,8 @@ class ToolStream:
                     break
                 self.pos = i + len(mk["tool_open"])
                 self.in_call = True
+                self.call_at = i
+                self.malformed = False
                 self.index += 1
                 self.call_id = "call_" + uuid.uuid4().hex[:24]
                 self.function = ""
@@ -495,13 +821,84 @@ class ToolStream:
                 out += self._close_param()
                 continue
 
+            if not self.name_sent and self.specs:
+                # 退化写法：模型把函数名写成了自己的标签，没有 ``<function=``。
+                # agent 历史长到十几轮之后偶发，实测形状是
+                # ``<tool_call>\n<list_dir>\n<parameter=path>\ndocs``。名字在
+                # schema 里认得出，就把这个标签当 ``<function=名字>`` 收下——
+                # 丢掉它等于让 harness 报 unknown tool ""、整轮会话失败。
+                bare = self._bare_name_tag()
+                if bare is not None:
+                    name, after = bare
+                    self.function = name
+                    d = self._delta("", name)
+                    self.name_sent = True
+                    if d:
+                        out.append(d)
+                    self.pos = after
+                    continue
             nxt = self._next_marker()
             if nxt is None:
                 break                           # 等标记收完整（见上）
             pos, kind, name = nxt
+            if (kind == "fn" and not name) or (kind != "fn" and not self.name_sent):
+                # 调用块里始终没有函数名：模型把 ``<function=名字>`` 丢了（W8A8
+                # 下偶发），或者它直接写了参数正文。这里绝不产出 ``name=""`` 的
+                # 调用——enginex 的 qwen3_coder 在同样输入下交出的是正文，外壳
+                # 照做。空名字的调用会被客户端当成 unknown tool，而按
+                # toolCallId 对齐工具来源的 harness 会直接判整轮会话失败。
+                self.malformed = True
+                if kind == "call_close":
+                    stop = pos + len(mk["tool_close"])
+                    body_from = self.call_at + len(mk["tool_open"])
+                    salv = self._salvage(self.buf[body_from:stop])
+                    if salv is not None:
+                        salv_name, salv_args = salv
+                        d = self._delta(json.dumps(salv_args, ensure_ascii=False),
+                                        salv_name)
+                        if d:
+                            out.append(d)
+                        print(f"[tool] salvaged block as {salv_name}: "
+                              f"{self.buf[self.call_at:stop][:200]!r}", flush=True)
+                        self.function = salv_name
+                        self.name_sent = True
+                        self.malformed = False
+                        self.args_open = False
+                        self.pos = stop
+                        self.in_call = False
+                        self.param = None
+                        continue
+                    # 留一条现场记录：模型究竟是漏了 ``<function=``，还是把标记
+                    # 的后半个写坏了（``</parameter`` 少了 ``>``）。排查量化对
+                    # 结构 token 的影响时，这一行比任何猜测都直接。
+                    print(f"[tool] nameless block -> content: "
+                          f"{self.buf[self.call_at:stop][:200]!r}", flush=True)
+                    # 种子里的 ``<tool_call>`` 是 prompt 的强制开头，退回正文时
+                    # 不能再复制一遍。
+                    head = "" if self.call_at < self.seed_len else mk["tool_open"]
+                    out.append(self._text(head + self.buf[body_from:stop]))
+                    self.pos = stop
+                    self.in_call = False
+                    self.param = None
+                    self.malformed = False
+                    continue
+                if kind in ("fn", "param"):
+                    tag = mk["function_open"] if kind == "fn" else mk["param_open"]
+                    self.pos = self._marker_name(pos, tag)[0] + 1
+                else:
+                    self.pos = pos + len(mk["function_close"])
+                continue
             if kind == "fn":
-                self.function = name
-                d = self._delta("", name) if not self.name_sent else None
+                self.function = self._repair_name(name)
+                if self.specs and self.function not in self.specs:
+                    # 名字认得不像任何一个声明的工具：宁可退回正文，也不发一条
+                    # 客户端必然判 unknown tool 的调用。
+                    print(f"[tool] unknown name {self.function!r} in "
+                          f"{self.buf[self.call_at:pos + 40][:200]!r}", flush=True)
+                    self.malformed = True
+                    self.pos = self._marker_name(pos, mk["function_open"])[0] + 1
+                    continue
+                d = self._delta("", self.function) if not self.name_sent else None
                 self.name_sent = True
                 if d:
                     out.append(d)
@@ -537,7 +934,16 @@ class ToolStream:
             self.pos = pos + len(mk["function_close"])
         # 被 token 预算截断的调用：右括号不能缺，否则累积出来的 arguments 解析
         # 不动，而调用本身已经完整（参数值可能只缺尾部）。
-        if final and self.in_call and self.args_open:
+        if final and self.in_call and (self.malformed or not self.name_sent):
+            # 截断时连函数名都没写出来：这块就不是调用，把剩下的原文交给正文，
+            # 别拼一条半截的调用出去。
+            body_from = self.call_at + len(mk["tool_open"])
+            head = "" if self.call_at < self.seed_len else mk["tool_open"]
+            out.append(self._text(head + self.buf[body_from:]))
+            self.in_call = False
+            self.param = None
+            self.malformed = False
+        elif final and self.in_call and self.args_open:
             d = self._delta("}")
             if d:
                 out.append(d)

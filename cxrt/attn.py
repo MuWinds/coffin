@@ -53,7 +53,7 @@ class AttnShim:
             [p] * 12 + [ctypes.c_double, i, i, i, i, p])
         self.delta_prologue_batch = shim.export(
             "coffin_delta_prologue_batch",
-            [p] * 12 + [ctypes.c_double, i, i, i, i, i, p])
+            [p] * 12 + [ctypes.c_double, i, i, i, i, i, ll, ll, ll, ll, ll, p])
         self.delta_prep_seq = shim.export(
             "coffin_delta_prep_seq",
             [p] * 10 + [ctypes.c_double, i, i, i, i, i, i, i, i, i, p])
@@ -64,7 +64,7 @@ class AttnShim:
         # 可失败：paged 池的形状不合时返回非 0，调用方回退逐张量写回。
         self.kv_pool_store = shim.export_code(
             "coffin_kv_pool_store",
-            [p, p, p, p, p, p, p, p, p, i, i, i, i, i, i, p])
+            [p, p, p, p, p, p, p, p, p, i, i, i, i, i, i, i, p])
         self.rope_apply = shim.export(
             "coffin_rope_apply", [p, p, p, p, p, p, ll, ll, ll, ll, ll, p])
         self.kv_quant = shim.export(

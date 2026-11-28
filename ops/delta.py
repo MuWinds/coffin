@@ -32,6 +32,17 @@ from backends import ops as bops
 #: 是分块内累积和的差，上三角必须在 exp 之前干掉；每层每个分块都分配并填充这份
 #: 掩码纯属额外开销。
 _UPPER_MASK: dict[tuple[int, int | None], torch.Tensor] = {}
+_EYE_CACHE: dict[tuple[int, torch.dtype, int | None], torch.Tensor] = {}
+
+
+def _eye_cached(n: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """返回缓存的 ``[n, n]`` 单位阵，免去每层分块三角求逆时重复分配。"""
+    key = (n, dtype, device.index)
+    e = _EYE_CACHE.get(key)
+    if e is None:
+        e = torch.eye(n, dtype=dtype, device=device)
+        _EYE_CACHE[key] = e
+    return e
 
 
 def _upper_mask(n: int, device: torch.device) -> torch.Tensor:
@@ -133,7 +144,7 @@ def chunked_delta(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Te
     # `if platform`；放进后端则两个平台跑同一个文件，一字不改。
     bn = H * nc
     ut2 = ut.reshape(bn, L, L)
-    eye = torch.eye(L, dtype=ut.dtype, device=ut.device).expand(bn, L, L)
+    eye = _eye_cached(L, ut.dtype, ut.device).expand(bn, L, L)
     ut_inv = bops.triangular_solve(ut2, eye)
     nv = torch.bmm(ut_inv, vb.reshape(bn, L, dv)).reshape(H, nc, L, dv)
     kcd = torch.bmm(ut_inv, dkb.reshape(bn, L, dk)).reshape(H, nc, L, dk)

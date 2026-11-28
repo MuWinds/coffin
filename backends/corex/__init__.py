@@ -475,6 +475,9 @@ _MOE_OPS: Any = None
 #: 四卡 P2P 归约 ABI 句柄。``None`` 表示还没编过。
 _P2P_OPS: Any = None
 
+#: 四卡 TP4 解码融合整层 ABI 句柄。``None`` 表示还没编过。
+_TP4_DECODE_OPS: Any = None
+
 #: 分组张量核转置激活缓存：``(rows, k, device)`` → ``[k, rows]`` int8。
 _MOE_AT_SCRATCH: dict = {}
 
@@ -487,6 +490,16 @@ def _p2p_ops() -> Any:
 
         _P2P_OPS = open_runtime().build_p2p(_arch() or DEFAULT_ARCH)
     return _P2P_OPS
+
+
+def _tp4_decode_ops() -> Any:
+    """返回四卡 TP4 解码融合整层的 ABI 面，首次调用时编译并装载。"""
+    global _TP4_DECODE_OPS
+    if _TP4_DECODE_OPS is None:
+        from cxrt import open_runtime
+
+        _TP4_DECODE_OPS = open_runtime().build_tp4_decode(_arch() or DEFAULT_ARCH)
+    return _TP4_DECODE_OPS
 
 
 def _moe_at_scratch(tokens: int, k: int, device: torch.device) -> torch.Tensor:
@@ -693,10 +706,12 @@ def _gemv_nk(nkw: torch.Tensor, ws: torch.Tensor, act: torch.Tensor) -> torch.Te
                    128, unroll, _GEMV_NK_WIDTH, stream)
         return out
     rows = int(act.shape[0])
+    # 多行（M >= 4）且 N 足够宽（如 lm_head）时默认用 W=2，把每步激活读摊到两列上。
+    width_m = _GEMV_NK_WIDTH or (2 if rows >= 4 and n >= 1024 else 1)
     if rows <= _ROW_CHUNK:
         out = torch.empty((rows, n), dtype=act.dtype, device=act.device)
         shim.nk_i8_m(w_ptr, act.data_ptr(), xcode, s_ptr, n, k, rows,
-                     out.data_ptr(), 128, unroll, _GEMV_NK_WIDTH, stream)
+                     out.data_ptr(), 128, unroll, width_m, stream)
         return out
     out = torch.empty((rows, n), dtype=act.dtype, device=act.device)
     for start in range(0, rows, _ROW_CHUNK):
@@ -706,7 +721,7 @@ def _gemv_nk(nkw: torch.Tensor, ws: torch.Tensor, act: torch.Tensor) -> torch.Te
             chunk = chunk.contiguous()
         dst = out[start:stop]
         shim.nk_i8_m(w_ptr, chunk.data_ptr(), xcode, s_ptr, n, k, stop - start,
-                     dst.data_ptr(), 128, unroll, _GEMV_NK_WIDTH, stream)
+                     dst.data_ptr(), 128, unroll, width_m, stream)
     return out
 
 
@@ -2050,22 +2065,21 @@ def kv_pool_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch.
                   slot: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor,
                   ksc: torch.Tensor, vsc: torch.Tensor, layer: int,
                   head_major: bool) -> bool:
-    """一次启动把一层的一个 token 写进 paged k/v 池。
+    """一次启动把一层的单行或多行 token 写进 paged k/v 池。
 
-    ``PagedCache.write_slot`` 原来是五次发射：一次 ``full_like`` 造层号张量、再四次
-    ``index_put_``。全注意力层每层一次、10 层就是每步 50 次发射，而它们写的是同一个
-    ``[layer, slot]`` 单元、搬的字节只有 ``nkv * hd``。层号在这里是主机侧常量，所以那次
-    ``full_like`` 也不必存在。
+    ``PagedKVCache.write_slot`` / ``write_rows`` / ``write_range`` 原来是五次发射：一次
+    ``full_like`` 造层号张量、再四次 ``index_put_``。批解码下 10 个全注意力层累计 50 次
+    高开销索引写入，改走本核后每层 1 次发射。层号是主机侧常量，``full_like`` 也不再需要。
 
-    形状不合（多槽位、非连续、dtype 不符、层号越界）时返回 ``False``，调用方照旧走逐张量
-    写回。
+    形状不合（非 CUDA、非连续、dtype 不符、层号越界或行数超网格上限）时返回 ``False``，
+    调用方照旧走逐张量写回。
 
     Args:
-        k: ``[nkv, hd]`` int8 key 行。
-        v: 同形状的 value 行。
-        ks: ``[nkv]`` fp32 key scale。
+        k: ``[nkv, hd]`` 或 ``[rows, nkv, hd]`` int8 key。
+        v: 同形状的 value。
+        ks: ``[nkv]`` 或 ``[rows, nkv]`` fp32 key scale。
         vs: 同形状的 value scale。
-        slot: ``[1]`` CUDA int32/int64 槽位号，设备上读。
+        slot: ``[rows]``（单行可为标量或 ``[1]``）CUDA int32/int64 槽位号，设备上读。
         kc: ``[layers, slots, nkv, hd]`` 或 ``[layers, nkv, slots, hd]`` int8 池。
         vc: 同上。
         ksc: ``[layers, slots, nkv]`` 或 ``[layers, nkv, slots]`` fp32。
@@ -2079,13 +2093,29 @@ def kv_pool_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch.
     Raises:
         RuntimeError: 扩展不可用（此时不会返回 ``False``，而不是静默降级）。
     """
-    nkv, hd = int(k.shape[0]), int(k.shape[1])
+    if (not k.is_cuda or not kc.is_cuda or k.dtype != torch.int8 or v.dtype != torch.int8
+            or ks.dtype != torch.float32 or vs.dtype != torch.float32
+            or slot.dtype not in (torch.int32, torch.int64)):
+        return False
+    if k.dim() == 2:
+        rows, nkv, hd = 1, int(k.shape[0]), int(k.shape[1])
+    elif k.dim() == 3:
+        rows, nkv, hd = int(k.shape[0]), int(k.shape[1]), int(k.shape[2])
+    else:
+        return False
+    if (rows <= 0 or rows > 65535 or int(slot.numel()) != rows
+            or layer < 0 or layer >= int(kc.shape[0])):
+        return False
+    if (not k.is_contiguous() or not v.is_contiguous()
+            or not ks.is_contiguous() or not vs.is_contiguous()
+            or not slot.is_contiguous()):
+        return False
     # 池的两种布局：``head_major`` 时槽位轴在 size(2)，否则在 size(1)。
     nslots = int(kc.shape[2] if head_major else kc.shape[1])
     code = _attn_ops().shim.kv_pool_store(_ptr(k), _ptr(v), _ptr(ks), _ptr(vs), _ptr(slot),
                                           _ptr(kc), _ptr(vc), _ptr(ksc), _ptr(vsc), nkv, hd,
                                           nslots, int(layer), 1 if head_major else 0,
-                                          1 if slot.dtype == torch.int64 else 0,
+                                          1 if slot.dtype == torch.int64 else 0, rows,
                                           _stream() or 0)
     return code == 0
 
@@ -2579,11 +2609,23 @@ def delta_prologue_batch(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
         RuntimeError: 扩展不可用。
     """
     rows, nv, dk, dv = (int(v.shape[0]), int(v.shape[1]), int(q.shape[2]),
-                       int(v.shape[2]))
+                        int(v.shape[2]))
+    if q.stride(2) != 1 or (q.shape[1] > 1 and q.stride(1) != dk):
+        q = q.contiguous()
+    if k.stride(2) != 1 or (k.shape[1] > 1 and k.stride(1) != dk):
+        k = k.contiguous()
+    if v.stride(2) != 1 or (v.shape[1] > 1 and v.stride(1) != dv):
+        v = v.contiguous()
+    if b.stride(1) != 1:
+        b = b.contiguous()
+    if a.stride(1) != 1:
+        a = a.contiguous()
     _attn_ops().shim.delta_prologue_batch(_ptr(q), _ptr(k), _ptr(v), _ptr(b), _ptr(a),
                                           _ptr(neg_expA), _ptr(dt_bias), _ptr(q_out),
                                           _ptr(k_out), _ptr(v_out), _ptr(beta), _ptr(g),
                                           float(qscale), int(rep), rows, nv, dk, dv,
+                                          int(q.stride(0)), int(k.stride(0)), int(v.stride(0)),
+                                          int(b.stride(0)), int(a.stride(0)),
                                           _stream() or 0)
 
 

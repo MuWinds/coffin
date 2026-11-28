@@ -294,7 +294,7 @@ class LLMEngine:
             events: list[tuple[Sequence, int | None, bool]] = []
             for seq, logits in zip(seqs, logits_list):
                 seq.prefill_s = group_s
-                tok = runner.sample(logits, seq.params.temperature)
+                tok = runner.sample(logits, seq.params, seq.penalty_ids())
                 events += self._commit(seq, tok)
             return events
 
@@ -324,7 +324,7 @@ class LLMEngine:
                 seq.prefill_s = runner.last_prefill_s
                 self.last_matched = seq.matched
                 seq.status = SequenceStatus.RUNNING
-                tok = runner.sample(logits, seq.params.temperature)
+                tok = runner.sample(logits, seq.params, seq.penalty_ids())
                 events += self._commit(seq, tok)
                 continue
             # 先准入：匹配基数前缀会认领它能共享的那些块，容量检查因此正好不必
@@ -348,7 +348,7 @@ class LLMEngine:
             # ``prefill_chunk`` 已经记下它产出的东西；在这里读回来，这个字段
             # 才是「跑完的 prompt 最终落在哪个 logits」的唯一记录，而不是返回值
             # 的第二份拷贝。
-            tok = runner.sample(seq.prefill_logits, seq.params.temperature)
+            tok = runner.sample(seq.prefill_logits, seq.params, seq.penalty_ids())
             events += self._commit(seq, tok)
         return events
 
@@ -515,7 +515,7 @@ class LLMEngine:
                 events.append((seq, tok, False))
             if finished:
                 continue
-            nxt = self.runner.sample(row_logits, seq.params.temperature)
+            nxt = self.runner.sample(row_logits, seq.params, seq.penalty_ids())
             events += self._commit(seq, nxt)
         return events
 

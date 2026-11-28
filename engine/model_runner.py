@@ -41,11 +41,13 @@ Constraints:
 from __future__ import annotations
 
 import os
+import random
 import time
 from typing import TYPE_CHECKING
 
 import torch
 
+from utils import token_mail
 from .sequence import SequenceStatus
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -298,17 +300,25 @@ class ModelRunner:
             if self.pc.seq is not None:
                 seq.block_table = list(self.pc.seq.blocks)
             seq.prefill_cursor = seq.num_tokens
-        elif self.batching and (self._row_owner
-                              or os.environ.get("COFFIN_NO_DENSE_PREFILL") == "1"):
+        elif self.bm is not None:
+            # 只要挂了块管理器（开了批处理，或只挂前缀缓存），KV 就必须落在分页
+            # 槽里。此前这里写的是 ``self.batching and (self._row_owner or env)``
+            # ——批处理引擎里**第一条**请求恰好满足 ``not self._row_owner``，于是
+            # 落到下面的稠密单发：那条路写的是模型自带的单行 KV，分页池里没有它
+            # 的任何写入，解码时却又按池里的槽去读历史，读到的全是上一次请求的
+            # 残留。症状是同一个贪心请求给出互不相同的答案（135 token 的「3+4」
+            # 在 batch=4 上分别回过 2、24、2+2=5、2），并且越长的 prompt 越糟：
+            # agent 场景几千 token 的 prompt 因此全是乱码、永远吐不出 tool call。
+            # 稠密单发本身没错，它只在**完全没有池**时才成立，见下面的 else。
             self.begin_prefill(seq)
             logits = self.prefill_chunk(seq, seq.num_tokens - seq.prefill_cursor)
             if logits is None:                       # pragma: no cover - defensive
                 raise RuntimeError("prefill_chunk() did not finish the prompt")
         else:
-            # 批模式但当前没有任何序列占着批处理行 ⇒ 只有这一条在跑，走稠密单发。
-            # 两条路径的 KV 表示不同（这里是模型自带的单行状态，批处理是分页槽），
-            # 所以这个决定必须在这里定下，并对该序列的整个生命周期保持一致——
-            # 调度器会拦住第二条的准入，直到这条结束，见 ``Scheduler.schedule``。
+            # 没有任何块管理器（单流、不挂前缀缓存）⇒ 模型自带的单行 KV 就是唯一
+            # 的 KV，稠密单发在这里才是自洽的。一旦挂了池，走到这里就意味着请求
+            # 的 KV 会写去池外、解码却从池里读，所以上面用 ``self.bm is not None``
+            # 把它挡掉了。
             _trace = os.environ.get("COFFIN_PREFILL_TRACE") == "1"
             _t = time.perf_counter() if _trace else 0.0
             self.model.reset()
@@ -725,7 +735,7 @@ class ModelRunner:
         for seq in seqs:
             self.begin_token(seq)
             logits = self.decode_step(seq, seq.token_ids[-1])
-            out.append(self.sample(logits, seq.params.temperature))
+            out.append(self.sample(logits, seq.params, seq.penalty_ids()))
         return out
 
     @torch.inference_mode()
@@ -893,32 +903,76 @@ class ModelRunner:
         out: list[int] = []
         for seq in seqs:
             row = logits[seq.row] if logits.shape[0] > 1 else logits[0]
-            out.append(ModelRunner.sample(row, seq.params.temperature))
+            out.append(ModelRunner.sample(row, seq.params, seq.penalty_ids()))
         return out
 
     @staticmethod
-    def sample(logits: torch.Tensor, temperature: float) -> int:
+    def sample(logits: torch.Tensor, params, history=None) -> int:
         """从 ``logits`` 里挑一个 token。
 
-        Gloo 张量并行下随机采样由 rank 0 定稿并广播；各 rank 的 logits 有舍入差异时，
-        独立抽样会让 KV 状态从下一个 token 起永久分叉。贪心路径结果确定，不通信。
+        官方 Occamy 的推荐解码是 ``temperature=1.0``、``top_p=0.95``、
+        ``top_k=20``、``presence_penalty=1.5``。缺了后三项，1.0 温度会在 24.8 万
+        词表的长尾里乱蹦（实测输出中英日混排），而不给温度就是 greedy，长生成会
+        直接打转（「西湖、西湖、西湖」「# # # #」）——所以四件事一起做。
+
+        张量并行下随机采样由 rank 0 定稿并通过共享内存信箱（``utils.token_mail``）
+        公布；其余 rank 不再本地采样，直接等这份结果，既省一次整词表的采样，也
+        避免各 rank 的 multinomial 在 CoreX 上偶发卡死把整组拖进 abort。贪心路径
+        结果确定，不通信。
 
         Args:
             logits: ``[vocab]`` 的 logits，可能是 bf16。
-            temperature: 取 ``0`` 时选 argmax；采样路径会先升到 fp32，因为 bf16
-                的 softmax 会丢掉太多尾部概率。
+            params: :class:`engine.sequence.SamplingParams`；读 ``temperature``、
+                ``top_p``、``top_k``、``presence_penalty``。
+            history: 已出现过的 token 集合，供 presence penalty 使用；``None``
+                表示不罚。
 
         Returns:
             采样出的 token id。
         """
-        if temperature > 0:
-            p = torch.softmax(logits.float() / temperature, dim=-1)
-            token = int(torch.multinomial(p, 1))
-            dist = torch.distributed
-            if dist.is_initialized() and dist.get_backend() == "gloo":
-                agreed = torch.tensor([token if dist.get_rank() == 0 else 0],
-                                      dtype=torch.int64)
-                dist.broadcast(agreed, src=0)
-                token = int(agreed[0])
-            return token
-        return int(logits.argmax())
+        temp = float(getattr(params, "temperature", 0.0) or 0.0)
+        top_p = float(getattr(params, "top_p", 1.0) or 1.0)
+        top_k = int(getattr(params, "top_k", 0) or 0)
+        penalty = float(getattr(params, "presence_penalty", 0.0) or 0.0)
+
+        if temp <= 0 and penalty <= 0:
+            return int(logits.argmax())
+        if temp > 0 and not token_mail.is_leader():
+            # 本地不采样；``-1`` 只是占位，信箱里拿到的是 rank0 定稿的那个 token。
+            return token_mail.agree(-1)
+
+        x = logits.float()
+        if penalty > 0 and history:
+            ids = sorted(history)
+            if ids:
+                dev = x.device
+                idx = torch.as_tensor(ids, dtype=torch.long, device=dev)
+                x.index_add_(0, idx, torch.full((idx.numel(),), -penalty, dtype=x.dtype, device=dev))
+        if temp <= 0:
+            return int(x.argmax())
+        x = x / temp
+        if top_k and top_k < x.numel():
+            vals, idx = torch.topk(x, top_k)
+            probs = torch.softmax(vals, dim=-1)
+            cand = idx
+        else:
+            probs = torch.softmax(x, dim=-1)
+            cand = None
+        # 候选已经按 logit 降序（topk 的返回值），核采样只需在序列上扫一遍。
+        sp, order = torch.sort(probs, descending=True)
+        keep = (torch.cumsum(sp, 0) - sp) < top_p if 0 < top_p < 1 else torch.ones_like(sp, dtype=torch.bool)
+        sp, order = sp[keep], order[keep]
+        if cand is not None:
+            order = cand[order]
+        probs_list = sp.tolist()
+        ids_list = order.tolist() if cand is not None else None
+        u = random.random()
+        acc = 0.0
+        picked = len(probs_list) - 1
+        for i, pr in enumerate(probs_list):
+            acc += pr
+            if u <= acc:
+                picked = i
+                break
+        tok = int(ids_list[picked] if ids_list is not None else picked)
+        return token_mail.agree(tok) if temp > 0 else tok
