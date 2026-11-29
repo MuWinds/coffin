@@ -5,7 +5,7 @@ Module: ``coffin/cxrt``。只 import ``ctypes`` 与 ``cxrt.*``，**不 import to
 供 TP4 的单流（B=1）和批解码（B=2..8）共用。
 
 Constraints:
-    * 签名必须与 ``backends/corex/kernels/abi/tp4_decode_abi.cu`` 逐字一致。
+    * 签名由 ``abi.json`` 提供（构建期从 ``kernels/tp4_decode.cu`` 抽），不再手写副本。
     * 句柄持有的是裸设备指针，调用方负责保证所有权重、状态与 KV 池张量在句柄释放前存活。
 """
 
@@ -26,42 +26,16 @@ class Tp4DecodeShim:
         Args:
             shim: 已装载的 ``libcoffin_tp4_decode.so``。
         """
-        p = ctypes.c_void_p
-        i = ctypes.c_int
-        ll = ctypes.c_longlong
         u64 = ctypes.c_uint64
-        d = ctypes.c_double
-        pu64 = ctypes.POINTER(u64)
 
-        self._moe_prepare = shim.export(
-            "coffin_tp4_moe_prepare",
-            [p] * 11 + [u64] * 8 + [ll, i] + [i] * 5 + [d, i, i, pu64],
-        )
-        self.moe_run = shim.export(
-            "coffin_tp4_moe_run",
-            [u64, p, p, p, i, ll, p],
-        )
-        self._lin_prepare = shim.export(
-            "coffin_tp4_lin_prepare",
-            [p] * 11 + [u64] * 8 + [ll, i] + [i] * 5 + [d, d, i, i, pu64],
-        )
-        self.lin_run = shim.export(
-            "coffin_tp4_lin_run",
-            [u64, p, p, p, i, i, ll, p],
-        )
-        self._full_prepare = shim.export(
-            "coffin_tp4_full_prepare",
-            [p] * 16 + [u64] * 8 + [ll, i] + [i] * 10 + [d, d, i, i, pu64],
-        )
-        self.full_run = shim.export(
-            "coffin_tp4_full_run",
-            [u64, p, p, p, p, p, p, i, i, i, ll, p],
-        )
-        self.decode_layers = shim.export(
-            "coffin_tp4_decode_layers",
-            [i, p, p, p, p, p, p, p, p, p, i, i, i, ll, p],
-        )
-        self._free = shim.export("coffin_tp4_free", [u64])
+        self._moe_prepare = shim.export("coffin_tp4_moe_prepare")
+        self.moe_run = shim.export("coffin_tp4_moe_run")
+        self._lin_prepare = shim.export("coffin_tp4_lin_prepare")
+        self.lin_run = shim.export("coffin_tp4_lin_run")
+        self._full_prepare = shim.export("coffin_tp4_full_prepare")
+        self.full_run = shim.export("coffin_tp4_full_run")
+        self.decode_layers = shim.export("coffin_tp4_decode_layers")
+        self._free = shim.export("coffin_tp4_free")
         self.path = shim.path
 
     def moe_prepare(self, *args) -> int:

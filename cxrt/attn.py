@@ -16,7 +16,6 @@ Constraints:
 
 from __future__ import annotations
 
-import ctypes
 from pathlib import Path
 from typing import Any
 
@@ -35,63 +34,34 @@ class AttnShim:
         Args:
             shim: 已装载的共享库。
         """
-        p = ctypes.c_void_p
-        i = ctypes.c_int
-        ll = ctypes.c_longlong
-        self.silu_mul = shim.export(
-            "coffin_silu_mul", [p, p, p, ll, ll, ll, ll, ll, i, p])
-        self.silu_mul_quant = shim.export(
-            "coffin_silu_mul_quant", [p, p, p, p, p, ll, ll, ll, ll, ll, i, p])
+        self.silu_mul = shim.export("coffin_silu_mul")
+        self.silu_mul_quant = shim.export("coffin_silu_mul_quant")
         # 门控 delta：``record`` 为空指针就是「不记录」那条（三个入口共用）。
-        self.delta = shim.export(
-            "coffin_delta", [p, p, p, p, p, p, p, p, i, i, i, i, i, i, p])
-        self.delta_commit = shim.export(
-            "coffin_delta_commit", [p, p, p, i, i, i, i, p])
+        self.delta = shim.export("coffin_delta")
+        self.delta_commit = shim.export("coffin_delta_commit")
         # 线性注意力的头前处理（prologue / batch / 分块预填充）。
-        self.delta_prologue = shim.export(
-            "coffin_delta_prologue",
-            [p] * 12 + [ctypes.c_double, i, i, i, i, p])
-        self.delta_prologue_batch = shim.export(
-            "coffin_delta_prologue_batch",
-            [p] * 12 + [ctypes.c_double, i, i, i, i, i, ll, ll, ll, ll, ll, p])
-        self.delta_prep_seq = shim.export(
-            "coffin_delta_prep_seq",
-            [p] * 10 + [ctypes.c_double, i, i, i, i, i, i, i, i, i, p])
-        self.hyper_norm = shim.export(
-            "coffin_hyper_norm", [p, p, p, i, i, i, ctypes.c_double, i, p])
-        self.kv_store = shim.export(
-            "coffin_kv_store", [p, p, p, p, p, p, p, p, p, i, i, i, i, p])
+        self.delta_prologue = shim.export("coffin_delta_prologue")
+        self.delta_prologue_batch = shim.export("coffin_delta_prologue_batch")
+        self.delta_prep_seq = shim.export("coffin_delta_prep_seq")
+        self.hyper_norm = shim.export("coffin_hyper_norm")
+        self.kv_store = shim.export("coffin_kv_store")
         # 可失败：paged 池的形状不合时返回非 0，调用方回退逐张量写回。
-        self.kv_pool_store = shim.export_code(
-            "coffin_kv_pool_store",
-            [p, p, p, p, p, p, p, p, p, i, i, i, i, i, i, i, p])
-        self.rope_apply = shim.export(
-            "coffin_rope_apply", [p, p, p, p, p, p, ll, ll, ll, ll, ll, p])
-        self.kv_quant = shim.export(
-            "coffin_kv_quant", [p, p, p, ll, ll, ll, i, p])
+        self.kv_pool_store = shim.export_code("coffin_kv_pool_store")
+        self.rope_apply = shim.export("coffin_rope_apply")
+        self.kv_quant = shim.export("coffin_kv_quant")
         # 解码路径的融合链：``record`` 为空指针就是「不记录」那条，``*_code`` 是目的地与
         # 门投影各自的 dtype 码。几何不合时返回非 0，调用方必须退回三算子链。
-        self.delta_normed = shim.export_code(
-            "coffin_delta_normed",
-            [p] * 11 + [ctypes.c_double] + [i] * 6 + [p, i, i, p])
-        self.delta_normed_seq = shim.export_code(
-            "coffin_delta_normed_seq",
-            [p] * 11 + [ctypes.c_double] + [i] * 7 + [ll] * 5 + [p, i, i, p])
+        self.delta_normed = shim.export_code("coffin_delta_normed")
+        self.delta_normed_seq = shim.export_code("coffin_delta_normed_seq")
         # 注意力切片 + 合并（四个公开入口共用一个出口）。几何不合回非 0。
-        self.attn_slice = shim.export_code(
-            "coffin_attn_slice",
-            [p] * 13 + [ctypes.c_double] + [i] * 12 + [p])
+        self.attn_slice = shim.export_code("coffin_attn_slice")
         # QSA 的两条：稀疏注意力（只读选中位置）与块 key（gather+池化+norm+RoPE）。
-        self.attn_sparse = shim.export(
-            "coffin_attn_sparse", [p] * 7 + [ctypes.c_double] + [i] * 6 + [p])
-        self.qsa_block_keys = shim.export(
-            "coffin_qsa_block_keys",
-            [p] * 8 + [i] * 7 + [ctypes.c_double] + [p])
+        self.attn_sparse = shim.export("coffin_attn_sparse")
+        self.qsa_block_keys = shim.export("coffin_qsa_block_keys")
         # bf16 flash attention：head dim 固定 128、非因果；几何不合回非 0，调用方
         # 退回「QK^T → softmax → PV」三算子链。这台卡上它是 bf16 自注意力唯一的
         # 张量核路径（wmma 没有 bf16 特化、cuDNN 的 FA 只吃 fp16）。
-        self.flash_attn = shim.export_code(
-            "coffin_flash_attn_bf16", [p] * 4 + [ll] * 7 + [ctypes.c_double, i, p])
+        self.flash_attn = shim.export_code("coffin_flash_attn_bf16")
         self.path = shim.path
 
 

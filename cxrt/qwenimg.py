@@ -1,4 +1,4 @@
-"""Qwen-Image-2.1 引擎专用算子面：``ctypes`` 直调 ``abi/qwenimg_abi.cu``，不 import torch。
+"""Qwen-Image-2.1 引擎专用算子面：``ctypes`` 直调 ``qwenimg.cu``，不 import torch。
 
 Module: ``coffin/cxrt``。只 import ``ctypes`` 与 ``cxrt.*``。
 
@@ -8,8 +8,8 @@ RMSNorm/GEMM/注意力不在这里重复，走 :class:`cxrt.norm.RMSNormOps`、
 :class:`cxrt.linalg.GemmOps`、:class:`cxrt.attn.AttnOps`。
 
 Constraints:
-    * 每个出口的 ``argtypes`` 必须与 ``kernels/abi/qwenimg_abi.cu`` 逐字对齐；``ctypes``
-      少写一个参数不会报错，只会把后面整体错位一格。
+    * 每个出口的类型由 ``abi.json`` 提供（构建期从 ``kernels/qwenimg.cu`` 抽），
+      这里不再手写 ``argtypes`` 副本。
     * ``avgdown``/``dupup`` 的输出形状由调用方给（MOSS 那边是内核自己算，这里两边都
       有 ``factor`` 参与，让调用方显式算反而少一类猜错的机会）。
 """
@@ -31,7 +31,7 @@ _D = ctypes.c_double
 
 
 class QwenImgShim:
-    """``qwenimg_abi.cu`` 的薄转发层。"""
+    """``qwenimg.cu`` 的薄转发层。"""
 
     def __init__(self, shim: Shim) -> None:
         """绑定出口。
@@ -39,34 +39,25 @@ class QwenImgShim:
         Args:
             shim: 已装载的共享库。
         """
-        self.tanh = shim.export("coffin_qi_tanh", [_P, _P, _LL, _I, _P])
-        self.sub = shim.export("coffin_qi_sub", [_P, _P, _P, _LL, _I, _P])
-        self.gelu = shim.export("coffin_qi_gelu", [_P, _P, _LL, _I, _P])
-        self.gelu_erf = shim.export("coffin_qi_gelu_erf", [_P, _P, _LL, _I, _P])
-        self.scale = shim.export("coffin_qi_scale", [_P, _P, _LL, _D, _I, _P])
-        self.ln = shim.export("coffin_qi_ln", [_P] * 4 + [_I, _I, _D, _I, _P])
-        self.l2norm = shim.export("coffin_qi_l2norm", [_P, _P, _P, _I, _LL, _D, _D, _I, _P])
-        self.avgdown = shim.export("coffin_qi_avgdown",
-                                   [_P, _P, _I, _I, _I, _I, _I, _I, _I, _I, _I, _I, _P])
-        self.dupup = shim.export("coffin_qi_dupup",
-                                 [_P, _P, _I, _I, _I, _I, _I, _I, _I, _I, _I, _I, _P])
-        self.conv2d_ds = shim.export("coffin_qi_conv2d_ds",
-                                     [_P] * 4 + [_I] * 6 + [_I, _P])
-        self.conv3x3 = shim.export("coffin_qi_conv3x3_tiled",
-                                   [_P] * 4 + [_I] * 4 + [_I, _P])
-        self.im2col9 = shim.export("coffin_qi_im2col9", [_P, _P] + [_I] * 6 + [_P])
-        self.w9 = shim.export("coffin_qi_w9", [_P, _P, _I, _I, _I, _P])
-        self.blit_cols = shim.export("coffin_qi_blit_cols", [_P] * 3 + [_I] * 6 + [_P])
-        self.rope_int = shim.export("coffin_qi_rope_int",
-                                    [_P] * 6 + [_I] * 5 + [_I, _P])
-        self.blk_attn = shim.export("coffin_qi_blk_attn",
-                                    [_P] * 6 + [_I] * 3 + [_D, _I, _P])
-        self.split_heads = shim.export("coffin_qi_split_heads",
-                                       [_P, _P, _I, _I, _I, _I, _P])
-        self.merge_heads = shim.export("coffin_qi_merge_heads",
-                                       [_P, _P, _I, _I, _I, _I, _P])
-        self.mask_blk = shim.export("coffin_qi_mask_blk",
-                                    [_P] * 3 + [_I, _I, _I, _D, _I, _P])
+        self.tanh = shim.export("coffin_qi_tanh")
+        self.sub = shim.export("coffin_qi_sub")
+        self.gelu = shim.export("coffin_qi_gelu")
+        self.gelu_erf = shim.export("coffin_qi_gelu_erf")
+        self.scale = shim.export("coffin_qi_scale")
+        self.ln = shim.export("coffin_qi_ln")
+        self.l2norm = shim.export("coffin_qi_l2norm")
+        self.avgdown = shim.export("coffin_qi_avgdown")
+        self.dupup = shim.export("coffin_qi_dupup")
+        self.conv2d_ds = shim.export("coffin_qi_conv2d_ds")
+        self.conv3x3 = shim.export("coffin_qi_conv3x3_tiled")
+        self.im2col9 = shim.export("coffin_qi_im2col9")
+        self.w9 = shim.export("coffin_qi_w9")
+        self.blit_cols = shim.export("coffin_qi_blit_cols")
+        self.rope_int = shim.export("coffin_qi_rope_int")
+        self.blk_attn = shim.export("coffin_qi_blk_attn")
+        self.split_heads = shim.export("coffin_qi_split_heads")
+        self.merge_heads = shim.export("coffin_qi_merge_heads")
+        self.mask_blk = shim.export("coffin_qi_mask_blk")
         self.path = shim.path
 
 

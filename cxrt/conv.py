@@ -16,7 +16,6 @@ Constraints:
 
 from __future__ import annotations
 
-import ctypes
 from pathlib import Path
 from typing import Any
 
@@ -40,17 +39,9 @@ class ConvShim:
         Args:
             shim: 已装载的共享库。
         """
-        p = ctypes.c_void_p
-        i = ctypes.c_int
-        ll = ctypes.c_longlong
-        # ``Shim.export`` 自己追加 ``err`` / ``errlen``，所以每个列表只列到 ``stream``
-        # 为止。多列两项会让 ctypes 在调用点报 "takes at least N arguments"。
-        self.conv1d_silu = shim.export(
-            "coffin_conv1d_silu", [p, p, p, p, i, p])
-        self.conv1d_silu_seq = shim.export(
-            "coffin_conv1d_silu_seq", [p, p, p, p, i, i, ll, p])
-        self.conv1d_silu_batch = shim.export(
-            "coffin_conv1d_silu_batch", [p, p, p, p, i, i, ll, ll, ll, p])
+        self.conv1d_silu = shim.export("coffin_conv1d_silu")
+        self.conv1d_silu_seq = shim.export("coffin_conv1d_silu_seq")
+        self.conv1d_silu_batch = shim.export("coffin_conv1d_silu_batch")
         self.path = shim.path
 
 

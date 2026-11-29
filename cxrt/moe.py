@@ -19,7 +19,6 @@ Constraints:
 
 from __future__ import annotations
 
-import ctypes
 from pathlib import Path
 from typing import Any
 
@@ -38,34 +37,21 @@ class MoeShim:
         Args:
             shim: 已装载的共享库。
         """
-        p = ctypes.c_void_p
-        i = ctypes.c_int
-        ll = ctypes.c_longlong
-        self.shared_gate_scale = shim.export(
-            "coffin_shared_gate_scale", [p, p, p, p, i, i, ll, ll, ll, i, p])
-        self.moe_gather_sum = shim.export(
-            "coffin_moe_gather_sum", [p, p, p, p, i, i, i, i, i, i, p])
-        self.moe_router = shim.export(
-            "coffin_moe_router", [p, p, p, i, i, i, i, i, p])
-        self.moe_router_dispatch = shim.export(
-            "coffin_moe_router_dispatch", [p, p, p, p, i, i, i, p])
-        self.moe_dispatch = shim.export(
-            "coffin_moe_dispatch", [p, p, p, p, p, p, p, i, i, i, i, i, p])
+        self.shared_gate_scale = shim.export("coffin_shared_gate_scale")
+        self.moe_gather_sum = shim.export("coffin_moe_gather_sum")
+        self.moe_router = shim.export("coffin_moe_router")
+        self.moe_router_dispatch = shim.export("coffin_moe_router_dispatch")
+        self.moe_dispatch = shim.export("coffin_moe_dispatch")
         # 分组 int8 的「一个专家一趟」核：目的地 dtype 由调用方给（ABI 面没有 dtype 可读）。
-        self.grouped_i8_expert = shim.export(
-            "coffin_moe_grouped_i8_expert", [p, p, p, p, p, p, i, i, i, i, i, p])
+        self.grouped_i8_expert = shim.export("coffin_moe_grouped_i8_expert")
         # 分组 int8 的单趟核：``part`` 只在分片（``slices > 1``）时需要，nk 自动片数恒为 1。
-        self.grouped_i8 = shim.export(
-            "coffin_moe_grouped_i8", [p] * 7 + [i] * 6 + [p])
+        self.grouped_i8 = shim.export("coffin_moe_grouped_i8")
         # 预填充那条：先 ``transpose_i8`` 把激活摆成 k 主序，再进分组张量核。
-        self.transpose_i8 = shim.export("coffin_transpose_i8", [p, p, i, i, p])
-        self.grouped_i8_tcu = shim.export(
-            "coffin_moe_grouped_i8_tcu", [p] * 6 + [i] * 5 + [p])
+        self.transpose_i8 = shim.export("coffin_transpose_i8")
+        self.grouped_i8_tcu = shim.export("coffin_moe_grouped_i8_tcu")
         # 归并形态两条：分片缓冲与到达计数由出口自己按容量缓存（原来在这里的是 torch 张量）。
-        self.merge = shim.export(
-            "coffin_moe_grouped_i8_merge", [p] * 7 + [i] * 6 + [p])
-        self.merge_tokens = shim.export(
-            "coffin_moe_grouped_i8_merge_tokens", [p] * 9 + [i] * 9 + [p])
+        self.merge = shim.export("coffin_moe_grouped_i8_merge")
+        self.merge_tokens = shim.export("coffin_moe_grouped_i8_merge_tokens")
         self.path = shim.path
 
 

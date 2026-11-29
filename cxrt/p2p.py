@@ -4,7 +4,7 @@ Module: ``coffin/cxrt``。只 import ``ctypes`` 与 ``cxrt.*``，**不 import to
 供 TP4 与 EP4 共同使用：IPC 句柄取/开/关，以及奇偶双缓冲 bf16 归约核的发射。
 
 Constraints:
-    * 签名必须与 ``backends/corex/kernels/abi/p2p_reduce_abi.cu`` 逐字一致。
+    * 签名由 ``abi.json`` 提供（构建期从 ``kernels/p2p_reduce.cu`` 抽），不再手写副本。
     * 固定 4 卡（``world == 4``），且 ``blocks <= 16`` 保证 BI-V100 全网格常驻。
 """
 
@@ -28,24 +28,14 @@ class P2pShim:
         Args:
             shim: 已装载的 ``libcoffin_p2p.so``。
         """
-        p = ctypes.c_void_p
-        i = ctypes.c_int
-        ll = ctypes.c_longlong
-        u64 = ctypes.c_uint64
-        self._alloc = shim.export("coffin_p2p_alloc", [u64, ctypes.POINTER(u64)])
-        self._free = shim.export("coffin_p2p_free", [u64])
-        self._read_abort = shim.export("coffin_p2p_read_abort", [u64, ctypes.POINTER(ll)])
-        self._get_handle = shim.export("coffin_p2p_get_handle", [p, p])
-        self._open_handle = shim.export("coffin_p2p_open_handle", [p, ctypes.POINTER(u64)])
-        self._close_handle = shim.export("coffin_p2p_close_handle", [u64])
-        self.combine_bf16 = shim.export(
-            "coffin_p2p_combine_bf16",
-            [p, p, p, u64, u64, u64, u64, u64, u64, u64, u64, ll, ll, i, ll, i, i, p],
-        )
-        self.allgather_bf16 = shim.export(
-            "coffin_p2p_allgather_bf16",
-            [p, p, u64, u64, u64, u64, u64, u64, u64, u64, ll, ll, ll, i, ll, i, i, p],
-        )
+        self._alloc = shim.export("coffin_p2p_alloc")
+        self._free = shim.export("coffin_p2p_free")
+        self._read_abort = shim.export("coffin_p2p_read_abort")
+        self._get_handle = shim.export("coffin_p2p_get_handle")
+        self._open_handle = shim.export("coffin_p2p_open_handle")
+        self._close_handle = shim.export("coffin_p2p_close_handle")
+        self.combine_bf16 = shim.export("coffin_p2p_combine_bf16")
+        self.allgather_bf16 = shim.export("coffin_p2p_allgather_bf16")
         self.path = shim.path
 
     def alloc(self, nbytes: int) -> int:

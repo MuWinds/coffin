@@ -1,4 +1,4 @@
-"""投影族的 C ABI 面：``ctypes`` 直调 ``abi/gemv_abi.cu``，不经过 torch。
+"""投影族的 C ABI 面：``ctypes`` 直调 ``gemv.cu``，不经过 torch。
 
 Module: ``coffin/cxrt``。只 import ``ctypes`` 与 ``cxrt.*``，**不 import torch**：
 这一层存在的全部理由就是 corex 的投影路径不再需要框架——张量只按「指针 + dtype 码 +
@@ -14,15 +14,14 @@ Module: ``coffin/cxrt``。只 import ``ctypes`` 与 ``cxrt.*``，**不 import to
 Constraints:
     * ``out`` 永远由调用方给或者新分配，绝不复用——它是返回给上层的值，复用会让上一步
       的结果被就地覆盖（而调用方常常还攥着它做后续加法）。
-    * 参数顺序与 ``abi/gemv_abi.cu`` 逐字对齐。``ctypes`` 少写一个参数不报错，只会把
-      后面所有参数错位一格，症状是内核读到垃圾。
+    * 参数顺序由 ``abi.json`` 提供（构建期从 ``gemv.cu`` 抽），这里不再有副本。
+      唯一还可能错的是符号名，而装库时缺符号会直接 ``RtError``。
     * nk 路径没有 split-K，所以没有 ``part``/``counters`` 暂存，也没有计划查询入口：
       一个输出列就是一个 32 线程组，网格天然铺满 ``N``。
 """
 
 from __future__ import annotations
 
-import ctypes
 from pathlib import Path
 from typing import Any
 
@@ -41,17 +40,10 @@ class GemvShim:
         Args:
             shim: 已装载的共享库。
         """
-        p = ctypes.c_void_p
-        i = ctypes.c_int
-        ll = ctypes.c_longlong
-        self.nk_i8 = shim.export(
-            "coffin_gemv_nk_i8", [p, p, i, p, ll, ll, p, i, i, i, p])
-        self.nk_i8_m = shim.export(
-            "coffin_gemv_nk_i8_m", [p, p, i, p, ll, ll, ll, p, i, i, i, p])
-        self.nk_dense = shim.export(
-            "coffin_gemv_nk_dense", [p, p, i, ll, ll, p, i, p])
-        self.nk_dense_m = shim.export(
-            "coffin_gemv_nk_dense_m", [p, p, i, ll, ll, ll, p, i, p])
+        self.nk_i8 = shim.export("coffin_gemv_nk_i8")
+        self.nk_i8_m = shim.export("coffin_gemv_nk_i8_m")
+        self.nk_dense = shim.export("coffin_gemv_nk_dense")
+        self.nk_dense_m = shim.export("coffin_gemv_nk_dense_m")
         self.path = shim.path
 
 

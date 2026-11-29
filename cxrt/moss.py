@@ -1,4 +1,4 @@
-"""MOSS-Image 引擎的稠密算子面：``ctypes`` 直调 ``abi/moss_abi.cu``，**不 import torch**。
+"""MOSS-Image 引擎的稠密算子面：``ctypes`` 直调 ``moss.cu``，**不 import torch**。
 
 Module: ``coffin/cxrt``。只 import ``ctypes`` 与 ``cxrt.*``。
 
@@ -8,8 +8,8 @@ RMSNorm 走 :class:`cxrt.norm.RMSNormOps`，GEMM 走 :class:`cxrt.linalg.GemmOps
 GDN 的递推步走 :class:`cxrt.attn.AttnShim.delta`。
 
 Constraints:
-    * 每个出口的 ``argtypes`` 必须与 ``kernels/abi/moss_abi.cu`` 逐字对齐；``ctypes``
-      少写一个参数不会报错，只会把后面整体错位一格。
+    * 每个出口的类型由 ``abi.json`` 提供（构建期从 ``kernels/moss.cu`` 抽），
+      这里不再手写 ``argtypes`` 副本。
     * 形状与 dtype 的校验留在本层（这里能给出带数组描述的消息），``.cu`` 那边只判
       「内核索引得了」。
 """
@@ -33,7 +33,7 @@ _D = ctypes.c_double
 
 
 class MossShim:
-    """``moss_abi.cu`` 的薄转发层。"""
+    """``moss.cu`` 的薄转发层。"""
 
     def __init__(self, shim: Shim) -> None:
         """绑定出口。
@@ -41,26 +41,22 @@ class MossShim:
         Args:
             shim: 已装载的共享库。
         """
-        self.add_bias = shim.export("coffin_moss_add_bias", [_P, _P, _I, _LL, _I, _P])
-        self.res = shim.export("coffin_moss_res", [_P, _P, _P, _I, _LL, _I, _I, _P])
-        self.modulate = shim.export("coffin_moss_modulate", [_P] * 4 + [_I, _LL, _I, _I, _P])
-        self.situ = shim.export("coffin_moss_situ", [_P] * 3 + [_LL, _I, _P])
-        self.silu = shim.export("coffin_moss_silu", [_P, _P, _LL, _I, _P])
-        self.sigmoid_mul = shim.export("coffin_moss_sigmoid_mul", [_P] * 3 + [_LL, _I, _P])
-        self.cast = shim.export("coffin_moss_cast", [_P, _P, _LL, _I, _I, _P])
-        self.transpose = shim.export("coffin_moss_transpose", [_P, _P, _I, _I, _I, _P])
-        self.softmax = shim.export("coffin_moss_softmax", [_P, _I, _I, _I, _P])
-        self.embed = shim.export("coffin_moss_embed", [_P, _P, _P, _I, _I, _I, _P])
-        self.conv1d4_silu = shim.export("coffin_moss_conv1d4_silu", [_P, _P, _P, _I, _I, _I, _P])
-        self.gdn_split = shim.export("coffin_moss_gdn_split",
-                                     [_P] * 10 + [_I] * 5 + [_I, _P])
-        self.attn = shim.export("coffin_moss_attn",
-                                [_P] * 4 + [_I] * 4 + [_D, _I, _I, _P])
-        self.conv2d = shim.export("coffin_moss_conv2d",
-                                  [_P] * 4 + [_I] * 6 + [_I, _P])
-        self.groupnorm = shim.export("coffin_moss_groupnorm",
-                                     [_P] * 4 + [_I] * 4 + [_D, _I, _I, _P])
-        self.upsample2x = shim.export("coffin_moss_upsample2x", [_P, _P, _I, _I, _I, _I, _P])
+        self.add_bias = shim.export("coffin_moss_add_bias")
+        self.res = shim.export("coffin_moss_res")
+        self.modulate = shim.export("coffin_moss_modulate")
+        self.situ = shim.export("coffin_moss_situ")
+        self.silu = shim.export("coffin_moss_silu")
+        self.sigmoid_mul = shim.export("coffin_moss_sigmoid_mul")
+        self.cast = shim.export("coffin_moss_cast")
+        self.transpose = shim.export("coffin_moss_transpose")
+        self.softmax = shim.export("coffin_moss_softmax")
+        self.embed = shim.export("coffin_moss_embed")
+        self.conv1d4_silu = shim.export("coffin_moss_conv1d4_silu")
+        self.gdn_split = shim.export("coffin_moss_gdn_split")
+        self.attn = shim.export("coffin_moss_attn")
+        self.conv2d = shim.export("coffin_moss_conv2d")
+        self.groupnorm = shim.export("coffin_moss_groupnorm")
+        self.upsample2x = shim.export("coffin_moss_upsample2x")
         self.path = shim.path
 
 

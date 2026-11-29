@@ -21,7 +21,6 @@ Constraints:
 
 from __future__ import annotations
 
-import ctypes
 from pathlib import Path
 from typing import Any
 
@@ -40,18 +39,11 @@ class W8A8Shim:
         Args:
             shim: 已装载的共享库。
         """
-        p = ctypes.c_void_p
-        i = ctypes.c_int
-        ll = ctypes.c_longlong
-        self.quant_act_i8 = shim.export(
-            "coffin_quant_act_i8", [p, p, p, ll, ll, i, p])
-        self.gather_quant_i8 = shim.export(
-            "coffin_gather_quant_i8", [p, p, p, p, ll, ll, ll, i, p])
-        self.epilogue = shim.export(
-            "coffin_w8a8_epilogue", [p, p, p, p, ll, ll, ll, i, p])
+        self.quant_act_i8 = shim.export("coffin_quant_act_i8")
+        self.gather_quant_i8 = shim.export("coffin_gather_quant_i8")
+        self.epilogue = shim.export("coffin_w8a8_epilogue")
         # nk 布局的 dp4a GEMM：融合输出模式由调用方显式给（ABI 面没有 dtype 可读）。
-        self.dp4a_nk = shim.export(
-            "coffin_w8a8_dp4a_nk", [p, p, p, p, p, p, i, i, i, i, i, p])
+        self.dp4a_nk = shim.export("coffin_w8a8_dp4a_nk")
         self.path = shim.path
 
 

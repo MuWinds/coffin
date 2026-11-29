@@ -17,7 +17,6 @@ Constraints:
 
 from __future__ import annotations
 
-import ctypes
 from pathlib import Path
 from typing import Any
 
@@ -36,15 +35,11 @@ class SolveShim:
         Args:
             shim: 已装载的共享库。
         """
-        p = ctypes.c_void_p
-        i = ctypes.c_int
-        ll = ctypes.c_longlong
         # coffin_triangular_solve(lower, rhs, out, dtype, bn, L, n, ldb, ldr, stream,
         #                          err, errlen)
         # ``Shim.export`` 自己追加 err/errlen，所以这里只列前 10 个——多写两个会让
         # ctypes 在调用点报 "takes at least 14 arguments (12 given)"。
-        self.triangular_solve = shim.export(
-            "coffin_triangular_solve", [p, p, p, i, i, i, i, ll, ll, p])
+        self.triangular_solve = shim.export("coffin_triangular_solve")
         self.path = shim.path
 
 
