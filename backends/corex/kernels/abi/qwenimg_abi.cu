@@ -464,3 +464,87 @@ extern "C" int coffin_qi_blk_attn(const void* q, const void* k, const void* v, c
     }
     return cx::finish(e);
 }
+
+// @brief 头重排：``[J, nh, hd] → [nh, J, hd]``。
+// @param x [J, nh, hd]。
+// @param out [nh, J, hd]。
+// @param J 序列长度。
+// @param nh 头数。
+// @param hd 头维。
+// @param code dtype 码。
+extern "C" int coffin_qi_split_heads(const void* x, void* out, int J, int nh, int hd, int code,
+                                     void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    const int64_t total = (int64_t)J * nh * hd;
+    if (int rc = qi_need(x, total, "source", e)) return rc;
+    if (int rc = qi_need(out, total, "destination", e)) return rc;
+    if (int rc = qi_code(code, "source", e)) return rc;
+    if (J <= 0 || nh <= 0 || hd <= 0) return cx::fail(e, "bad shape J=%d nh=%d hd=%d", J, nh, hd);
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    if (code == cx::kBF16) {
+        qi_split_heads_kernel<uint16_t><<<qi_blocks(total), 256, 0, s>>>(
+            reinterpret_cast<const uint16_t*>(x), reinterpret_cast<uint16_t*>(out), J, nh, hd);
+    } else {
+        qi_split_heads_kernel<float><<<qi_blocks(total), 256, 0, s>>>(
+            reinterpret_cast<const float*>(x), reinterpret_cast<float*>(out), J, nh, hd);
+    }
+    return cx::finish(e);
+}
+
+// @brief 头重排的逆：``[nh, J, hd] → [J, nh, hd]``。
+// @param x [nh, J, hd]。
+// @param out [J, nh, hd]。
+// @param J 序列长度。
+// @param nh 头数。
+// @param hd 头维。
+// @param code dtype 码。
+extern "C" int coffin_qi_merge_heads(const void* x, void* out, int J, int nh, int hd, int code,
+                                     void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    const int64_t total = (int64_t)J * nh * hd;
+    if (int rc = qi_need(x, total, "source", e)) return rc;
+    if (int rc = qi_need(out, total, "destination", e)) return rc;
+    if (int rc = qi_code(code, "source", e)) return rc;
+    if (J <= 0 || nh <= 0 || hd <= 0) return cx::fail(e, "bad shape J=%d nh=%d hd=%d", J, nh, hd);
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    if (code == cx::kBF16) {
+        qi_merge_heads_kernel<uint16_t><<<qi_blocks(total), 256, 0, s>>>(
+            reinterpret_cast<const uint16_t*>(x), reinterpret_cast<uint16_t*>(out), J, nh, hd);
+    } else {
+        qi_merge_heads_kernel<float><<<qi_blocks(total), 256, 0, s>>>(
+            reinterpret_cast<const float*>(x), reinterpret_cast<float*>(out), J, nh, hd);
+    }
+    return cx::finish(e);
+}
+
+// @brief 分数掩码 + 缩放（就地）：``j < lim`` 保留并乘 ``scale``，否则写 ``-inf``。
+// @param sc [n, J] 分数（就地改）。
+// @param bound [J] int32（按全局行号索引）。
+// @param qcausal [J] int32。
+// @param r0 本块首行的全局行号。
+// @param n 本块行数。
+// @param J 键数。
+// @param scale 分数缩放。
+// @param code dtype 码。
+extern "C" int coffin_qi_mask_blk(void* sc, const void* bound, const void* qcausal, int r0, int n,
+                                  int J, double scale, int code, void* stream, char* err,
+                                  int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = qi_need(sc, (int64_t)n * J, "scores", e)) return rc;
+    if (int rc = qi_need(bound, r0 + n, "bound", e)) return rc;
+    if (int rc = qi_need(qcausal, r0 + n, "qcausal", e)) return rc;
+    if (int rc = qi_code(code, "scores", e)) return rc;
+    if (n <= 0 || J <= 0) return cx::fail(e, "bad shape n=%d J=%d", n, J);
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    const int* bp = reinterpret_cast<const int*>(bound);
+    const int* cp = reinterpret_cast<const int*>(qcausal);
+    const int nb = J < 1024 ? 128 : 256;
+    if (code == cx::kBF16) {
+        qi_mask_blk_kernel<uint16_t><<<n, nb, 0, s>>>(reinterpret_cast<uint16_t*>(sc), bp, cp, r0,
+                                                     n, J, (float)scale);
+    } else {
+        qi_mask_blk_kernel<float><<<n, nb, 0, s>>>(reinterpret_cast<float*>(sc), bp, cp, r0, n, J,
+                                                   (float)scale);
+    }
+    return cx::finish(e);
+}

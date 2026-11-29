@@ -40,7 +40,12 @@ import numpy as np
 import os
 
 from cxrt import Array, BF16, F32, I32
+from models.qwenimage.attn import attn_gemm
 from models.qwenimage.rt import Eng, Shards, gain_of
+
+#: 注意力实现：``kernel``（qwenimg 里的 flash 核，纯 fp32 CUDA core）或
+#: ``gemm``（分块 GEMM 走张量核心，见 ``attn.py``）。实测后者快一个数量级。
+_ATTN = os.environ.get('QWENIMG_ATTN', 'gemm')
 
 #: 每个视觉槽对应的 latent token 数（2×2 merge）。
 SLOT = 4
@@ -454,7 +459,11 @@ class Dit:
         kr = eng.empty((j, nh, hd), BF16)
         eng.qwen.rope_int(qn.view((j, nh, hd)), kn.view((j, nh, hd)), cos, sin, qr, kr, hd=hd)
         self._d(eng, qr, 'qr')
-        o = eng.qwen.blk_attn(qr, kr, v.view((j, nh, hd)), bound, qcause, scale=hd ** -0.5)
+        if _ATTN == 'gemm':
+            o = attn_gemm(eng, qr, kr, v.view((j, nh, hd)), bound, qcause, scale=hd ** -0.5)
+        else:
+            o = eng.qwen.blk_attn(qr, kr, v.view((j, nh, hd)), bound, qcause,
+                                  scale=hd ** -0.5)
         self._d(eng, o, 'attn')
         y = eng.gemm(o.view((j, d)), blk['out'])
         self._d(eng, y, 'y_attn')

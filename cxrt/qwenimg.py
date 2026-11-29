@@ -56,6 +56,12 @@ class QwenImgShim:
                                     [_P] * 6 + [_I] * 5 + [_I, _P])
         self.blk_attn = shim.export("coffin_qi_blk_attn",
                                     [_P] * 6 + [_I] * 3 + [_D, _I, _P])
+        self.split_heads = shim.export("coffin_qi_split_heads",
+                                       [_P, _P, _I, _I, _I, _I, _P])
+        self.merge_heads = shim.export("coffin_qi_merge_heads",
+                                       [_P, _P, _I, _I, _I, _I, _P])
+        self.mask_blk = shim.export("coffin_qi_mask_blk",
+                                    [_P] * 3 + [_I, _I, _I, _D, _I, _P])
         self.path = shim.path
 
 
@@ -358,6 +364,55 @@ class QwenImgOps:
                            int(q.shape[1]), int(q.shape[2]), float(scale), q.dtype.code,
                            _s(stream))
         return o
+
+    def split_heads(self, x: A.Array, out: A.Array, *, stream: int | None = None) -> A.Array:
+        """头重排：``[J, nh, hd] → [nh, J, hd]``。
+
+        Args:
+            x: ``[J, nh, hd]``。
+            out: ``[nh, J, hd]``。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        self.shim.split_heads(x.ptr, out.ptr, int(x.shape[0]), int(x.shape[1]),
+                              int(x.shape[2]), x.dtype.code, _s(stream))
+        return out
+
+    def merge_heads(self, x: A.Array, out: A.Array, *, stream: int | None = None) -> A.Array:
+        """头重排的逆：``[nh, J, hd] → [J, nh, hd]``。
+
+        Args:
+            x: ``[nh, J, hd]``。
+            out: ``[J, nh, hd]``。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        self.shim.merge_heads(x.ptr, out.ptr, int(x.shape[1]), int(x.shape[0]),
+                              int(x.shape[2]), x.dtype.code, _s(stream))
+        return out
+
+    def mask_blk(self, sc: A.Array, bound: A.Array, qcausal: A.Array, r0: int, *,
+                 scale: float, stream: int | None = None) -> A.Array:
+        """分数掩码 + 缩放（就地）。
+
+        Args:
+            sc: ``[n, J]`` 分数，``r0`` 起 n 行。
+            bound: ``[J]`` int32。
+            qcausal: ``[J]`` int32。
+            r0: 本块首行的全局行号。
+            scale: 分数缩放。
+            stream: 流句柄。
+
+        Returns:
+            ``sc``。
+        """
+        self.shim.mask_blk(sc.ptr, bound.ptr, qcausal.ptr, int(r0), int(sc.shape[0]),
+                           int(sc.shape[1]), float(scale), sc.dtype.code, _s(stream))
+        return sc
 
 
 def _s(stream: int | None) -> Any:

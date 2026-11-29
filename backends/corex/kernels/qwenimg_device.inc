@@ -665,4 +665,79 @@ __global__ void qi_blk_attn_kernel(const T* __restrict__ q, const T* __restrict_
     }
 }
 
+// DiT：注意力改成 GEMM 分块时用的头重排 / 掩码
+
+// @brief 头重排：``[J, nh, hd] → [nh, J, hd]``。
+//
+// 为什么需要：分块 GEMM 版的注意力要按头取整行（``[J, hd]`` 连续），而 DiT 的张量是
+// token 主序；先重排一次，后面每个头都是一块连续行，GEMM 直接吃。
+//
+// @param x [J, nh, hd]。
+// @param out [nh, J, hd]。
+// @param J 序列长度。
+// @param nh 头数。
+// @param hd 头维。
+template <typename T>
+__global__ void qi_split_heads_kernel(const T* __restrict__ x, T* __restrict__ out, int J,
+                                      int nh, int hd) {
+    const int64_t total = (int64_t)J * nh * hd;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const int d = (int)(i % hd);
+        const int h = (int)((i / hd) % nh);
+        const int64_t j = i / ((int64_t)hd * nh);
+        out[(h * (int64_t)J + j) * hd + d] = x[i];
+    }
+}
+
+// @brief 头重排的逆：``[nh, J, hd] → [J, nh, hd]``。
+//
+// @param x [nh, J, hd]。
+// @param out [J, nh, hd]。
+// @param J 序列长度。
+// @param nh 头数。
+// @param hd 头维。
+template <typename T>
+__global__ void qi_merge_heads_kernel(const T* __restrict__ x, T* __restrict__ out, int J,
+                                      int nh, int hd) {
+    const int64_t total = (int64_t)J * nh * hd;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const int d = (int)(i % hd);
+        const int h = (int)((i / hd) % nh);
+        const int64_t j = i / ((int64_t)hd * nh);
+        out[i] = x[(h * (int64_t)J + j) * hd + d];
+    }
+}
+
+// @brief 分数掩码 + 缩放：``j < lim`` 保留并乘 ``scale``，否则写 ``-inf``。
+//
+// 语义与 ``qi_blk_attn_*`` 完全一致（``lim = min(bound[i], i + 1)`` 里那段因果），
+// 只是搬到了 GEMM 之后的一道独立 pass 上。一行一个 CTA。
+//
+// @param sc [n, J] 分数（就地改）。
+// @param bound [J] int32，按**全局**行号索引。
+// @param qcausal [J] int32。
+// @param r0 本块第一行的全局行号。
+// @param n 本块行数。
+// @param J 键数（行宽）。
+// @param scale 分数缩放。
+template <typename T>
+__global__ void qi_mask_blk_kernel(T* __restrict__ sc, const int* __restrict__ bound,
+                                   const int* __restrict__ qcausal, int r0, int n, int J,
+                                   float scale) {
+    const int r = blockIdx.x;
+    if (r >= n) return;
+    const int i = r0 + r;
+    int lim = bound[i];
+    if (qcausal[i] && i + 1 < lim) lim = i + 1;
+    if (lim > J) lim = J;
+    if (lim < 0) lim = 0;
+    T* row = sc + (int64_t)r * J;
+    for (int j = threadIdx.x; j < J; j += blockDim.x) {
+        row[j] = (j < lim) ? CxScalar<T>::from_float(CxScalar<T>::to_float(row[j]) * scale)
+                           : CxScalar<T>::from_float(-INFINITY);
+    }
+}
+
 }  // namespace cx_qi
