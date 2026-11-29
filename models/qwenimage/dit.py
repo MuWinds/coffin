@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -280,30 +281,40 @@ class Dit:
         W['mod'] = eng.to_dev(sh.raw('modulation.1.weight'), BF16)
         W['head'] = eng.to_dev(sh.raw('norm_out.linear.weight'), BF16)
         W['out'] = eng.to_dev(sh.raw('proj_out.weight'), BF16)
-        W['blocks'] = [self._load_block(sh, i) for i in range(self.layers)]
+        # 32 层串行搬：磁盘读（~1 GB/s 的共享存储）其实可以和上一层的 H2D 重叠，
+        # 所以让后台线程先把下一层的 host 内存读好，主线程只做上传。
+        W['blocks'] = []
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(self._fetch_block, sh, 0)
+            for i in range(self.layers):
+                parts = fut.result()
+                nxt = i + 1
+                fut = ex.submit(self._fetch_block, sh, nxt) if nxt < self.layers else None
+                W['blocks'].append(self._block_from_host(parts))
         return W
 
-    def _load_block(self, sh: Shards, i: int) -> dict[str, Any]:
-        """一个块的权重。
+    #: 每个 block 在 checkpoint 里的九个权重（顺序即 ``_block_from_host`` 的入参）。
+    _BLOCK_TAGS = ('attn.to_q.weight', 'attn.to_k.weight', 'attn.to_v.weight',
+                   'attn.to_out.0.weight', 'attn.norm_q.weight', 'attn.norm_k.weight',
+                   'img_mlp.proj.weight', 'img_mlp.gate_layer.weight', 'img_mlp.out.weight')
 
-        Args:
-            sh: 权重索引。
-            i: 块号。
-
-        Returns:
-            参数字典。
-        """
-        eng = self.eng
+    def _fetch_block(self, sh: Shards, i: int) -> list[np.ndarray]:
+        """后台线程用：把第 ``i`` 块的九个权重读成宿主内存（脱离 memmap 的惰性页）。"""
         p = f'transformer_blocks.{i}.'
+        return [np.array(sh.raw(p + t)) for t in self._BLOCK_TAGS]
+
+    def _block_from_host(self, parts: list[np.ndarray]) -> dict[str, Any]:
+        """把宿主内存的九个权重搬上设备。"""
+        eng = self.eng
         w: dict[str, Any] = {}
-        for tag in ('to_q', 'to_k', 'to_v'):
-            w[tag] = eng.to_dev(sh.raw(p + f'attn.{tag}.weight'), BF16)
-        w['out'] = eng.to_dev(sh.raw(p + 'attn.to_out.0.weight'), BF16)
-        w['nq'] = eng.to_dev(sh.raw(p + 'attn.norm_q.weight'), BF16)
-        w['nk'] = eng.to_dev(sh.raw(p + 'attn.norm_k.weight'), BF16)
-        w['proj'] = eng.to_dev(sh.raw(p + 'img_mlp.proj.weight'), BF16)
-        w['gate'] = eng.to_dev(sh.raw(p + 'img_mlp.gate_layer.weight'), BF16)
-        w['down'] = eng.to_dev(sh.raw(p + 'img_mlp.out.weight'), BF16)
+        for tag, v in zip(('to_q', 'to_k', 'to_v'), parts[:3]):
+            w[tag] = eng.to_dev(v, BF16)
+        w['out'] = eng.to_dev(parts[3], BF16)
+        w['nq'] = eng.to_dev(parts[4], BF16)
+        w['nk'] = eng.to_dev(parts[5], BF16)
+        w['proj'] = eng.to_dev(parts[6], BF16)
+        w['gate'] = eng.to_dev(parts[7], BF16)
+        w['down'] = eng.to_dev(parts[8], BF16)
         return w
 
     # 前向

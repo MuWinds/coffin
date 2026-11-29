@@ -25,9 +25,9 @@ Constraints:
 """
 
 from __future__ import annotations
-
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -196,7 +196,15 @@ class Text:
         sh = Shards(root)
         t0 = time.time()
         self.embed = self._dev(sh.raw('model.language_model.embed_tokens.weight'), BF16)
-        self.layers = [self._load_layer(sh, i) for i in range(self.nlayers)]
+        self.layers = []
+        # 27 层串行搬 16G：磁盘读（共享存储 ~1 GB/s）与上一层的 H2D 可以让后台线程重叠，
+        # 否则装载时间基本就是磁盘时间。
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            fut = ex.submit(self._fetch_layer, sh, 0)
+            for i in range(self.nlayers):
+                parts = fut.result()
+                fut = ex.submit(self._fetch_layer, sh, i + 1) if i + 1 < self.nlayers else None
+                self.layers.append(self._layer_from_host(parts))
         self.vpatch_w = self._dev(sh.raw('model.visual.patch_embed.proj.weight').reshape(
             self.vhid, -1), self.vdt)
         self.vpatch_b = self._dev(sh.raw('model.visual.patch_embed.proj.bias'), self.vdt)
@@ -229,6 +237,25 @@ class Text:
         dt = self.vdt if dt is None else dt
         return self.eng.to_dev(bits_to_f32(raw) if dt is F32 else raw, dt)
 
+    #: 一层在 checkpoint 里的十一个权重（顺序即 ``_layer_from_host`` 的入参）。
+    _LAYER_TAGS = ('input_layernorm.weight', 'post_attention_layernorm.weight',
+                   'self_attn.q_proj.weight', 'self_attn.k_proj.weight',
+                   'self_attn.v_proj.weight', 'self_attn.o_proj.weight',
+                   'self_attn.q_norm.weight', 'self_attn.k_norm.weight',
+                   'mlp.gate_proj.weight', 'mlp.up_proj.weight', 'mlp.down_proj.weight')
+
+    #: 对应的字典键。
+    _LAYER_KEYS = ('ln1', 'ln2', 'q', 'k', 'v', 'o', 'qn', 'kn', 'mg', 'mu', 'md')
+
+    def _fetch_layer(self, sh: Shards, i: int) -> list[np.ndarray]:
+        """后台线程用：把第 ``i`` 层的权重读成宿主内存。"""
+        p = f'model.language_model.layers.{i}.'
+        return [np.array(sh.raw(p + t)) for t in self._LAYER_TAGS]
+
+    def _layer_from_host(self, parts: list[np.ndarray]) -> dict[str, Any]:
+        """把宿主内存的权重搬上设备（bf16 权重位模式直搬）。"""
+        return {k: self._dev(v, BF16) for k, v in zip(self._LAYER_KEYS, parts)}
+
     def _load_layer(self, sh: Shards, i: int) -> dict[str, Any]:
         """LLM 一层：q/k/v/o + q/k norm + SwiGLU。
 
@@ -239,23 +266,7 @@ class Text:
         Returns:
             ``name -> Array``。注意 Qwen3-VL 的 norm 都是**普通权重**（不是 (w+1)）。
         """
-        eng = self.eng
-        p = f'model.language_model.layers.{i}.'
-        a = p + 'self_attn.'
-        m = p + 'mlp.'
-        return {
-            'ln1': self._dev(sh.raw(p + 'input_layernorm.weight'), BF16),
-            'ln2': self._dev(sh.raw(p + 'post_attention_layernorm.weight'), BF16),
-            'q': self._dev(sh.raw(a + 'q_proj.weight'), BF16),
-            'k': self._dev(sh.raw(a + 'k_proj.weight'), BF16),
-            'v': self._dev(sh.raw(a + 'v_proj.weight'), BF16),
-            'o': self._dev(sh.raw(a + 'o_proj.weight'), BF16),
-            'qn': self._dev(sh.raw(a + 'q_norm.weight'), BF16),
-            'kn': self._dev(sh.raw(a + 'k_norm.weight'), BF16),
-            'mg': self._dev(sh.raw(m + 'gate_proj.weight'), BF16),
-            'mu': self._dev(sh.raw(m + 'up_proj.weight'), BF16),
-            'md': self._dev(sh.raw(m + 'down_proj.weight'), BF16),
-        }
+        return self._layer_from_host(self._fetch_layer(sh, i))
 
     def _load_vblock(self, sh: Shards, i: int, dt: Any = None) -> dict[str, Any]:
         """视觉塔一层。``qkv`` 是融合权重，按 (q|k|v) 三段切开各做一次 gemm。
