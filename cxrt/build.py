@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Iterable
 
+from cxrt.abi import AbiError, write_manifest
 from cxrt.errors import BuildError
 
 #: SDK 根目录。``clang++`` 与 ``libcudart.so`` 都在它下面。
@@ -168,6 +169,28 @@ def _acquire_lock(lock: Path) -> bool:
             return False
 
 
+def _emit_manifest(sources: Iterable[Path], out_dir: Path, name: str) -> None:
+    """把这次参与编译的 ``.cu`` 的出口签名写进 ``abi.json``。
+
+    清单与 ``.so`` 同目录、同一次构建产出，所以「Python 侧的类型表」和「C 侧的签名」
+    不可能是两个版本。解析失败不阻断编译（否则一个格式细节就能让引擎起不来），
+    但会把错误写进清单，由 :class:`cxrt.shim.Shim` 在装载时报出来，也由
+    ``tools/abi_gen.py --check`` 在 CI 里变红。
+
+    Args:
+        sources: 参与编译的 ``.cu``。
+        out_dir: 构建输出目录。
+        name: 产物名，只写进清单便于人读。
+    """
+    files = _collect(sources)
+    try:
+        write_manifest(files, out_dir / "abi.json", name)
+    except AbiError as exc:
+        (out_dir / "abi.json").write_text(
+            json.dumps({"errors": [str(exc)]}, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+
+
 def build(sources: Iterable[Path], includes: Iterable[Path], arch: str,
           name: str, extra_flags: Iterable[str] = ()) -> Path:
     """编出（或复用）一个 shim ``.so``。
@@ -192,6 +215,8 @@ def build(sources: Iterable[Path], includes: Iterable[Path], arch: str,
     out_dir = cache_root() / f"{name}-{key[:16]}"
     lib = out_dir / f"lib{name}.so"
     if lib.is_file() and (out_dir / "ready").is_file():
+        if not (out_dir / "abi.json").is_file():
+            _emit_manifest(sources, out_dir, name)     # 老缓存目录补一份
         return lib
 
     out_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -235,6 +260,7 @@ def build(sources: Iterable[Path], includes: Iterable[Path], arch: str,
             "seconds": round(time.time() - started, 2),
             "sources": [p.name for p in sources],
         }, indent=2), encoding="utf-8")
+        _emit_manifest(sources, out_dir, name)
         (out_dir / "ready").write_text("ok\n", encoding="utf-8")
         return lib
     finally:
