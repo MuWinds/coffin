@@ -24,9 +24,10 @@
 `backends/corex/__init__.py` 里的 `import torch` 删掉」并不会产生一条无 torch 的路：
 第一次 `torch.Tensor` 落地就崩。
 
-**(b) `backends` 这个包在 import 期就把 torch 装进来了。** `backends/__init__.py` 第
-28 行 `from backends import discovery, protocol, reference, registry, vendor` 是立即
-执行的，`vendor.py` 里有 `import torch`，末尾还直接解析后端选择（`ops = backend().ops()`）。
+**(b) `backends` 这个包在 import 期就把 torch 装进来了。** `backends/__init__.py` 的
+`from backends import protocol, reference, registry` 是立即执行的，`reference`（以及
+它所依赖的 `protocol`）里有 `import torch`，末尾还直接解析后端选择
+（`ops = backend().ops()`）。
 因此**任何住在 `backends` 下的模块都不可能 torch-free**。这一条是本次把运行时放到
 顶层兄弟包 `cxrt/` 而不是 `backends/corex/rt/` 的全部理由。
 

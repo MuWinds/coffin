@@ -2,25 +2,25 @@
 
 选择只发生一次，在 import 时，此后不再重来：没有运行时热切换，换后端就是换进程。
 顺序是固定且刻意平淡的——``COFFIN_BACKEND``（精确名字）优先，方便调试和 A/B；
-否则逐个探测已注册的后端，最强的认领胜出，纯 torch 参考实现作为兜底的最后候选。
+否则逐个探测清单里的后端，第一个报告可用的胜出，纯 torch 参考实现作为兜底的最后一
+个候选。
 
-后端的两个来源，一份清单
+一份清单，三个手写模块
 
-*手写*后端（:data:`BUILTIN`）是需要真代码的模块：``hip`` 有内核、调优和一条编译
-路径，``reference`` 是其余一切解析到的兜底。*被发现*的后端住在
-``backends/vendors/`` 里，是声明式的 spec（见 :mod:`coffin.backends.discovery`），
-所以加一个平台就是加一个文件，这里一个字都不用改。:func:`candidates` 把两者合并
-成唯一的有序序列，选择、日志和错误文案都读它。
+:data:`BUILTIN` 是唯一的后端清单，每一项都要真代码：``hip`` 有内核、调优和一条编译
+路径，``corex`` 同样带着自己的内核与 C ABI 构建，``reference`` 是其余一切解析到的兜
+底。清单短到能一眼读完，所以这里没有发现层——按文件名扫目录的布局只装得下声明，而
+这三个后端各自的内核、切块和编译路径，一份声明表达不了。
 
-检测用的是认领强度而不是布尔值，因为同一个设备可能被多个厂商应答。Iluvatar 的
-CoreX 与 Hygon DCU 一样经由 ``torch.cuda`` 应答，两者都可能看到「存在一个 CUDA
-设备」；匹配到设备*名字*的厂商排在只匹配到命名空间的前面，于是 Iluvatar 的 spec
-胜出。反过来，命名空间只属于一家厂商时，命名空间认领就够了。这一条规则覆盖两种
-情形，registry 不必知道有哪些厂商。
+谁认领这台主机由后端自己判定，不由这里的顺序判定。``hip`` 和 ``corex`` 共享
+``cuda`` 命名空间，两者的 :func:`probe` 因此是互斥的：``hip`` 要求 ROCm 构建标记
+（``torch.version.hip`` 已设置），``corex`` 要求它不是 ROCm 构建、且设备名匹配
+Iluvatar。一个按构建标记认卡、一个按设备名认卡，同一台主机上最多只有一个答
+``True``。
 
 Module: ``coffin/backends``。与 ``protocol`` 一起位于依赖图底部：它可以 import
-``torch``、``protocol``、``vendor``、``discovery`` 以及内置后端模块，不得 import
-``coffin/ops``、``models``、``engine``、``serving`` 或 ``cache`` 里的任何东西。
+``torch``、``protocol`` 以及内置后端模块，不得 import ``coffin/ops``、``models``、
+``engine``、``serving`` 或 ``cache`` 里的任何东西。
 
 Constraints:
     * ``select()`` 是唯一会就后端选择抛出异常的地方。它必须点名被请求的后端、试过的
@@ -28,8 +28,8 @@ Constraints:
       就和一个莫名其妙很慢的部署一模一样。
     * 显式的 ``COFFIN_BACKEND`` 绝不会落到别的后端。拼写错误或坏掉的构建必须响亮
       地失败；悄悄改跑参考实现只会把故障藏在 10 倍减速后面。
-    * import 本模块不得编译、构建或探测任何东西：它只读目录列表和模块名。纯 CPU
-      主机上的 ``import backends`` 必须能跑，测试套件就指望这一点。
+    * import 本模块不得编译、构建或探测任何东西：它只 import 内置模块、读它们的名
+      字。纯 CPU 主机上的 ``import backends`` 必须能跑，测试套件就指望这一点。
 """
 
 from __future__ import annotations
@@ -38,21 +38,18 @@ import importlib
 import os
 from typing import Sequence
 
-from backends import discovery
 from backends.protocol import Backend, Caps, Ops
 
 #: 按名字钉住后端的环境变量；为空或未设置表示自动探测。只在 import
 #: :mod:`coffin.backends` 时读一次。
 ENV_VAR = "COFFIN_BACKEND"
 
-#: 手写后端，按探测顺序排列。``backends/vendors/`` 下的一切都是被发现后合并进来的；
-#: 只有需要真代码的后端放在这里。
+#: 手写后端清单，按声明顺序排列。三项都是需要真代码的模块，清单短到能一眼读完，
+#: 所以没有第二处要同步的地方：``backends/`` 里有哪些平台，这个元组就说完了。
 #:
-#: ``hip`` 和 ``corex`` 之所以手写而不是声明式 spec，是因为它们带着内核、内核切块、
-#: autotune 和一条编译路径——这些一个声明都表达不了。它们还共用 ``cuda`` 命名空间，
-#: 所以谁胜出由各自后端的 probe 决定（ROCm 看 ``torch.version.hip``，CoreX 看设备
-#: 名），而不是由这里的顺序决定。``reference`` 放最后，因为它永远报可用，排在它后面
-#: 的后端都到不了。
+#: ``hip`` 和 ``corex`` 共用 ``cuda`` 命名空间，但它们的 probe 互斥（ROCm 构建标记
+#: 对设备名），所以谁胜出不由这里的顺序决定。``reference`` 放最后，因为它永远报可
+#: 用，排在它后面的后端都到不了。
 BUILTIN: tuple[str, ...] = ("hip", "corex", "reference")
 
 #: 每个内置后端在本包内的模块名。
@@ -62,52 +59,43 @@ _BUILTIN_MODULE = {
     "reference": "backends.reference",
 }
 
-#: 每个内置后端的探测优先级，只用于打破两个后端同等强度认领同一设备时的平局。参考
-#: 实现排最后因为它永远报可用；``hip`` 和 ``corex`` 是故意同优先级的，共享的
-#: ``cuda`` 命名空间里谁都不能靠排序胜出。
+#: 每个内置后端的探测优先级，只用于排序。参考实现排最后因为它永远报可用；
+#: ``hip`` 和 ``corex`` 是故意同优先级的——它们的 probe 互斥，一块卡归谁不该由排序
+#: 决定。
 _BUILTIN_PRIORITY = {"hip": 0, "corex": 0, "reference": 1000}
 
 
 class Candidate:
-    """一个可被选中的后端，以及它在这台主机上的认领。
+    """一个可被选中的后端，以及它在排序里的位置。
 
     Attributes:
         name: 后端标识符，即 ``COFFIN_BACKEND`` 接受的名字。
-        backend: 协议驱动的对象；手写后端是模块，声明式厂商是
-            :class:`~coffin.backends.vendor.SpecBackend`。
-        claim: 主机匹配的强度，来自 :func:`coffin.backends.vendor.detect`（不参与
-            认领排序的手写后端为 ``0``）。越高越优。
-        priority: 认领相等时的平局裁决，越小越优。
+        backend: 协议驱动的模块。
+        priority: 平局裁决，越小越优。参考实现取最大值，所以永远排最后。
     """
 
-    __slots__ = ("name", "backend", "claim", "priority")
+    __slots__ = ("name", "backend", "priority")
 
-    def __init__(self, name: str, backend: Backend, claim: int = 0,
-                 priority: int = 0) -> None:
-        """记录一个后端以及它在这台主机上的认领。
+    def __init__(self, name: str, backend: Backend, priority: int = 0) -> None:
+        """记录一个后端及其优先级。
 
         Args:
             name: 后端标识符，即 ``COFFIN_BACKEND`` 接受的名字。
-            backend: 协议驱动的模块或 :class:`~coffin.backends.vendor.SpecBackend`。
-            claim: 来自 :func:`coffin.backends.vendor.detect` 的认领强度；手写后端为
-                ``0``，因为它不靠认领竞争。
-            priority: 认领相等时的平局裁决，越小越优。参考实现取最大值，所以永远
-                排最后。
+            backend: 协议驱动的模块。
+            priority: 平局裁决，越小越优。参考实现取最大值，所以永远排最后。
         """
         self.name = name
         self.backend = backend
-        self.claim = claim
         self.priority = priority
 
-    def rank(self) -> tuple[int, int, str]:
-        """排序键：认领最强者优先，其次优先级，最后名字。
+    def rank(self) -> tuple[int, str]:
+        """排序键：优先级在先，名字兜底。
 
         Returns:
-            ``(-claim, priority, name)``。取反是因为升序排序要把最强的排在前面；
-            末尾的名字让顺序成为全序，两个并列的厂商就不会让选择结果取决于 import
-            顺序。
+            ``(priority, name)``。末尾的名字让顺序成为全序，两个同优先级的后端就不
+            会让选择结果取决于 import 顺序。
         """
-        return (-self.claim, self.priority, self.name)
+        return (self.priority, self.name)
 
 
 def _builtins() -> tuple[Candidate, ...]:
@@ -125,36 +113,14 @@ def _builtins() -> tuple[Candidate, ...]:
     return tuple(out)
 
 
-def _vendors() -> tuple[Candidate, ...]:
-    """加载每一个被发现的厂商后端，并评估它在这台主机上的认领。
-
-    认领在这里只读一次，因为它是整个排序的依据；事后再问每个厂商一遍，会让主机
-    状态和排序结论对不上。
-
-    Returns:
-        每个能干净 import 的厂商文件一项 :class:`Candidate`。import 失败的厂商被
-        跳过：一个坏掉的平台文件不能让整层都选不出后端，它会由
-        :func:`describe_all` 报出来。
-    """
-    out = []
-    for spec, backend in discovery.iter_vendors():
-        try:
-            claim = backend.claim()
-        except Exception:                         # pragma: no cover - 探测出错
-            claim = 0
-        out.append(Candidate(spec.name, backend, claim=claim,
-                             priority=spec.priority))
-    return tuple(out)
-
-
 def candidates() -> tuple[Candidate, ...]:
-    """返回所有可选后端，认领最强的在前。
+    """返回所有可选后端，优先级高的在前。
 
     Returns:
-        手写后端与发现的厂商合并后按 :meth:`Candidate.rank` 排序。并列时参考实现
-        排最后，因为它的优先级最高，这正是它成为保证兜底的原因。
+        清单里每个后端一项，按 :meth:`Candidate.rank` 排序。参考实现因为优先级最高
+        而排最后，这正是它成为保证兜底的原因。
     """
-    return tuple(sorted(_builtins() + _vendors(), key=Candidate.rank))
+    return tuple(sorted(_builtins(), key=Candidate.rank))
 
 
 def _backend_named(name: str) -> Backend | None:
@@ -164,27 +130,23 @@ def _backend_named(name: str) -> Backend | None:
         name: 来自 ``COFFIN_BACKEND`` 或调用方的后端标识符。
 
     Returns:
-        后端对象；没有候选叫这个名字时返回 ``None``。先查内置模块映射，这样显式
-        钉住某个后端时不必付一次厂商目录扫描的代价。
+        后端对象；这个名字不在清单里时返回 ``None``。查的是一个字典，所以解析名字
+        不付探测或 import 目录的代价。
 
     Raises:
         ImportError: 具名内置后端存在但模块 import 不了。这里报出来而不是吞掉，
             因为一个被显式钉住却悄悄变成别的后端的情形，正是这一层要防的故障。
     """
-    if name in _BUILTIN_MODULE:
-        return importlib.import_module(_BUILTIN_MODULE[name])
-    for spec, backend in discovery.iter_vendors():
-        if spec.name == name:
-            return backend
-    return None
+    module_name = _BUILTIN_MODULE.get(name)
+    return None if module_name is None else importlib.import_module(module_name)
 
 
 def available_names() -> tuple[str, ...]:
     """返回本次构建可选的后端名，按探测顺序。
 
     Returns:
-        名字列表，认领最强者在先。被发现的厂商也包含在内，所以新加一个文件就成了
-        合法的 ``COFFIN_BACKEND`` 取值，不必修改本模块。
+        名字列表，优先级最高的在先。清单就是 :data:`BUILTIN`，所以加一个手写后端只
+        要往它和 ``_BUILTIN_MODULE`` 里各加一行，别处都不用动。
     """
     return tuple(candidate.name for candidate in candidates())
 
@@ -199,8 +161,7 @@ def _load(name: str) -> Backend:
         后端对象。
 
     Raises:
-        KeyError: 没有候选叫这个名字，或者某个被发现的厂商文件 import 失败。消息
-            会列出可用项，因为厂商文件缺失是最常见的原因。
+        KeyError: 清单里没有这个名字。消息会列出可用项，因为拼错名字是最常见的原因。
     """
     backend = _backend_named(name)
     if backend is None:
@@ -212,11 +173,11 @@ def _describe(candidate: Candidate) -> str:
     """给某个候选生成一行状态，供选择错误的文案使用。
 
     Args:
-        candidate: 后端以及它做出的认领。
+        candidate: 后端以及它在排序里的位置。
 
     Returns:
-        ``"name: state (reason)"``。只在失败路径上调用，因为生成 reason 可能
-        import 一个可选依赖不存在的厂商。
+        ``"name: state (reason)"``。只在失败路径上调用，因为生成 reason 可能 import
+        一个可选依赖不存在的后端。
     """
     try:
         present = candidate.backend.probe()
@@ -360,13 +321,7 @@ def describe_all() -> Sequence[str]:
 
     Returns:
         按探测顺序，每个候选一条 ``name: state``。与 :func:`status` 不同，它会碰每个
-        后端的 ``probe``，所以这是诊断调用而不是启动调用。import 失败的厂商文件会作为
-        错误行出现而不是被略去：一个悄无声息消失的后端，正是这里要防的 bug。
+        后端的 ``probe``，所以这是诊断调用而不是启动调用。坏掉的后端不会从这份转储里
+        消失：``probe`` 抛异常的那一行带着异常类型出现，而不是被略去。
     """
-    lines = [_describe(candidate) for candidate in candidates()]
-    for module_name in discovery.modules():
-        try:
-            discovery.load(module_name)
-        except Exception as exc:
-            lines.append(f"{module_name}: BROKEN ({exc})")
-    return tuple(lines)
+    return tuple(_describe(candidate) for candidate in candidates())

@@ -196,21 +196,18 @@ class CapsTest(unittest.TestCase):
 class RegistryTest(unittest.TestCase):
     """选择顺序与失败文案：显式钉住的后端绝不穿透，任何失败都不许无声。"""
 
-    def test_available_names_include_every_discovered_vendor(self):
-        """新增平台只是丢一个文件进去，所以可选名字必须来自发现过程。
+    def test_available_names_are_the_builtin_list(self):
+        """可选名字就是那份清单，且参考实现永远排最后。
 
-        在这里钉一个字面量元组，等于把厂商目录本来要拆掉的那张中央清单又装回去：
-        新的厂商文件在生产里可选，却会被这个测试拒绝。
+        ``registry.BUILTIN`` 是唯一的来源，所以这里不重复写一份名字元组：漏写一项会
+        让一个装好的后端既不被探测也不出现在错误文案里，而这两处正是排障的全部依据。
         """
         names = backends.available_names()
+        self.assertEqual(set(names), set(backends.registry.BUILTIN))
         self.assertIn("hip", names)
         self.assertIn("reference", names)
         self.assertEqual(names[-1], "reference",
                          "the reference must sort last: it always answers usable")
-        for module_name in backends.discovery.modules():
-            vendor = module_name.rsplit(".", 1)[-1]
-            self.assertIn(vendor, names,
-                          f"{module_name} is a discovered vendor but not selectable")
 
     def test_reference_is_always_selectable(self):
         """它是兜底的最后一个候选；这条一旦失败，任何主机都跑不了引擎。"""
@@ -246,8 +243,8 @@ class RegistryTest(unittest.TestCase):
         后端认领一张它跑不了的卡，然后为该卡并不支持的 ISA 编译。
 
         这个测试*不*断言什么也值得写明：它不断言该标记充分。CoreX 是否也设置它尚无
-        定论，这正是后端探测按认领强度排序的原因——Iluvatar 厂商按设备名匹配，无论
-        如何都压过命名空间级的匹配。
+        定论，这就是 ``corex`` 后端自己也要求「不是 ROCm 构建」的原因——两侧都排除
+        了对方的构建标记，一台主机上它们不会同时答可用。
         """
         if getattr(torch.version, "hip", None) is None:
             self.assertFalse(
@@ -389,46 +386,19 @@ class NativeRegistrationTest(unittest.TestCase):
             f"pybind, so calling them raises AttributeError on the card: {missing}"))
 
 
-class VendorSpecTest(unittest.TestCase):
-    """声明机制本身：认领强度有序，坏声明在发现阶段就被拒。
+class CandidateRankTest(unittest.TestCase):
+    """排序必须全序且确定：优先级在先，名字兜底，绝不落到 import 顺序。"""
 
-    「丢一个厂商文件进去它就是一个后端」那条性质今天没有实测对象——``vendors/``
-    是空的。要测回来就往临时目录造一个文件、把 ``discovery.VENDOR_DIR`` 指过去，
-    不要再为此在树里留一份不起作用的声明。
-    """
-
-    def test_detection_yields_a_claim_strength_not_a_boolean(self):
-        """认领强度是让共享命名空间能被正确解析的东西。
-
-        Iluvatar 和 Hygon DCU 一样通过 CUDA 命名空间作答，所以两者都能看见设备。按名字
-        匹配必须压过只按命名空间匹配，否则 ROCm 后端会抢走 Iluvatar 的卡。
-        """
-        self.assertGreater(backends.vendor.CLAIM_NAME, backends.vendor.CLAIM_NAMESPACE)
-        self.assertGreater(backends.vendor.CLAIM_NAMESPACE, backends.vendor.CLAIM_NONE)
-
-    def test_candidate_ranking_prefers_the_strongest_claim(self):
-        """排序必须是全序且由认领驱动，绝不能落到文件系统顺序。"""
-        strong = backends.registry.Candidate("a", backends.reference, claim=2, priority=90)
-        weak = backends.registry.Candidate("b", backends.reference, claim=1, priority=10)
-        self.assertLess(strong.rank(), weak.rank(),
-                        "a name match must beat a namespace match regardless of priority")
-        tie_a = backends.registry.Candidate("a", backends.reference, claim=1, priority=5)
-        tie_b = backends.registry.Candidate("b", backends.reference, claim=1, priority=5)
+    def test_rank_prefers_the_lowest_priority_then_the_name(self):
+        """平局由名字裁决，否则同一台主机上的选择会随文件系统顺序摆动。"""
+        later = backends.registry.Candidate("a", backends.reference, priority=1)
+        sooner = backends.registry.Candidate("b", backends.reference, priority=0)
+        self.assertLess(sooner.rank(), later.rank(),
+                        "a lower priority must sort first regardless of name")
+        tie_a = backends.registry.Candidate("a", backends.reference, priority=5)
+        tie_b = backends.registry.Candidate("b", backends.reference, priority=5)
         self.assertLess(tie_a.rank(), tie_b.rank(),
                         "an exact tie must still order deterministically, by name")
-
-    def test_spec_rejects_a_declaration_that_cannot_work(self):
-        """校验在发现时跑，不拖到没主硬件上的第一个请求。"""
-        good = dict(name="x", detection=backends.Detection(namespace="cuda"))
-        backends.VendorSpec(**good).validate()
-        with self.assertRaises(ValueError):
-            backends.VendorSpec(name="", detection=backends.Detection(namespace="cuda")).validate()
-        with self.assertRaises(ValueError):
-            backends.VendorSpec(**good, has_kernels=True).validate()
-        with self.assertRaises(ValueError):
-            backends.VendorSpec(**good, weight_layout="nx").validate()
-        with self.assertRaises(ValueError):
-            backends.VendorSpec(**good, attn_split=0).validate()
 
 
 class ReferenceOracleTest(unittest.TestCase):

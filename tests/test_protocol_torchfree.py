@@ -1,7 +1,7 @@
 """``backends/protocol.py`` 在没有 torch 的机器上可导入：契约层不再是 torch 硬依赖。
 
 Module: ``coffin/tests``。用 ``importlib`` 按文件路径单独装载 ``protocol.py``，
-绕开 ``backends/__init__.py``（那里面还有 ``vendor`` 的 torch 导入，属于另一件事）。
+绕开 ``backends/__init__.py``（那里面还有 ``reference`` 的 torch 导入，属于另一件事）。
 """
 
 from __future__ import annotations

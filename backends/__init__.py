@@ -25,7 +25,7 @@ Constraints:
 
 from __future__ import annotations
 
-from backends import discovery, protocol, reference, registry, vendor
+from backends import protocol, reference, registry
 from backends.protocol import Backend, Caps, Ops, make_device
 from backends.registry import (
     ENV_VAR,
@@ -37,7 +37,6 @@ from backends.registry import (
     select,
     status,
 )
-from backends.vendor import Detection, SpecBackend, VendorSpec
 
 #: 所选 backend 的完整算子表。现在就解析好，调用点才能在 import 时直接绑定
 #: （``from backends import ops``），解码路径上不必付一次惰性查找的分支。
@@ -69,8 +68,8 @@ def reload() -> None:
 
 #: 本包导出给引擎其余部分的名字。
 __all__ = [
-    "Backend", "Caps", "Detection", "ENV_VAR", "Ops", "SpecBackend", "VendorSpec",
+    "Backend", "Caps", "ENV_VAR", "Ops",
     "available_names", "backend", "caps", "candidates", "describe_all", "device",
-    "discovery", "make_device", "ops", "protocol", "reference", "registry",
-    "reload", "select", "status", "vendor",
+    "make_device", "ops", "protocol", "reference", "registry",
+    "reload", "select", "status",
 ]

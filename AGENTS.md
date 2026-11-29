@@ -37,7 +37,7 @@ cache / utils ←  engine/*  ←  serving/ ← entrypoints/cli/
 
 - `ops/` 不许 import `models/`，模型族可以 import `ops/`。
 - `cxrt/` 不许 import `torch`，也不许 import `backends`：`backends/__init__.py` 在
-  import 期就解析后端并装载 `reference` / `vendor`，而它们直接 `import torch`。住进
+  import 期就解析后端并装载 `reference`，而它直接 `import torch`。住进
   `backends` 的任何模块因此都不可能 torch-free。它只按路径去编
   `backends/corex/kernels` 里的内核源码，不 import 那个包。
 - 同一族内的模块互相 import；跨族只通过 `engine_api`。
