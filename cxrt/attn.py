@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from cxrt import tensors as T
-from cxrt.dtypes import BY_CODE, F32, I8
+from cxrt.dtypes import BF16, BY_CODE, F32, I8
 from cxrt.errors import ShapeError
 from cxrt.shim import Shim
 
@@ -87,6 +87,11 @@ class AttnShim:
         self.qsa_block_keys = shim.export(
             "coffin_qsa_block_keys",
             [p] * 8 + [i] * 7 + [ctypes.c_double] + [p])
+        # bf16 flash attention：head dim 固定 128、非因果；几何不合回非 0，调用方
+        # 退回「QK^T → softmax → PV」三算子链。这台卡上它是 bf16 自注意力唯一的
+        # 张量核路径（wmma 没有 bf16 特化、cuDNN 的 FA 只吃 fp16）。
+        self.flash_attn = shim.export_code(
+            "coffin_flash_attn_bf16", [p] * 4 + [ll] * 7 + [ctypes.c_double, i, p])
         self.path = shim.path
 
 
@@ -284,6 +289,52 @@ class AttnOps:
                            int(width), self._pitch(pitch or width, width, "x"), code,
                            _stream(stream))
         return out_q, out_s
+
+    def flash_attn_bf16(self, q: T.TensorLike, k: T.TensorLike, v: T.TensorLike,
+                        out: T.TensorLike | None = None, *, scale: float | None = None,
+                        causal: bool = False, stream: int | None = None) -> T.TensorLike | None:
+        """bf16 flash attention 前向：``O = softmax(scale * Q K^T) V``。
+
+        这是这台卡上 bf16 自注意力唯一走张量核的路径（``wmma`` 没有 bf16 特化、
+        厂商 cuDNN 的 flash attention 只吃 fp16）。形状特化到 MOSS-Image 的 joint
+        self-attention：head dim 128、非因果、4K 以上序列。
+
+        Args:
+            q/k/v: ``[B, S, H, 128]`` bf16；三者形状必须一致。
+            out: 目的地；``None`` 时按 ``q`` 的形状与 dtype 分配。
+            scale: softmax 前的缩放；``None`` 表示 ``1/sqrt(128)``。
+            causal: 是否按 ``key <= row`` 掩码；MOSS 用 ``False``。
+            stream: 流句柄。
+
+        Returns:
+            成功时返回 ``out``；几何不合（head dim 不是 128、dtype 不是 bf16）时返回
+            ``None``，调用方退回三算子链。
+
+        Raises:
+            ShapeError: 三个输入之间形状或 dtype 不一致。
+        """
+        shape = T.shape_of(q)
+        if len(shape) != 4:
+            raise ShapeError(f"flash_attn_bf16 needs 4-D [B, S, H, hd], got {shape}")
+        if T.shape_of(k) != shape or T.shape_of(v) != shape:
+            raise ShapeError(f"q/k/v shapes differ: {shape} / {T.shape_of(k)} / {T.shape_of(v)}")
+        code = T.code_of(q)
+        if T.code_of(k) != code or T.code_of(v) != code:
+            raise ShapeError("q/k/v dtypes differ")
+        b, s, h, hd = (int(x) for x in shape)
+        if out is None:
+            out = T.new_empty(q, shape, code)
+        elif T.shape_of(out) != shape or T.code_of(out) != code:
+            raise ShapeError(f"out must be {shape} with code {code}, got "
+                             f"{T.shape_of(out)} / {T.code_of(out)}")
+        if code != BF16.code or hd != 128:
+            return None  # 特化内核只认这一种形状，交回调用方
+        qp, kp, vp, op = (int(T.strides_of(x)[1]) for x in (q, k, v, out))
+        rc = self.shim.flash_attn(T.ptr_of(q), T.ptr_of(k), T.ptr_of(v), T.ptr_of(out),
+                                  b, s, h, qp, kp, vp, op,
+                                  float(scale if scale is not None else 1.0 / (hd ** 0.5)),
+                                  1 if causal else 0, _stream(stream))
+        return out if rc == 0 else None
 
     # 校验
 

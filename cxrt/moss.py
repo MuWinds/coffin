@@ -1,0 +1,381 @@
+"""MOSS-Image 引擎的稠密算子面：``ctypes`` 直调 ``abi/moss_abi.cu``，**不 import torch**。
+
+Module: ``coffin/cxrt``。只 import ``ctypes`` 与 ``cxrt.*``。
+
+这一族只服务 ``models/mossimage``：逐元素、搬运、稠密注意力、2D 卷积、分组归一化、
+最近邻上采样。已经有的族（gemm/norm/attn/delta/conv1d/solve）不在这里重复——
+RMSNorm 走 :class:`cxrt.norm.RMSNormOps`，GEMM 走 :class:`cxrt.linalg.GemmOps`，
+GDN 的递推步走 :class:`cxrt.attn.AttnShim.delta`。
+
+Constraints:
+    * 每个出口的 ``argtypes`` 必须与 ``kernels/abi/moss_abi.cu`` 逐字对齐；``ctypes``
+      少写一个参数不会报错，只会把后面整体错位一格。
+    * 形状与 dtype 的校验留在本层（这里能给出带数组描述的消息），``.cu`` 那边只判
+      「内核索引得了」。
+"""
+
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+from typing import Any
+
+from cxrt import array as A
+from cxrt import tensors as T
+from cxrt.dtypes import BF16, F32
+from cxrt.errors import ShapeError
+from cxrt.shim import Shim
+
+_P = ctypes.c_void_p
+_I = ctypes.c_int
+_LL = ctypes.c_longlong
+_D = ctypes.c_double
+
+
+class MossShim:
+    """``moss_abi.cu`` 的薄转发层。"""
+
+    def __init__(self, shim: Shim) -> None:
+        """绑定出口。
+
+        Args:
+            shim: 已装载的共享库。
+        """
+        self.add_bias = shim.export("coffin_moss_add_bias", [_P, _P, _I, _LL, _I, _P])
+        self.res = shim.export("coffin_moss_res", [_P, _P, _P, _I, _LL, _I, _I, _P])
+        self.modulate = shim.export("coffin_moss_modulate", [_P] * 4 + [_I, _LL, _I, _I, _P])
+        self.situ = shim.export("coffin_moss_situ", [_P] * 3 + [_LL, _I, _P])
+        self.silu = shim.export("coffin_moss_silu", [_P, _P, _LL, _I, _P])
+        self.sigmoid_mul = shim.export("coffin_moss_sigmoid_mul", [_P] * 3 + [_LL, _I, _P])
+        self.cast = shim.export("coffin_moss_cast", [_P, _P, _LL, _I, _I, _P])
+        self.transpose = shim.export("coffin_moss_transpose", [_P, _P, _I, _I, _I, _P])
+        self.softmax = shim.export("coffin_moss_softmax", [_P, _I, _I, _I, _P])
+        self.embed = shim.export("coffin_moss_embed", [_P, _P, _P, _I, _I, _I, _P])
+        self.conv1d4_silu = shim.export("coffin_moss_conv1d4_silu", [_P, _P, _P, _I, _I, _I, _P])
+        self.gdn_split = shim.export("coffin_moss_gdn_split",
+                                     [_P] * 10 + [_I] * 5 + [_I, _P])
+        self.attn = shim.export("coffin_moss_attn",
+                                [_P] * 4 + [_I] * 4 + [_D, _I, _I, _P])
+        self.conv2d = shim.export("coffin_moss_conv2d",
+                                  [_P] * 4 + [_I] * 6 + [_I, _P])
+        self.groupnorm = shim.export("coffin_moss_groupnorm",
+                                     [_P] * 4 + [_I] * 4 + [_D, _I, _I, _P])
+        self.upsample2x = shim.export("coffin_moss_upsample2x", [_P, _P, _I, _I, _I, _I, _P])
+        self.path = shim.path
+
+
+def load_moss_shim(lib_path: str | Path) -> MossShim:
+    """装载 moss shim。
+
+    Args:
+        lib_path: ``cxrt.build`` 产出的 ``.so`` 路径。
+
+    Returns:
+        绑好出口的 :class:`MossShim`。
+    """
+    return MossShim(Shim(lib_path))
+
+
+class MossOps:
+    """稠密算子的可调用面。
+
+    Attributes:
+        shim: :class:`MossShim`。
+        rt: 运行时句柄。
+        alloc: 分配器。
+    """
+
+    def __init__(self, shim: MossShim, rt: Any, alloc: Any) -> None:
+        """绑定运行时。"""
+        self.shim = shim
+        self.cudart = rt
+        self.alloc = alloc
+
+    # 逐元素
+
+    def add_bias(self, out: A.Array, bias: A.Array, *, stream: int | None = None) -> A.Array:
+        """``out[r, c] += bias[c]``。
+
+        Args:
+            out: ``[M, N]`` 目的地（也被读）。
+            bias: ``[N]``，dtype 同 ``out``。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        cols = out.shape[-1]
+        self.shim.add_bias(out.ptr, bias.ptr, cols, out.numel, out.dtype.code, _s(stream))
+        return out
+
+    def res(self, inout: A.Array, add: A.Array, gate: A.Array | None = None,
+            *, stream: int | None = None) -> A.Array:
+        """``inout += add * gate[r]``。
+
+        Args:
+            inout: ``[M, N]`` 残差流。
+            add: ``[M, N]`` 加数。
+            gate: 可空，``[grows, N]`` 逐通道门（按列给，不是每行一个标量）；``grows == 1``
+                时整块共用一行（batch=1 的调制）。
+            stream: 流句柄。
+
+        Returns:
+            ``inout``。
+        """
+        grows = 1 if gate is None else int(gate.shape[0])
+        self.shim.res(inout.ptr, add.ptr, None if gate is None else gate.ptr,
+                      inout.shape[-1], inout.numel, inout.dtype.code, grows, _s(stream))
+        return inout
+
+    def modulate(self, x: A.Array, scale: A.Array, shift: A.Array,
+                 out: A.Array | None = None, *, stream: int | None = None) -> A.Array:
+        """``out = x * (1 + scale[r]) + shift[r]``。
+
+        Args:
+            x: ``[M, N]``。
+            scale: ``[srows, N]`` 逐通道系数；``srows == 1`` 时整块共用一行。
+            shift: ``[srows, N]`` 逐通道偏置。
+            out: 目的地；``None`` 时按 ``x`` 分配。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, x.shape, x.dtype)
+        self.shim.modulate(x.ptr, scale.ptr, shift.ptr, out.ptr, x.shape[-1], x.numel,
+                           x.dtype.code, int(scale.shape[0]), _s(stream))
+        return out
+
+    def silu(self, x: A.Array, out: A.Array | None = None, *,
+             stream: int | None = None) -> A.Array:
+        """``out = x * sigmoid(x)``。"""
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, x.shape, x.dtype)
+        self.shim.silu(x.ptr, out.ptr, x.numel, x.dtype.code, _s(stream))
+        return out
+
+    def situ(self, hid: A.Array, gate: A.Array, out: A.Array | None = None, *,
+             stream: int | None = None) -> A.Array:
+        """MOSS 的 SwiGLU 变体。
+
+        Args:
+            hid: ``[n]`` 上半。
+            gate: ``[n]`` 下半。
+            out: 目的地；``None`` 时按 ``hid`` 分配。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, hid.shape, hid.dtype)
+        self.shim.situ(hid.ptr, gate.ptr, out.ptr, hid.numel, hid.dtype.code, _s(stream))
+        return out
+
+    def sigmoid_mul(self, x: A.Array, gate: A.Array, out: A.Array | None = None, *,
+                    stream: int | None = None) -> A.Array:
+        """``out = x * sigmoid(gate)``。"""
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, x.shape, x.dtype)
+        self.shim.sigmoid_mul(x.ptr, gate.ptr, out.ptr, x.numel, x.dtype.code, _s(stream))
+        return out
+
+    def cast(self, x: A.Array, dtype: Any, out: A.Array | None = None, *,
+             stream: int | None = None) -> A.Array:
+        """把 ``x`` 拷/转成 ``dtype``。
+
+        Args:
+            x: 源。
+            dtype: 目标 dtype。
+            out: 目的地；``None`` 时按 ``x.shape`` 分配。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, x.shape, dtype)
+        self.shim.cast(x.ptr, out.ptr, x.numel, x.dtype.code, out.dtype.code, _s(stream))
+        return out
+
+    # 搬运
+
+    def transpose(self, x: A.Array, out: A.Array | None = None, *,
+                  stream: int | None = None) -> A.Array:
+        """二维转置，``x`` 必须是 ``[rows, cols]`` 连续。"""
+        rows, cols = x.shape
+        if not x.contiguous:
+            raise ShapeError(f"transpose needs a dense source, got {x.describe()}")
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, (cols, rows), x.dtype)
+        self.shim.transpose(x.ptr, out.ptr, rows, cols, x.dtype.code, _s(stream))
+        return out
+
+    def softmax(self, x: A.Array, *, stream: int | None = None) -> A.Array:
+        """逐行 softmax（就地）。"""
+        rows, cols = x.shape
+        self.shim.softmax(x.ptr, rows, cols, x.dtype.code, _s(stream))
+        return x
+
+    def embed(self, ids: A.Array, table: A.Array, out: A.Array | None = None, *,
+              stream: int | None = None) -> A.Array:
+        """``out[s, :] = table[ids[s], :]``。
+
+        Args:
+            ids: ``[s]`` int32。
+            table: ``[V, H]`` 词嵌入。
+            out: ``[s, H]`` 目的地；``None`` 时分配。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        s = ids.numel
+        h = table.shape[-1]
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, (s, h), table.dtype)
+        self.shim.embed(ids.ptr, table.ptr, out.ptr, s, h, table.dtype.code, _s(stream))
+        return out
+
+    # GDN
+
+    def conv1d4_silu(self, x: A.Array, taps: A.Array, out: A.Array | None = None, *,
+                     stream: int | None = None) -> A.Array:
+        """4 抽头因果 depthwise conv1d + SiLU，输出 fp32。
+
+        Args:
+            x: ``[s, C]`` bf16 激活。
+            taps: ``[C, 4]`` fp32 抽头。
+            out: ``[s, C]`` fp32 目的地；``None`` 时分配。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        s, c = x.shape
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, (s, c), F32)
+        self.shim.conv1d4_silu(x.ptr, taps.ptr, out.ptr, s, c, x.dtype.code, _s(stream))
+        return out
+
+    def gdn_split(self, act: A.Array, b: A.Array, a: A.Array, a_log: A.Array,
+                  dt_bias: A.Array, q: A.Array, k: A.Array, v: A.Array, g: A.Array,
+                  beta: A.Array, *, nk: int, nv: int, dk: int, dv: int,
+                  stream: int | None = None) -> None:
+        """把 conv 输出切成 q/k/v 并算 ``g``/``beta``。
+
+        Args:
+            act: ``[s, 2nk dk + nv dv]`` fp32。
+            b: ``[s, nv]`` 写入门投影。
+            a: ``[s, nv]`` 衰减投影。
+            a_log: ``[nv]`` fp32。
+            dt_bias: ``[nv]`` fp32。
+            q/k/v: 目的地，fp32。
+            g/beta: ``[s, nv]`` fp32 目的地。
+            nk: key 头数。
+            nv: value 头数。
+            dk: key 维。
+            dv: value 维。
+            stream: 流句柄。
+        """
+        s = act.shape[0]
+        self.shim.gdn_split(act.ptr, b.ptr, a.ptr, a_log.ptr, dt_bias.ptr, q.ptr, k.ptr, v.ptr,
+                            g.ptr, beta.ptr, s, nk, nv, dk, dv, b.dtype.code, _s(stream))
+
+    # 注意力 / 卷积
+
+    def attn(self, q: A.Array, k: A.Array, v: A.Array, out: A.Array | None = None, *,
+             scale: float, causal: bool, stream: int | None = None) -> A.Array:
+        """稠密注意力 ``softmax(scale q k^T) v``，支持 GQA 与因果。
+
+        Args:
+            q: ``[s, nh, hd]`` bf16。
+            k: ``[s, nkv, hd]``。
+            v: ``[s, nkv, hd]``。
+            out: ``[s, nh, hd]`` 目的地；``None`` 时分配。
+            scale: softmax 缩放。
+            causal: 是否因果。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        s, nh, hd = q.shape
+        nkv = k.shape[1]
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, q.shape, q.dtype)
+        self.shim.attn(q.ptr, k.ptr, v.ptr, out.ptr, s, nh, nkv, hd, float(scale),
+                       0 if not causal else 1, q.dtype.code, _s(stream))
+        return out
+
+    def conv2d(self, x: A.Array, weight: A.Array, bias: A.Array | None,
+               out: A.Array | None = None, *, ks: int, pad: int,
+               stream: int | None = None) -> A.Array:
+        """稠密 2D 卷积（步长 1）。
+
+        Args:
+            x: ``[Cin, H, W]``。
+            weight: ``[Cout, Cin, ks, ks]``。
+            bias: 可空 ``[Cout]``。
+            out: ``[Cout, H, W]`` 目的地；``None`` 时分配。
+            ks: 核大小（1 或 3）。
+            pad: 单边 padding。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        cin, h, w = x.shape
+        cout = weight.shape[0]
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, (cout, h, w), x.dtype)
+        self.shim.conv2d(x.ptr, weight.ptr, None if bias is None else bias.ptr, out.ptr, cin,
+                         cout, h, w, ks, pad, x.dtype.code, _s(stream))
+        return out
+
+    def groupnorm(self, x: A.Array, gamma: A.Array, beta: A.Array, *,
+                  groups: int, eps: float, silu: bool, out: A.Array | None = None,
+                  stream: int | None = None) -> A.Array:
+        """分组归一化（可选 SiLU）。
+
+        Args:
+            x: ``[C, H, W]``。
+            gamma: ``[C]``。
+            beta: ``[C]``。
+            groups: 组数。
+            eps: 方差下限。
+            silu: 归一化后是否接 SiLU。
+            out: 目的地；``None`` 时分配。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        c, h, w = x.shape
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, x.shape, x.dtype)
+        self.shim.groupnorm(x.ptr, gamma.ptr, beta.ptr, out.ptr, c, h, w, groups, float(eps),
+                            1 if silu else 0, x.dtype.code, _s(stream))
+        return out
+
+    def upsample2x(self, x: A.Array, out: A.Array | None = None, *,
+                   stream: int | None = None) -> A.Array:
+        """最近邻 2 倍上采样。"""
+        c, h, w = x.shape
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, (c, 2 * h, 2 * w), x.dtype)
+        self.shim.upsample2x(x.ptr, out.ptr, c, h, w, x.dtype.code, _s(stream))
+        return out
+
+
+def _s(stream: int | None) -> Any:
+    """流句柄。
+
+    Args:
+        stream: 句柄号或 ``None``。
+
+    Returns:
+        ``c_void_p`` 可接受的值。
+    """
+    return None if stream is None else int(stream)

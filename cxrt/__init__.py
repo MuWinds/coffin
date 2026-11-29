@@ -44,6 +44,7 @@ from cxrt.conv import ConvOps, ConvShim, load_conv_shim
 from cxrt.gemv import GemvOps, GemvShim, load_gemv_shim
 from cxrt.linalg import Cublas, GemmOps
 from cxrt.moe import MoeOps, MoeShim, load_moe_shim
+from cxrt.moss import MossOps, MossShim, load_moss_shim
 from cxrt.p2p import P2pShim, load_p2p_shim
 from cxrt.solve import SolveOps, SolveShim, load_solve_shim
 from cxrt.tp4_decode import Tp4DecodeShim, load_tp4_decode_shim
@@ -57,11 +58,11 @@ __all__ = [
     "ConvOps", "ConvShim", "Cublas",
     "BuildError", "Cudart", "DType", "Event", "F32", "GemmOps", "GemvOps", "GemvShim",
     "HostBuffer",
-    "I8", "I32", "I64", "MoeOps", "MoeShim", "NormShim", "P2pShim", "RMSNormOps", "RtError", "Runtime",
+    "I8", "I32", "I64", "MoeOps", "MoeShim", "MossOps", "MossShim", "NormShim", "P2pShim", "RMSNormOps", "RtError", "Runtime",
     "ShapeError",
     "Shim", "SolveOps", "SolveShim", "Stream", "Tp4DecodeShim", "U8", "U32", "W8A8Ops", "W8A8Shim",
     "build", "build_gemm", "cache_key", "corex_root", "kernels_dir", "load_attn_shim", "load_conv_shim", "load_gemv_shim",
-    "load_moe_shim", "load_norm_shim", "load_p2p_shim", "load_solve_shim", "load_tp4_decode_shim", "load_w8a8_shim", "open_runtime",
+    "load_moe_shim", "load_moss_shim", "load_norm_shim", "load_p2p_shim", "load_solve_shim", "load_tp4_decode_shim", "load_w8a8_shim", "open_runtime",
 ]
 
 #: 默认目标 ISA。CoreX 的 ``clang`` 用 ``--cuda-gpu-arch=ivcore10``。
@@ -159,6 +160,7 @@ class Runtime:
                      root / "abi" / "delta_prologue_abi.cu",
                      root / "abi" / "attn_slice_abi.cu",
                      root / "abi" / "attn_sparse_abi.cu",
+                     root / "abi" / "fa_bf16_abi.cu",
                      root / "abi" / "qsa_block_keys_abi.cu"],
             includes=[root],
             arch=arch,
@@ -291,6 +293,31 @@ class Runtime:
             name="coffin_conv",
         )
         return ConvOps(load_conv_shim(lib))
+
+    def build_moss(self, arch: str = DEFAULT_ARCH) -> MossOps:
+        """编（或复用）``moss_abi.cu`` 并绑成稠密算子面。
+
+        这一族只服务 ``models/mossimage``（逐元素、搬运、稠密注意力、2D 卷积、
+        分组归一化、最近邻上采样）。它和 qwen35 的 paged 解码路径没有交集，所以
+        单独一条 shim，改一个逐元素算子不必重编整个注意力族。
+
+        Args:
+            arch: 目标 ISA。
+
+        Returns:
+            :class:`MossOps`。
+
+        Raises:
+            BuildError: 工具链缺失或编译失败。
+        """
+        root = kernels_dir()
+        lib = build(
+            sources=[root / "abi" / "moss_abi.cu"],
+            includes=[root],
+            arch=arch,
+            name="coffin_moss",
+        )
+        return MossOps(load_moss_shim(lib), self.cudart, self.alloc)
 
     def build_solve(self, arch: str = DEFAULT_ARCH) -> SolveOps:
         """编（或复用）``solve_abi.cu`` 并绑成求解算子面。

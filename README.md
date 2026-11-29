@@ -277,6 +277,39 @@ python3 tools/quant_disk.py      --checkpoint $HOME/models/Qwen3.5-4B --out $HOM
 是完整链路示例：挑健康卡 → 量化到磁盘 → 回读校验每个源张量都在产物里 → 打印产物大小。校验那一
 步不要跳，漏张量的表现是权重看着齐了但输出不对。
 
+## 8. 文生图：MOSS-Image（纯 cxrt）
+
+生成链和 chat 链是两套入口。`models/mossimage` 是个**完全不 import torch** 的扩散引擎
+（Qwen3.5-9B 文本塔 + 42 层 DiT + FLUX.2 VAE，权重 bf16 常驻、VAE 全 fp32），只吃
+`cxrt`（ctypes 直调 libcudart）与 numpy：
+
+```sh
+python3 -m models.mossimage.run --prompt "a photo of a corgi puppy on a sandy beach at sunset" \
+    --out corgi.png                       # 512² / 28 步 / cfg 3.0
+python3 -m models.mossimage.run --prompt "..." --height 1024 --width 1024 --out big.png
+```
+
+模型默认指 `/data/home/2024240384035/coffin-work/models/MOSS-Image-SFT`（ModelScope
+`openmoss/MOSS-Image-SFT`），用 `--model` 改。512² 整进程约 50 s（采样 23 s、VAE 3 s、
+装载 23 s），1024² 约 154 s。入口在开头和收尾各断言一次 `sys.modules` 里没有任何
+`torch*`，所以这条路径的 torch-free 是运行时保证，不是靠 grep。数值验收、踩过的坑与
+步时细节见 `docs/COREX-NO-TORCH.md` §8。
+
+要服务化就起这个（OpenAI Images 的形状，`/v1/images/generations`）：
+
+```sh
+python3 -m entrypoints.cli.images --port 18100      # 默认 --keep swap
+curl -s localhost:18100/v1/images/generations -H 'content-type: application/json' \
+    -d '{"prompt":"a corgi on a beach","size":"512x512","seed":7}' | jq -r '.data[0].b64_json' \
+    | base64 -d > corgi.png
+```
+
+文本塔单独 18319 MiB，加 DiT 就 `cudaMalloc -> 2`，所以这张卡上三块不可能常驻：
+`--keep swap` 逐请求装卸，一条请求里 `n` 张共用一次编码、DiT/VAE 也不重复装。512²
+新 prompt 约 50 s（编码 15 s + 33 s），同一 prompt 再来只要 33 s（ctx 缓存命中）；
+`n=3` 约 100 s。`/v1/images/edits`、`variations` 不实现（没有图生图 encoder），
+`background=transparent` 直接 400（VAE 没有 alpha 通道）。
+
 ## 10. 排障
 
 | 症状 | 先看什么 |

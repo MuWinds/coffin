@@ -394,3 +394,166 @@ qsa_block_keys/solve/w8a8/w8a8_dp4a`）、`hyper_device.inc`。
 归约与 p2p）和 `models/qwen4exp/parallel.py`（2 处，映射内存注册）。它们的 `_kernels()`
 全是函数内延迟导入，所以单卡解码不受影响；`_kernels` 现在是个**只报错的桩**，被调到
 就抛 `RuntimeError` 并指向本节，不会静默退回参考实现。
+
+
+## 8. MOSS-Image：一条从零长出来的纯 cxrt 生成链
+
+§1–§7 是把现成的 torch 实现拆掉。这一节方向相反：**根本没有能用的 torch 实现**。
+官方 `pipe.py` 要求 `torch>=2.9`（集群是 2.1.0+corex），`diffusers` 也装不上，所以整套
+多模态推理引擎是照 checkpoint 与官方建模代码手写的，落在 `models/mossimage/`，线上
+一次 `import torch` 都没有。文生图用 512x512 / 28 步 / cfg 3.0 跑通（§8.3 的端到端对拍
+与 §8.4 的出图作业都是 `rc=0`，且首尾两次 `torch-free` 断言都过）。
+
+### 8.1 四块与它们的算子面
+
+| 组件 | 规模 | 位置 | 走什么 |
+| --- | --- | --- | --- |
+| Qwen3.5-9B 文本塔（24 层 GDN + 8 层 GQA） | 7.94B / 15.9 GiB bf16 | `text.py` | `gemm`（cublas）+ `moss.conv1d4_silu` + `moss.gdn_split` + `delta`（单步递推）+ `rms_norm_gated` |
+| DiT（42 层 adaLN + 联合注意力） | 5.08B / 9.5 GiB bf16 | `dit.py` | `gemm` + `flash_attn_bf16` + 调制/门/SiLU 变体（`moss` 族） |
+| FLUX.2 VAE 解码器 | 0.23B，**全 fp32** | `vae.py` | `moss.conv2d` / `groupnorm` / `upsample2x` / `transpose` / `softmax` + `gemm_f32` |
+| V2 nearest-grid FlowMatch Euler | 几十个标量 | `sample.py` | 纯宿主 numpy |
+
+注意 DiT 的注意力就是 §1 之前那道 bf16 flash attention 内核（`attn.py` 的
+`flash_attn_bf16`，head_dim 128、非因果、4K 序列）——它本来就是为这一层写的。
+
+### 8.2 为什么又多出 16 个出口
+
+`backends/corex/kernels/moss_device.inc` + `abi/moss_abi.cu` → `cxrt/moss.py` 的
+`MossOps`，16 个 `coffin_moss_*`：
+
+```
+add_bias  res  modulate  situ  silu  sigmoid_mul  cast  transpose
+softmax  embed  conv1d4_silu  gdn_split  attn  conv2d  groupnorm  upsample2x
+```
+
+理由很直接：现有族覆盖的是 LLM 的活（norm / rope / attn / kv / moe / gemv），而生成链
+要的是另一批——逐元素门与残差、转置、行 softmax、2D 卷积、分组归一化、2 倍上采样、
+GDN 的头前处理、以及一条 head_dim 任意、GQA 不展开、因果可选的稠密注意力（文本塔
+head_dim 256、DiT 走 flash 那条）。GEMM 仍然借现成的 `cublas`，一条没重写。
+
+### 8.3 数值验收（作业 6224 / 6226 / 6228 / 6229 / 6234 / 6239 / e2e5）
+
+| 对照组 | 指标 | 结果 |
+| --- | --- | --- |
+| 27 条算子用例（含 bf16 广播路径、conv2d 1x1/3x3、groupnorm、GDN 前处理、attn 因果两边） | max_err | **0 失败**（bf16 用例 ≤1 ulp） |
+| 文本塔 vs `textenc.py`（3 组 prompt：28/25/19 token） | cos_min / cos_mean | **0.999420 / 0.999869**，rms 2.0002 vs 1.9993 |
+| DiT 单步 vs `dit.py`（同 latent、同条件、同 sigma） | 逐层 cos、末层 v | L0 **0.99999** → L41 **0.99948**；v cos **0.99941**（rel_l2 3.5e-2） |
+| VAE 解码 vs `vae.py` | cos / rel_l2 | **1.000000 / 5.6e-6** |
+| 端到端（同一条 CUDA 噪声、28 步 CFG，`mossrt_e2e5` 定稿码） | latent cos / 图像 cos / 像素 | **0.987301** / **0.998471** / mean&nbsp;\|d\| **2.2**（255 制，p99 14） |
+
+末行那个 `0.987` 是**混沌放大**，不是内核算错：作业 6234 让基准自己跑两遍，第二遍只把
+初值挪 `3.5e-3` 相对 RMS（正好是单步误差的量级），28 步后 `cos=0.98220`——比我们还低。
+逐级曲线（step 16 / 20 / 24 / 28）：我们 0.99993 / 0.99955 / 0.99633 / 0.98394，基准自扰
+0.99990 / 0.99933 / 0.99542 / 0.98220，两条重合。已知的最大单步误差来源是残差流精度：
+基准的残差在第一层之后被 torch 的类型提升成 fp32，我们整条留 bf16。补 M 的那个修正换了
+cublas 的 M 形状（1052 → 1056），latent 从 0.9890 掉到 0.9873、图像从 0.99897 掉到
+0.99847，量级仍在基准自扰之下；两次连跑（e2e4 / e2e5）逐位同结果，说明这条路径本身没有
+随机性，剩下的抖动全部来自初值敏感度。
+
+两重 torch-free 证据：`tools/audit_no_torch.py --static` 现报「58 个模块 / 84 条 import /
+3123 处 `torch.`」，**一个 `models/mossimage` 文件都没有**（对拍探针在 `tools/` 下，不在
+那条扫描面里——它们要 import 基准，本来就该有 torch）；`models/mossimage/run.py` 还在
+入口与收尾各断言一次 `sys.modules`（`assert_torch_absent`），任何一步偷偷 import 都会抛。
+
+### 8.4 步时（安静卡）
+
+| 阶段 | 512² | 1024² |
+| --- | --- | --- |
+| DiT 一步（cond+uncond） | 0.84 s | 4.2 s |
+| 28 步采样 | 23.4 s | 117.5 s |
+| VAE 解码 | 3.1 s | 12.4 s |
+| 整进程（含装载 15+7.6+0.1 s，装载完就卸） | **50 s** | **154 s** |
+
+同类对比（同一卡、同一形状）：DiT 单步 0.42 s vs torch 基准 0.90 s；文本塔编码 0.1 s vs
+0.44 s；VAE 3.1 s vs 2.5 s（唯一的退步——卷积是逐输出点的直卷积，没做 im2col，见 §8.6）。
+`iluvatar` 上 fp64 三角函数静默返回 0，所以 DiT 的 4 坐标 RoPE 与时间相位都在宿主 fp64
+算完再上卡，这一段不进卡时。
+
+出图存在 `docs/assets/mossimage/`：`cxrt_512.png` 与 `golden_512.png` 是同一条噪声下
+我们的链与 torch 基准的对照（肉眼只在毛边和沙粒上差别），`cxrt_512_apple.png` /
+`cxrt_512_car.png` / `cxrt_1024_corgi.png` 是三个 prompt 的成品。
+
+出图那一边的 torch 基准**不在仓内也不在 `coffin/` 包里**，在仓根的 `moss-golden/`
+（`engine/` 平铺引擎 + `jobs/cxrt/` 对拍作业 + `jobs/golden/` 基准自己的作业脚本，见
+`moss-golden/README.md`）。它不进 `coffin` 是有意的：那一份要 import torch，放进包里会让
+"整棵 corex 链路 torch-free" 这句话立刻多出 20 个例外，而它对引擎运行没有任何用处，只在
+对拍时被 `--put` 到作业目录的 `golden/` 下当参照。
+
+### 8.5 这一轮踩的坑：全是「不报错、只出错图或错步时」
+
+1. **调制/门是逐通道，不是逐行。** `modulation.unbind(1)` 给的是 `[batch, dim]`，广播到
+   序列上是按列乘，不是每行一个标量。按逐行写，图会变成"错一格"的糊块，数值上完全不
+   报错（作业 6223 的 27 条算子用例里就是这两条先红）。
+2. **GEMM 的 M 是奇数时 cublas 掉到 2 TFLOP/s 那条。** 扫描（作业 6238）是干净的奇偶
+   二分：`M=1043` 的 `3072x3072` 要 **9.6 ms**（2.1 TFLOP/s），`M=1052` 只要 **0.6 ms**
+   （33.9 TFLOP/s），2048/4096 正常、2049/2051/4101 又掉下去。表现为「换个 prompt、
+   文本 token 数是奇数，整条链慢 13 倍」，而且同进程的文本塔编码也一起慢。修法：
+   `Eng.gemm` / `gemm_f32` 在 `out` 自己分配时把 M 补到 8 的倍数（补零行、返回视图），
+   代价十几微秒。修后三种长度都是 423 ms（作业 6239）。
+3. **`Array.row()` 只吃二维。** GDN 的逐 token 递推要把 `[s, nv, dv]` 先摊成
+   `[s, nv*dv]` 再切行，否则 `ShapeError`。
+4. **bf16 的 `.numpy()` 在 torch 侧不支持。** 对拍时把基准的张量存成 fp32（bf16→fp32
+   无损，回来再舍一次就是原值）。
+5. **`conv1d.weight` 是 torch 布局**：`out[t] = Σ_k w[k]·x[t-3+k]`（左 pad 3 的因果卷
+   积）。探针的参考最初按 `w[k]·x[t-k]` 写，被内核当场打回（3.16 的误差）。
+6. **`load_state_dict` 会把 fp32 抬成 bf16 的权重再被 `float()` 救回来**这条老坑在
+   这里不存在：我们的装载器自己解 safetensors 头、`np.memmap` 切片、bf16 直搬位容器，
+   `A_log` / `dt_bias` 保持 fp32 上卡。
+
+### 8.6 服务化：OpenAI Images 形状（作业 mossimg_http1 / http2 / http3）
+
+`python3 -m entrypoints.cli.images` 起一个 `POST /v1/images/generations`（外加
+`/v1/models`、`/healthz`、以及 `response_format=url` 用的 `GET /files/<name>`）。
+请求体按 OpenAI Images 走：`prompt` / `n` / `size` / `quality` / `output_format` /
+`response_format` / `seed`（多一个本引擎的 `negative_prompt`）；响应是
+`{"created", "data": [{"b64_json"}], ...}`，错误是 `{"error": {"message","type","code"}}`。
+`/v1/images/edits` 与 `variations` 明确回 400 `unsupported_endpoint`——没有图生图
+encoder，`background=transparent` 也拒（VAE 3 通道）。
+
+**这张卡装不下一块以上的权重**，这条实测把设计定了型：
+
+| | 占用 |
+| --- | --- |
+| 文本塔单独 | 18319 MiB（7.94B × bf16） |
+| 再加 DiT 的第一个分配 | `cudaMalloc(33554432) -> 2`（OOM，单进程可用约 18.3 GiB） |
+
+所以 `--keep all` 直接报错退出（并提示改 `--keep swap`），默认是 `swap`：逐请求装卸。
+"常驻省时间"这条路本卡走不通，能省的是**请求内**的重复：
+
+- 一条请求只编码一次文本，`n` 张共用 ctx（否则每张多 15 s）；
+- 请求内 DiT / VAE 常驻（`keep_loaded=True`），跑完一批再卸；
+- ctx 按 `(prompt, negative)` 缓存 2 条（``[S,4096]`` bf16，几百 KB），同 prompt 再来
+  就跳过 15 s 的文本塔装载。
+
+实测（`mossimg_http3`，512²/28 步/cfg 3.0/seed 7）：
+
+| 请求 | 端到端 | 其中编码 | 其中单张 |
+| --- | --- | --- | --- |
+| 新 prompt，512² | 49.7 s | 15.2 s | 33.4 s（DiT 7.5 + 采样 22.8 + VAE 3.1） |
+| 同 prompt 再来 | **33.5 s** | 0（缓存命中） | 33.5 s |
+| 1024² | 139.3 s | 15.2 s | 124 s |
+| `n=3`，512²（估） | ≈ 15 + 3×33 | 15.2 s | 33 s/张 |
+
+**两条入口出的是同一张图**：同 prompt、同 seed 下 HTTP 的 PNG 与 CLI 的 PNG 逐字节相同
+（321361 B 对 321361 B），连续两次 HTTP 也逐字节相同。这条断言就是"两条入口共用
+`models/mossimage/pipeline.py` 一条实现"的验收——CLI 走 `encode → sample → decode`，
+服务走同样的三步，只是把 `n` 张串起来复用 ctx。
+
+重跑一遍（`mossimg_http4`，最终代码含服务侧的 torch-free 断言）测到 50.3 / 33.7 /
+139.6 s，512² 的 PNG 与上一次逐字节相同：这条路径没有随机性，±1 s 的抖动全是宿主调度。
+
+同一进程里 `eng.trim()` 之后的池计数会走负（`live=-18320 MiB`），但出图与基准仍逐字节
+一致：这是记账口径问题（trim 释放的块多于它记过的），不是漏放或复用，先记在这里。
+
+### 8.7 还没做的
+
+- **VAE 卷积**：逐输出点直卷积在 512² 是 3.1 s（`up3` 的三个 Resnet 吃掉 3.0 s），
+  1024² 12.4 s。做 im2col + GEMM 能到 10 倍以上，但它是每条样本一次的固定成本，先
+  留在"能跑"这一档。
+- **DiT 残差流精度**：整条 bf16，单步 rel_l2 3.5e-2 全从这里来。要更贴基准可以把残差
+  留 fp32（`rms` 的 gain 得跟着换 fp32 dtype），代价是带宽翻倍。
+- **`models/mossimage` 没有进 `engine_api` 的注册表**：那张表是 chat 模型的契约
+  （`Model` / `PagedModel` / `load_weights`），扩散管线不是那个形状，所以它是一个独立
+  入口，不冒充 chat 模型。它有自己的 HTTP 适配器（`entrypoints/images`），与 chat 的
+  `entrypoints/openai` 并列而不是同一进程。
+

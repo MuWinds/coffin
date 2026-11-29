@@ -21,7 +21,7 @@ torch 版**逐 token 相同**（在近等概率处允许翻转 argmax，此时�
 模型与 `ops/` 包装层经 `from backends import ops as bops` 调用后端，所以缺口要按这个并集
 算，而不是按 78 个 pybind 入口算。
 
-**已有 C ABI 出口：7 个族、17 个 `extern "C"`**（都在无 torch 进程里可调用，且已在卡上
+**已有 C ABI 出口：8 个族、33 个 `extern "C"`**（都在无 torch 进程里可调用，且已在卡上
 编译过，见 §5）
 
 | 族 | 出口 | 设备代码 | Python 面 |
@@ -33,6 +33,7 @@ torch 版**逐 token 相同**（在近等概率处允许翻转 argmax，此时�
 | solve | `coffin_triangular_solve` | `solve_device.inc` | `cxrt/solve.py` |
 | conv | `coffin_conv1d_silu`、`_seq`、`_batch` | `conv_device.inc` | `cxrt/conv.py` |
 | hyper | （`hyper_device.inc` 已写，出口未接） | `hyper_device.inc` | — |
+| moss | `add_bias` / `res` / `modulate` / `situ` / `silu` / `sigmoid_mul` / `cast` / `transpose` / `softmax` / `embed` / `conv1d4_silu` / `gdn_split` / `attn` / `conv2d` / `groupnorm` / `upsample2x`（均 `coffin_moss_*`） | `moss_device.inc` | `cxrt/moss.py`（MOSS-Image 生成链，见 `COREX-NO-TORCH.md` §8） |
 
 
 **还缺 23 个**，按「一次能搬完一族」分组：
