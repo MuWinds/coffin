@@ -44,7 +44,7 @@ python -m models.qwenimage.check --model <root> --dumps <golden out> \
 
 * `dit`：第 0 步前 8 层逐层、以及最终速度场（rel_rms 3.6e-3 ~ 1.1e-2，bf16 本底）。
 * `e2e`：**吃 golden 的初始噪声与 sigmas**，跑完 T2I / I2I 的 4 步采样再比图
-  （T2I 平均像素差 2.6/255，I2I 3.0/255）。`--full` 再加跑真实 `Pipeline` 链路（256² 与 1024²）。
+  （T2I 平均像素差 1.5/255，I2I 3.3/255）。`--full` 再加跑真实 `Pipeline` 链路（256² 与 1024²）。
 
 `e2e` 依赖 golden 里的 `e2e_probe_*`、`e2e_i2i_*_v2` 逐步 dump；重新生成用
 `qwenimg-golden/golden/dump_e2e_probe.py`（探针用 CPU fp32 重跑同一组噪声与 sigmas）。
@@ -53,13 +53,26 @@ python -m models.qwenimage.check --model <root> --dumps <golden out> \
 
 | 场景 | 4 步全链 |
 | --- | --- |
-| 256² T2I（J≈282） | 30.6 s（首步 11.2 s 含 DiT 装载，之后 0.82 s/步，VAE 3.1 s） |
-| 1024² T2I（J≈4122） | 400.2 s（84 s/步，32 层 × 2.6 s；VAE 解码 37.5 s） |
+| 256² T2I（J≈282） | 25.9 s（首步 11.5 s 含 DiT 装载，之后 0.7 s/步，VAE 0.3 s） |
+| 256² I2I（同上尺寸） | 30.0 s（多一段条件图的编码） |
+| 1024² T2I（J≈4122） | 45.4 s（首步 14.2 s 含装载，之后 4.1 s/步；VAE 解码 3.8 s） |
 
-瓶颈是**注意力**，不是 GEMM：同一张卡上 `eng.gemm` 的 4096→4096 / 4096→16384 实测
-**27~30 TFLOP/s**，而 `blk_attn` 只有 **0.1 TFLOP/s**（J=4162 时 2.2 s/层）。
-注意力是纯 fp32 CUDA core 实现（bf16 只在载入时转一次），下一步的空间是把它改成
-分块 GEMM（QK^T → 掩码 → softmax → PV 都走张量核心），理论上有两个数量级。
+1024² 的注意力一开始是纯 fp32 CUDA core 的 flash 核，只有 **0.1 TFLOP/s**（2.2 s/层，
+4 步要 400 s），而同一张卡 `eng.gemm` 有 **27~30 TFLOP/s**。现在 DiT 注意力改走
+分块 GEMM（`attn.py:attn_gemm`：头重排 → 512 行块算 QKᵀ → 掩码+缩放 → 行 softmax
+→ P·V），全链 400 s → 77 s，4 步的图与 golden 的像素差反而从 2.6 收到 1.5/255。
+
+剩下的瓶颈是 VAE 解码（37.5 s）——`moss_conv2d` 是「一块一行一通道、每个 FMA 都要
+摸显存」的标量卷积，实测只有 ~1 TFLOP/s。改成 **im2col + fp32 GEMM**
+（`vae.py:_conv3x3_gemm`：把 9 个偏移版本摊成 K = 9Cin 的 `[rows, K]`，一次
+`gemm_f32` 出 `[Cout, rows]`，再带着 bias 写回），解码 37.5 s → **3.8 s**，而数值
+仍是 fp32（对拍 rel 5e-6，与原来同量级）。全链因此落到 45.4 s。
+
+`QWENIMG_ATTN=kernel` / `QWENIMG_CONV=old|tiled` 可切回旧实现做对照
+（`tiled` 那个分块共享内存的卷积版本实测只有 0.22 TFLOP/s，比标量版还慢，留作反例）。
+
+4 步的 1024² 出图会偏软（模型在 4 步、高分辨率下的固有行为，不是数值问题）：
+同一提示词换成 16 步要 129.7 s（已经包含 GEMM 化的注意力与卷积），细节（毛、沙粒、远景）都出来了。
 
 ## 已知限制
 

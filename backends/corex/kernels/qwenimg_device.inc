@@ -394,6 +394,186 @@ __global__ void qi_conv2d_ds_kernel(const T* __restrict__ x, const T* __restrict
     }
 }
 
+// @brief 3x3 pad1 的分块卷积：输入行/权重进共享内存，一块算 8 输出通道 × 128 列。
+//
+// ``moss_conv2d`` 是「一块 = 一行 × 一个输出通道，线程沿 W」，每做一次 FMA 都要从
+// 显存读一个 x、从 L2 读一个 w，实测只有 ~1 TFLOP/s，而 VAE 解码的 37.5 s 里九成
+// 是这种 3x3 卷积。这里改成：一块管 8 个输出通道和 128 个输出列，输入 3 行×16 通道
+// 和 8×16×9 个权重先载进共享区，一个 x 值被 8 个累加器复用，权重复用 128 次。
+//
+// 累加全在 fp32 上（和参考实现的 conv 精度一致，不动 bf16），只是把访存搬到了片上。
+//
+// @param x ``[Cin, H, W]``。
+// @param w ``[Cout, Cin, 3, 3]``。
+// @param bias 可空，``[Cout]``。
+// @param out ``[Cout, H, W]``。
+// @param Cin 输入通道。
+// @param Cout 输出通道。
+// @param H 高。
+// @param W 宽。
+template <typename T>
+__global__ void qi_conv3x3_tiled_kernel(const T* __restrict__ x, const T* __restrict__ w,
+                                        const T* __restrict__ bias, T* __restrict__ out,
+                                        int Cin, int Cout, int H, int W) {
+    const int COB = 8;      // 一块的输出通道数
+    const int COLB = 128;   // 一块的输出列数
+    const int KT = 16;      // 一次载入的输入通道数
+    __shared__ float xs[KT * 3][COLB + 2];
+    __shared__ float ws[COB * KT * 9];
+    const int col0 = blockIdx.x * COLB;
+    const int y = blockIdx.y;
+    const int co0 = blockIdx.z * COB;
+    const int tid = threadIdx.x;
+    const int64_t plane = (int64_t)H * W;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    float acc4 = 0.f, acc5 = 0.f, acc6 = 0.f, acc7 = 0.f;
+    for (int c0 = 0; c0 < Cin; c0 += KT) {
+        const int kn = Cin - c0 < KT ? Cin - c0 : KT;
+        const int nxs = kn * 3 * (COLB + 2);
+        for (int idx = tid; idx < nxs; idx += blockDim.x) {
+            const int dx = idx % (COLB + 2);
+            const int r = idx / (COLB + 2);
+            const int ky = r - (r / 3) * 3;
+            const int ci = r / 3;
+            const int yy = y + ky - 1;
+            const int xx = col0 + dx - 1;
+            float v = 0.f;
+            if (yy >= 0 && yy < H && xx >= 0 && xx < W) {
+                v = CxScalar<T>::to_float(
+                    x[(int64_t)(c0 + ci) * plane + (int64_t)yy * W + xx]);
+            }
+            xs[r][dx] = v;
+        }
+        const int nws = COB * kn * 9;
+        for (int idx = tid; idx < nws; idx += blockDim.x) {
+            const int k = idx - (idx / 9) * 9;
+            const int r = idx / 9;
+            const int ci = r - (r / kn) * kn;   // 末块 kn < KT，这里必须按 kn 分解
+            const int co = r / kn;
+            const int g = co0 + co;
+            float v = 0.f;
+            if (g < Cout) {
+                v = CxScalar<T>::to_float(w[((int64_t)g * Cin + (c0 + ci)) * 9 + k]);
+            }
+            ws[(co * kn + ci) * 9 + k] = v;
+        }
+        __syncthreads();
+        for (int ci = 0; ci < kn; ++ci) {
+            for (int ky = 0; ky < 3; ++ky) {
+                const float x0 = xs[ci * 3 + ky][tid];
+                const float x1 = xs[ci * 3 + ky][tid + 1];
+                const float x2 = xs[ci * 3 + ky][tid + 2];
+                const int wb = (ci * 3 + ky) * 3;
+                acc0 += x0 * ws[wb] + x1 * ws[wb + 1] + x2 * ws[wb + 2];
+                acc1 += x0 * ws[kn * 9 + wb] + x1 * ws[kn * 9 + wb + 1] + x2 * ws[kn * 9 + wb + 2];
+                acc2 += x0 * ws[2 * kn * 9 + wb] + x1 * ws[2 * kn * 9 + wb + 1] + x2 * ws[2 * kn * 9 + wb + 2];
+                acc3 += x0 * ws[3 * kn * 9 + wb] + x1 * ws[3 * kn * 9 + wb + 1] + x2 * ws[3 * kn * 9 + wb + 2];
+                acc4 += x0 * ws[4 * kn * 9 + wb] + x1 * ws[4 * kn * 9 + wb + 1] + x2 * ws[4 * kn * 9 + wb + 2];
+                acc5 += x0 * ws[5 * kn * 9 + wb] + x1 * ws[5 * kn * 9 + wb + 1] + x2 * ws[5 * kn * 9 + wb + 2];
+                acc6 += x0 * ws[6 * kn * 9 + wb] + x1 * ws[6 * kn * 9 + wb + 1] + x2 * ws[6 * kn * 9 + wb + 2];
+                acc7 += x0 * ws[7 * kn * 9 + wb] + x1 * ws[7 * kn * 9 + wb + 1] + x2 * ws[7 * kn * 9 + wb + 2];
+            }
+        }
+        __syncthreads();
+    }
+    const int xx = col0 + tid;
+    if (xx >= W) return;
+    float a[8] = {acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7};
+    for (int co = 0; co < COB; ++co) {
+        const int g = co0 + co;
+        if (g >= Cout) break;
+        const float b = bias ? CxScalar<T>::to_float(bias[g]) : 0.f;
+        out[(int64_t)g * plane + (int64_t)y * W + xx] = CxScalar<T>::from_float(a[co] + b);
+    }
+}
+
+// @brief im2col（转置式）：把 x 第 ``k=ky*3+kx`` 个偏移版本写进 ``A`` 的第 k 个列块。
+//
+// ``A[t, k*Cin + ci] = x[ci, off+t 的 (ky,kx) 邻居]``，出界补 0。读沿 t 合并
+// （x 行内连续），写沿 ci 合并（列块内连续），中间用 32×33 共享块转置一次。
+// 出 K = 9*Cin 的 ``[rows, K]`` 之后，3×3 卷积就退化成一次 GEMM。
+//
+// @param x ``[Cin, H, W]``。
+// @param a ``[rows, 9*Cin]`` 目的地。
+// @param Cin 输入通道。
+// @param H 高。
+// @param W 宽。
+// @param off 本段第一个 token 的全局下标。
+// @param rows 本段 token 数。
+template <typename T>
+__global__ void qi_im2col9_kernel(const T* __restrict__ x, T* __restrict__ a, int Cin, int H,
+                                  int W, int off, int rows) {
+    __shared__ float st[32][33];
+    const int k = blockIdx.z;
+    const int ky = k / 3;
+    const int kx = k - ky * 3;
+    const int t0 = blockIdx.x * 32;
+    const int c0 = blockIdx.y * 32;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t plane = (int64_t)H * W;
+    for (int j = 0; j < 4; ++j) {
+        const int ci = c0 + ty + j * 8;
+        const int t = t0 + tx;
+        float v = 0.f;
+        if (ci < Cin && t < rows) {
+            const int idx = off + t;
+            const int yy = idx / W;
+            const int xx = idx - yy * W;
+            const int sy = yy + ky - 1;
+            const int sx = xx + kx - 1;
+            if (idx < H * W && sy >= 0 && sy < H && sx >= 0 && sx < W) {
+                v = CxScalar<T>::to_float(x[(int64_t)ci * plane + (int64_t)sy * W + sx]);
+            }
+        }
+        st[ty + j * 8][tx] = v;
+    }
+    __syncthreads();
+    for (int j = 0; j < 4; ++j) {
+        const int ci = c0 + tx;
+        const int t = t0 + ty + j * 8;
+        if (ci < Cin && t < rows) {
+            a[(int64_t)t * (9 * Cin) + (int64_t)k * Cin + ci] =
+                CxScalar<T>::from_float(st[tx][ty + j * 8]);
+        }
+    }
+}
+
+// @brief 3×3 权重重排：``[Cout, Cin, 3, 3]`` → ``[Cout, 9*Cin]``（``w9[co, k*Cin+ci]``）。
+//
+// 只做一次（首次用到时），之后每个 conv 就是 ``w9 @ A^T``。
+template <typename T>
+__global__ void qi_w9_kernel(const T* __restrict__ w, T* __restrict__ w9, int Cin, int Cout) {
+    const int64_t n = (int64_t)Cout * Cin * 9;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int k = (int)(i - (i / 9) * 9);
+        const int64_t r = i / 9;
+        const int ci = (int)(r - (r / Cin) * Cin);
+        const int co = (int)(r / Cin);
+        w9[(int64_t)co * 9 * Cin + (int64_t)k * Cin + ci] = w[i];
+    }
+}
+
+// @brief 把 ``[Cout, rows]`` 的 GEMM 结果连同 bias 写进 ``[Cout, HW]`` 的第 ``off`` 列。
+//
+// GEMM 的输出天然是「每行一段连续」，而 ``out`` 的每行跨 ``HW``，所以要显式按
+// 行拷进去——顺手在这里加 bias，省一次 kernel。
+template <typename T>
+__global__ void qi_blit_cols_kernel(const T* __restrict__ src, const T* __restrict__ bias,
+                                    T* __restrict__ dst, int Cout, int ld, int rows, int off,
+                                    int HW) {
+    const int64_t n = (int64_t)Cout * rows;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int co = (int)(i / rows);
+        const int t = (int)(i - (int64_t)co * rows);
+        float v = CxScalar<T>::to_float(src[(int64_t)co * ld + t]);
+        if (bias) v += CxScalar<T>::to_float(bias[co]);
+        dst[(int64_t)co * HW + off + t] = CxScalar<T>::from_float(v);
+    }
+}
+
 // DiT：交错配对 RoPE
 
 // @brief 交错配对 RoPE：``(x[2p], x[2p+1])`` 按角度 ``θ_p`` 旋转，复数乘法在 fp32 上做。

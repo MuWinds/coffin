@@ -29,6 +29,7 @@ Constraints:
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,13 @@ from models.qwenimage.rt import Eng, Shards, dev_f32, squeeze_gamma, to_f32
 
 #: ``F.normalize`` 的分母下限（torch 默认）。
 EPS = 1e-12
+
+#: 3×3 卷积实现：``gemm``（im2col + fp32 GEMM，默认）/ ``tiled``（分块共享内存）/
+#: ``old``（``moss.conv2d`` 标量版）。
+_CONV = os.environ.get('QWENIMG_CONV', 'gemm')
+
+#: im2col 一次摊开的 token 行数：``A`` 要占 ``rows × 9 × Cin × 4`` 字节。
+_SEG = 4096
 
 #: mid 注意力的查询分块行数：4096 token 时一行 score 是 16 KB，块内再乘一次。
 CHUNK = 1024
@@ -64,6 +72,8 @@ class Vae:
         """
         self.eng = eng
         self.etrace = None          # 设成 {} 即开启逐块抓取（对拍用）
+        self._w9c: dict[tuple[int, int, int], Array] = {}   # 3×3 权重的 GEMM 版重排缓存
+        self._bufs: dict[Any, Array] = {}                   # im2col / GEMM 的复用缓冲
         cfg = json.loads((Path(path) / 'config.json').read_text())
         self.cfg = cfg
         self.z = int(cfg.get('z_dim', 64))
@@ -220,6 +230,10 @@ class Vae:
               out: Array | None = None) -> Array:
         """对称 padding 的稠密卷积。
 
+        3×3 走 ``qwen.conv3x3``（共享内存分块，一块 8 通道 × 128 列），1×1 仍走
+        ``moss.conv2d``：后者一块一行一通道、每个 FMA 都要摸显存，实测 ~1 TFLOP/s，
+        1024² 解码的 37.5 s 里九成耗在这里。``QWENIMG_CONV=old`` 可切回旧路径对照。
+
         Args:
             x: ``[Cin, H, W]`` fp32。
             wb: ``(weight, bias)``。
@@ -229,7 +243,59 @@ class Vae:
         Returns:
             ``[Cout, H, W]``。
         """
+        if ks == 3 and _CONV == 'gemm':
+            return self._conv3x3_gemm(x, wb, out)
+        if ks == 3 and _CONV == 'tiled':
+            c_out = int(wb[0].shape[0])
+            if out is None:
+                out = self.eng.empty((c_out, int(x.shape[1]), int(x.shape[2])), F32)
+            return self.eng.qwen.conv3x3(x, wb[0], wb[1], out)
         return self.eng.moss.conv2d(x, wb[0], wb[1], out, ks=ks, pad=ks // 2)
+
+    def _packed_w9(self, w: Array, cout: int, cin: int) -> Array:
+        """``[Cout, Cin, 3, 3]`` 的重排版 ``[Cout, 9*Cin]``（首次用到时做一次并缓存）。
+
+        权重常驻（``self.W`` 一直持有），所以按 ``ptr`` 缓存不会碰到「地址复用」。
+        """
+        key = (w.ptr, cout, cin)
+        got = self._w9c.get(key)
+        if got is None:
+            got = self.eng.empty((cout, 9 * cin), F32)
+            self.eng.qwen.w9(w, got)
+            self._w9c[key] = got
+        return got
+
+    def _conv3x3_gemm(self, x: Array, wb: tuple[Array, Array], out: Array | None) -> Array:
+        """3×3 卷积＝im2col 摊成 ``K = 9*Cin`` 之后一次 fp32 GEMM。
+
+        按 ``_SEG`` 个 token 一段：``A [rows, 9Cin]`` 由 ``im2col9`` 转置式摊开，
+        ``gemm_f32(w9 [Cout, 9Cin], A)`` 得 ``[Cout, rows]``，``blit_cols`` 带着 bias
+        写进 ``out`` 的对应列。fp32 全程不变（只换了访存和乘加的组织方式）。
+
+        末段可能不满 ``_SEG``：``im2col9`` 对越界 token 写 0、GEMM 照满算，
+        ``blit_cols`` 只拷有效列，省掉「每段一个新缓冲」的开销。
+        """
+        eng = self.eng
+        cin, h, wd = (int(v) for v in x.shape)
+        cout = int(wb[0].shape[0])
+        hw = h * wd
+        if out is None:
+            out = eng.empty((cout, h, wd), F32)
+        flat = out.view((cout, hw))
+        w9 = self._packed_w9(wb[0], cout, cin)
+        a = self._bufs.get(('a', cin))
+        if a is None:
+            a = eng.empty((_SEG, 9 * cin), F32)
+            self._bufs[('a', cin)] = a
+        tmp = self._bufs.get(('t', cout))
+        if tmp is None:
+            tmp = eng.empty((cout, _SEG), F32)
+            self._bufs[('t', cout)] = tmp
+        for off in range(0, hw, _SEG):
+            eng.qwen.im2col9(x, a, off, _SEG)
+            eng.gemm_f32(w9, a, tmp)
+            eng.qwen.blit_cols(tmp, wb[1], flat, off, hw, rows=min(_SEG, hw - off))
+        return out
 
     def _lin(self, x: Array, wb: tuple[Array, Array]) -> Array:
         """1×1 卷积＝GEMM：``x [n, Cin] @ w [Cout, Cin]^T + b``。

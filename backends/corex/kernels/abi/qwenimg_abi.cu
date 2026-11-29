@@ -354,6 +354,131 @@ extern "C" int coffin_qi_conv2d_ds(const void* x, const void* w, const void* bia
     return cx::finish(e);
 }
 
+// @brief 3x3 pad1 分块卷积（共享内存复用），VAE 解码主路径。
+// @param x [Cin, H, W]。
+// @param w [Cout, Cin, 3, 3]，dtype 同 x。
+// @param bias 可空，[Cout]。
+// @param out [Cout, H, W]。
+// @param Cin 输入通道。
+// @param Cout 输出通道。
+// @param H 高。
+// @param W 宽。
+// @param code dtype 码。
+extern "C" int coffin_qi_conv3x3_tiled(const void* x, const void* w, const void* bias, void* out,
+                                       int Cin, int Cout, int H, int W, int code, void* stream,
+                                       char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = qi_need(x, (int64_t)Cin * H * W, "source", e)) return rc;
+    if (int rc = qi_need(w, (int64_t)Cout * Cin * 9, "weight", e)) return rc;
+    if (int rc = qi_need(out, (int64_t)Cout * H * W, "destination", e)) return rc;
+    if (int rc = qi_code(code, "destination", e)) return rc;
+    if (H <= 0 || W <= 0) return cx::fail(e, "empty output %d x %d", H, W);
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    const int cob = 8, colb = 128;
+    const dim3 grid((W + colb - 1) / colb, H, (Cout + cob - 1) / cob);
+    if (code == cx::kBF16) {
+        qi_conv3x3_tiled_kernel<uint16_t><<<grid, colb, 0, s>>>(
+            reinterpret_cast<const uint16_t*>(x), reinterpret_cast<const uint16_t*>(w),
+            reinterpret_cast<const uint16_t*>(bias), reinterpret_cast<uint16_t*>(out), Cin, Cout,
+            H, W);
+    } else {
+        qi_conv3x3_tiled_kernel<float><<<grid, colb, 0, s>>>(
+            reinterpret_cast<const float*>(x), reinterpret_cast<const float*>(w),
+            reinterpret_cast<const float*>(bias), reinterpret_cast<float*>(out), Cin, Cout, H, W);
+    }
+    return cx::finish(e);
+}
+
+// @brief im2col（转置式）：``A[t, k*Cin+ci] = x[ci, off+t 的 (ky,kx) 邻居]``。
+// @param x [Cin, H, W]。
+// @param a [rows, 9*Cin]。
+// @param Cin 输入通道。
+// @param H 高。
+// @param W 宽。
+// @param off 本段第一个 token 的全局下标。
+// @param rows 本段 token 数。
+// @param code dtype 码。
+extern "C" int coffin_qi_im2col9(const void* x, void* a, int Cin, int H, int W, int off, int rows,
+                                 int code, void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = qi_need(x, (int64_t)Cin * H * W, "source", e)) return rc;
+    if (int rc = qi_need(a, (int64_t)rows * 9 * Cin, "im2col", e)) return rc;
+    if (int rc = qi_code(code, "im2col", e)) return rc;
+    if (rows <= 0) return cx::fail(e, "empty segment %d", rows);
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    const dim3 grid((rows + 31) / 32, (Cin + 31) / 32, 9);
+    const dim3 blk(32, 8);
+    if (code == cx::kBF16) {
+        qi_im2col9_kernel<uint16_t><<<grid, blk, 0, s>>>(
+            reinterpret_cast<const uint16_t*>(x), reinterpret_cast<uint16_t*>(a), Cin, H, W, off,
+            rows);
+    } else {
+        qi_im2col9_kernel<float><<<grid, blk, 0, s>>>(reinterpret_cast<const float*>(x),
+                                                      reinterpret_cast<float*>(a), Cin, H, W, off,
+                                                      rows);
+    }
+    return cx::finish(e);
+}
+
+// @brief 3×3 权重重排：``[Cout, Cin, 3, 3]`` → ``[Cout, 9*Cin]``。
+// @param w [Cout, Cin, 3, 3]。
+// @param w9 [Cout, 9*Cin]。
+// @param Cin 输入通道。
+// @param Cout 输出通道。
+// @param code dtype 码。
+extern "C" int coffin_qi_w9(const void* w, void* w9, int Cin, int Cout, int code, void* stream,
+                            char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = qi_need(w, (int64_t)Cout * Cin * 9, "weight", e)) return rc;
+    if (int rc = qi_need(w9, (int64_t)Cout * Cin * 9, "packed", e)) return rc;
+    if (int rc = qi_code(code, "packed", e)) return rc;
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    const int64_t n = (int64_t)Cout * Cin * 9;
+    const int blk = 256;
+    const int grid = (int)((n + blk - 1) / blk) > 65535 ? 65535 : (int)((n + blk - 1) / blk);
+    if (code == cx::kBF16) {
+        qi_w9_kernel<uint16_t><<<grid, blk, 0, s>>>(reinterpret_cast<const uint16_t*>(w),
+                                                    reinterpret_cast<uint16_t*>(w9), Cin, Cout);
+    } else {
+        qi_w9_kernel<float><<<grid, blk, 0, s>>>(reinterpret_cast<const float*>(w),
+                                                 reinterpret_cast<float*>(w9), Cin, Cout);
+    }
+    return cx::finish(e);
+}
+
+// @brief 把 ``[Cout, rows]`` 结果 + bias 写进 ``[Cout, HW]`` 的第 off 列。
+// @param src [Cout, ld]（行跨度为 ld，可以比 rows 长）。
+// @param bias 可空，[Cout]。
+// @param dst [Cout, HW]。
+// @param Cout 输出通道。
+// @param ld src 的行跨度。
+// @param rows 要拷的行数。
+// @param off 本段起始列。
+// @param HW 每行的总长度。
+// @param code dtype 码。
+extern "C" int coffin_qi_blit_cols(const void* src, const void* bias, void* dst, int Cout, int ld,
+                                   int rows, int off, int HW, int code, void* stream, char* err,
+                                   int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = qi_need(src, (int64_t)Cout * ld, "segment", e)) return rc;
+    if (int rc = qi_need(dst, (int64_t)Cout * HW, "destination", e)) return rc;
+    if (int rc = qi_code(code, "destination", e)) return rc;
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    const int64_t n = (int64_t)Cout * rows;
+    const int blk = 256;
+    const int grid = (int)((n + blk - 1) / blk) > 65535 ? 65535 : (int)((n + blk - 1) / blk);
+    if (code == cx::kBF16) {
+        qi_blit_cols_kernel<uint16_t><<<grid, blk, 0, s>>>(
+            reinterpret_cast<const uint16_t*>(src), reinterpret_cast<const uint16_t*>(bias),
+            reinterpret_cast<uint16_t*>(dst), Cout, ld, rows, off, HW);
+    } else {
+        qi_blit_cols_kernel<float><<<grid, blk, 0, s>>>(
+            reinterpret_cast<const float*>(src), reinterpret_cast<const float*>(bias),
+            reinterpret_cast<float*>(dst), Cout, ld, rows, off, HW);
+    }
+    return cx::finish(e);
+}
+
 // @brief 交错配对 RoPE：``(x[2p], x[2p+1])`` 旋转 ``θ_p``。
 // @param q [M, nh, hd]。
 // @param k [M, nkv, hd]。

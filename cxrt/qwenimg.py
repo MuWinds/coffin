@@ -52,6 +52,11 @@ class QwenImgShim:
                                  [_P, _P, _I, _I, _I, _I, _I, _I, _I, _I, _I, _I, _P])
         self.conv2d_ds = shim.export("coffin_qi_conv2d_ds",
                                      [_P] * 4 + [_I] * 6 + [_I, _P])
+        self.conv3x3 = shim.export("coffin_qi_conv3x3_tiled",
+                                   [_P] * 4 + [_I] * 4 + [_I, _P])
+        self.im2col9 = shim.export("coffin_qi_im2col9", [_P, _P] + [_I] * 6 + [_P])
+        self.w9 = shim.export("coffin_qi_w9", [_P, _P, _I, _I, _I, _P])
+        self.blit_cols = shim.export("coffin_qi_blit_cols", [_P] * 3 + [_I] * 6 + [_P])
         self.rope_int = shim.export("coffin_qi_rope_int",
                                     [_P] * 6 + [_I] * 5 + [_I, _P])
         self.blk_attn = shim.export("coffin_qi_blk_attn",
@@ -314,6 +319,80 @@ class QwenImgOps:
         self.shim.conv2d_ds(x.ptr, wgt.ptr, None if bias is None else bias.ptr, out.ptr, c_in,
                             int(out.shape[0]), h, w, ks, stride, x.dtype.code, _s(stream))
         return out
+
+    def conv3x3(self, x: A.Array, wgt: A.Array, bias: A.Array | None, out: A.Array, *,
+                stream: int | None = None) -> A.Array:
+        """3x3 pad1 分块卷积（共享内存复用，fp32 累加）。
+
+        Args:
+            x: ``[Cin, H, W]``。
+            wgt: ``[Cout, Cin, 3, 3]``。
+            bias: 可空，``[Cout]``。
+            out: ``[Cout, H, W]``。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        c_in, h, w = (int(v) for v in x.shape)
+        self.shim.conv3x3(x.ptr, wgt.ptr, None if bias is None else bias.ptr, out.ptr, c_in,
+                          int(out.shape[0]), h, w, x.dtype.code, _s(stream))
+        return out
+
+    def im2col9(self, x: A.Array, a: A.Array, off: int, rows: int, *,
+                stream: int | None = None) -> A.Array:
+        """把 3×3 的九个偏移版本摊进 ``a``：``a[t, k*Cin+ci]``。
+
+        Args:
+            x: ``[Cin, H, W]``。
+            a: ``[rows, 9*Cin]``，本段独占。
+            off: 本段第一个 token 的全局下标。
+            rows: 本段 token 数。
+            stream: 流句柄。
+
+        Returns:
+            ``a``。
+        """
+        c_in, h, w = (int(v) for v in x.shape)
+        self.shim.im2col9(x.ptr, a.ptr, c_in, h, w, off, rows, x.dtype.code, _s(stream))
+        return a
+
+    def w9(self, wgt: A.Array, out: A.Array, *, stream: int | None = None) -> A.Array:
+        """权重重排：``[Cout, Cin, 3, 3]`` → ``[Cout, 9*Cin]``。
+
+        Args:
+            wgt: ``[Cout, Cin, 3, 3]``。
+            out: ``[Cout, 9*Cin]``。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        c_out, c_in = (int(v) for v in wgt.shape[0:2])
+        self.shim.w9(wgt.ptr, out.ptr, c_in, c_out, wgt.dtype.code, _s(stream))
+        return out
+
+    def blit_cols(self, src: A.Array, bias: A.Array | None, dst: A.Array, off: int, hw: int, *,
+                  rows: int | None = None, stream: int | None = None) -> A.Array:
+        """把 ``[Cout, rows]`` 写进 ``[Cout, HW]`` 的第 ``off`` 列（顺带加 bias）。
+
+        Args:
+            src: ``[Cout, rows]``（可以比 ``rows`` 宽，多出来的不拷）。
+            bias: 可空，``[Cout]``。
+            dst: ``[Cout, HW]``。
+            off: 本段起始列。
+            hw: 每行总长度。
+            rows: 要拷的行数（``None`` 表示用 ``src`` 的列数）。
+            stream: 流句柄。
+
+        Returns:
+            ``dst``。
+        """
+        nrows = int(src.shape[1]) if rows is None else int(rows)
+        self.shim.blit_cols(src.ptr, None if bias is None else bias.ptr, dst.ptr,
+                            int(src.shape[0]), int(src.shape[1]), nrows, off, hw,
+                            src.dtype.code, _s(stream))
+        return dst
 
     # RoPE
 
