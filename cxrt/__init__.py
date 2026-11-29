@@ -46,6 +46,7 @@ from cxrt.linalg import Cublas, GemmOps
 from cxrt.moe import MoeOps, MoeShim, load_moe_shim
 from cxrt.moss import MossOps, MossShim, load_moss_shim
 from cxrt.p2p import P2pShim, load_p2p_shim
+from cxrt.qwenimg import QwenImgOps, QwenImgShim, load_qwenimg_shim
 from cxrt.solve import SolveOps, SolveShim, load_solve_shim
 from cxrt.tp4_decode import Tp4DecodeShim, load_tp4_decode_shim
 from cxrt.w8a8 import W8A8Ops, W8A8Shim, load_w8a8_shim
@@ -58,11 +59,11 @@ __all__ = [
     "ConvOps", "ConvShim", "Cublas",
     "BuildError", "Cudart", "DType", "Event", "F32", "GemmOps", "GemvOps", "GemvShim",
     "HostBuffer",
-    "I8", "I32", "I64", "MoeOps", "MoeShim", "MossOps", "MossShim", "NormShim", "P2pShim", "RMSNormOps", "RtError", "Runtime",
+    "I8", "I32", "I64", "MoeOps", "MoeShim", "MossOps", "MossShim", "NormShim", "P2pShim", "QwenImgOps", "QwenImgShim", "RMSNormOps", "RtError", "Runtime",
     "ShapeError",
     "Shim", "SolveOps", "SolveShim", "Stream", "Tp4DecodeShim", "U8", "U32", "W8A8Ops", "W8A8Shim",
     "build", "build_gemm", "cache_key", "corex_root", "kernels_dir", "load_attn_shim", "load_conv_shim", "load_gemv_shim",
-    "load_moe_shim", "load_moss_shim", "load_norm_shim", "load_p2p_shim", "load_solve_shim", "load_tp4_decode_shim", "load_w8a8_shim", "open_runtime",
+    "load_moe_shim", "load_moss_shim", "load_norm_shim", "load_p2p_shim", "load_qwenimg_shim", "load_solve_shim", "load_tp4_decode_shim", "load_w8a8_shim", "open_runtime",
 ]
 
 #: 默认目标 ISA。CoreX 的 ``clang`` 用 ``--cuda-gpu-arch=ivcore10``。
@@ -318,6 +319,31 @@ class Runtime:
             name="coffin_moss",
         )
         return MossOps(load_moss_shim(lib), self.cudart, self.alloc)
+
+    def build_qwenimg(self, arch: str = DEFAULT_ARCH) -> QwenImgOps:
+        """编（或复用）``qwenimg_abi.cu`` 并绑成 Qwen-Image 的稠密算子面。
+
+        这一族只服务 ``models/qwenimage``：DiT 的行 LayerNorm / 门差分 / 交错配对
+        RoPE，加 VAE 的跨通道 L2 归一、``AvgDown3D``/``DupUp3D``、右/下补零的
+        stride-2 卷积。和 moss 那条分开编，改一个 VAE 算子不必重编整个 MOSS 基线。
+
+        Args:
+            arch: 目标 ISA。
+
+        Returns:
+            :class:`QwenImgOps`。
+
+        Raises:
+            BuildError: 工具链缺失或编译失败。
+        """
+        root = kernels_dir()
+        lib = build(
+            sources=[root / "abi" / "qwenimg_abi.cu"],
+            includes=[root],
+            arch=arch,
+            name="coffin_qwenimg",
+        )
+        return QwenImgOps(load_qwenimg_shim(lib), self.cudart, self.alloc)
 
     def build_solve(self, arch: str = DEFAULT_ARCH) -> SolveOps:
         """编（或复用）``solve_abi.cu`` 并绑成求解算子面。

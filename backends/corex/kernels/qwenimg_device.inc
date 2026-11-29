@@ -1,0 +1,668 @@
+// @file qwenimg_device.inc
+// @brief Qwen-Image-2.1 引擎需要的、MOSS 那套没有的稠密算子（BI-V100，ivcore10）。
+//
+// Module: coffin/backends/corex/kernels。被 ``abi/qwenimg_abi.cu`` 包含一次。
+//
+// 为什么单独一条 shim：这些算子只服务 ``models/qwenimage``（DiT 的行归一/门/交错 RoPE、
+// VAE 的跨通道归一/avgdown/dupup/stride-2 卷积）。混进 ``moss_abi`` 会让 MOSS 的验证
+// 基线跟着重编，而且两边的舍入契约不同（见下）。
+//
+// Constraints:
+//   * **舍入点照抄 torch 的算子链**：``bf16`` 用 ``uint16_t`` 位容器 + ``CxScalar``，
+//     每个内核注释里写明「哪一步落盘」。Qwen 的 VAE 里 ``RMS_norm`` 是
+//     ``normalize → 落 bf16 → × scale → 落 bf16 → × gamma``，三层舍入都算契约的一部分；
+//     少一层不会报错，只会让解码出来的图整体偏色。
+//   * ``qi_ln`` 的方差用「平方和 - 均值平方」在 fp32 上算，与 torch 的 Welford 不是同一
+//     条路径；对 DiT 的 4096 宽激活（均值 ~0、方差 ~1）差值在 1e-6 量级，比 bf16 舍入
+//     小两个数量级，可以接受。**不要**把它用到数值范围极端的张量上。
+//   * VAE 侧一律按「T=1 单帧」写：``qi_avgdown``/``qi_dupup`` 的 ``t`` 维仍按公式算，
+//     但调用方只会传 ``T=1``（图片特化，``CausalConv3d`` 已经把时间维折没了）。
+//   * 总元素数用 ``int64_t``：VAE 在 512 上是 96 x 512 x 512。
+
+#pragma once
+
+#include <cstdint>
+
+// 与 ``moss_device.inc`` 同一约定：本文件只是 kernel 体，CUDA 头与 ``CxScalar`` 由
+// 包含它的 ``abi/qwenimg_abi.cu`` 先引进来（``CxScalar`` 不是 CUDA 的 bf16 类型，
+// 伊瓦瓦工具链的 ``cuda_bf16.h`` 也不保证在）。
+
+namespace cx_qi {
+
+// @brief 快速 ``exp``：整数位重构 2^n、5 阶多项式拟 2^f。
+//
+// 为什么不直接 ``expf``：伊瓦瓦的工具链把它编译成软件模拟，实测单次约 1000 个周期
+// （softmax 一进这个函数，整条注意力就被它支配 —— 1024² 下单层 2.2 s 里九成是它）。
+// 这里只用几条浮点乘加加一次整数移位，误差约 1e-7 相对，对 bf16 输出来说完全够。
+//
+// @param x 指数，用于 softmax 时恒 <= 0。
+// @return ``e^x``。
+__device__ __forceinline__ float fexp(float x) {
+    if (x < -87.f) return 0.f;                         // -inf（掩码位）与深度负值一律 0
+    const float z = x * 1.442695041f;                  // 换成以 2 为底
+    const int n = (int)(z + (z >= 0.f ? 0.5f : -0.5f));
+    const float f = z - (float)n;                      // f ∈ [-0.5, 0.5]
+    float p = 1.3333132e-3f;
+    p = 9.6181732e-3f + f * p;
+    p = 5.5504520e-2f + f * p;
+    p = 2.4022651e-1f + f * p;
+    p = 6.9314718e-1f + f * p;
+    p = 1.f + f * p;                                   // 2^f
+    int e = n + 127;
+    if (e < 1) e = 1;                                  // 钳到非正规区外
+    if (e > 254) e = 254;
+    return p * __int_as_float(e << 23);                // 2^n 直接由指数位拼出来
+}
+
+// @brief fp32 窄化成 bf16 位模式，就近取偶。
+// @param x 待窄化的值。
+// @return bf16 位模式。
+__device__ __forceinline__ uint16_t f2bf(float x) {
+    unsigned u = __float_as_uint(x);
+    if (((u >> 23) & 0xFFu) == 0xFFu) u = (u & 0x80000000u) | 0x7F800000u;
+    else u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+// @brief 块内求和。
+//
+// @param v 本线程的部分和。
+// @param sh 共享区，长度 >= 块线程数。
+// @param nth 块线程数（必须是 2 的幂）。
+// @return 全块的和；只有 threadIdx.x == 0 拿到有效值。
+__device__ __forceinline__ float blk_sum(float v, float* sh, int nth) {
+    sh[threadIdx.x] = v;
+    __syncthreads();
+    for (int off = nth >> 1; off > 0; off >>= 1) {
+        if (threadIdx.x < off) sh[threadIdx.x] += sh[threadIdx.x + off];
+        __syncthreads();
+    }
+    return sh[0];
+}
+
+// 逐元素
+
+// @brief ``out = tanh(x)``，fp32 内算、落一次。
+//
+// torch 的 ``tanh`` 在 bf16 张量上也是 fp32 内算再落回，所以这里同样只落一次。
+//
+// @param x [n]。
+// @param out [n]。
+// @param total 元素数。
+template <typename T>
+__global__ void qi_tanh_kernel(const T* __restrict__ x, T* __restrict__ out, int64_t total) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    out[i] = CxScalar<T>::from_float(tanhf(CxScalar<T>::to_float(x[i])));
+}
+
+// @brief ``out = a - b``。
+//
+// DiT 的「尾部门差」用它：``tanh(gate_t) - tanh(gate_0)``。
+//
+// @param a [n]。
+// @param b [n]。
+// @param out [n]。
+// @param total 元素数。
+template <typename T>
+__global__ void qi_sub_kernel(const T* __restrict__ a, const T* __restrict__ b,
+                              T* __restrict__ out, int64_t total) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    out[i] = CxScalar<T>::from_float(CxScalar<T>::to_float(a[i]) - CxScalar<T>::to_float(b[i]));
+}
+
+// @brief ``out = gelu_tanh(x)``：``0.5 x (1 + tanh(sqrt(2/pi)(x + 0.044715 x^3)))``。
+//
+// 系数照 ``nn.GELU(approximate="tanh")``：0.7978845608028654 / 0.044715。
+// 多项式在 fp32 上按「先 x^3 再 +x」的从左到右顺序算，与 torch 的融合内核一致到
+// 最后一个 bt。
+//
+// @param x [n]。
+// @param out [n]。
+// @param total 元素数。
+template <typename T>
+__global__ void qi_gelu_kernel(const T* __restrict__ x, T* __restrict__ out, int64_t total) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const float v = CxScalar<T>::to_float(x[i]);
+    const float u = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+    out[i] = CxScalar<T>::from_float(0.5f * v * (1.f + tanhf(u)));
+}
+
+// @brief ``out = gelu_erf(x)``：``0.5 x (1 + erf(x / sqrt 2))``。
+//
+// Qwen3-VL 的 vision merger 用的是 ``nn.GELU()``（默认精确 erf 版），不是
+// ``approximate="tanh"``。两者在 |x|<2 内差到 1e-2 量级，换错条会把视觉条件整体
+// 偏一点，且不报错——所以两条都留，按调用方选。
+//
+// @param x [n]。
+// @param out [n]。
+// @param total 元素数。
+template <typename T>
+__global__ void qi_gelu_erf_kernel(const T* __restrict__ x, T* __restrict__ out, int64_t total) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const float v = CxScalar<T>::to_float(x[i]);
+    out[i] = CxScalar<T>::from_float(0.5f * v * (1.f + erff(v * 0.7071067811865476f)));
+}
+
+// @brief ``out = x * s``。
+//
+// @param x [n]。
+// @param out [n]；可与 ``x`` 重合。
+// @param total 元素数。
+// @param s fp32 标量。
+template <typename T>
+__global__ void qi_scale_kernel(const T* __restrict__ x, T* __restrict__ out, int64_t total,
+                                float s) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    out[i] = CxScalar<T>::from_float(s * CxScalar<T>::to_float(x[i]));
+}
+
+// 行归一（DiT 的 LayerNorm，无仿射；VAE 的图像 merger 用带仿射那种）
+
+// @brief 逐行 LayerNorm：``out[r, c] = (x[r, c] - mean) * rsqrt(var + eps) * g[c] + b[c]``。
+//
+// 一个 CTA 治一行，两遍扫：先求 ``sum``/``sumsq``，再写回。``gamma``/``beta`` 可为
+// 空指针（DiT 的 ``nn.LayerNorm(elementwise_affine=False)``）。
+//
+// @param x [rows, cols]。
+// @param gamma 可空，[cols]。
+// @param beta 可空，[cols]。
+// @param out [rows, cols]。
+// @param rows 行数。
+// @param cols 行宽。
+// @param eps 方差下限。
+template <typename T>
+__global__ void qi_ln_kernel(const T* __restrict__ x, const T* __restrict__ gamma,
+                             const T* __restrict__ beta, T* __restrict__ out, int rows,
+                             int cols, float eps) {
+    __shared__ float sh[256];
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int nth = blockDim.x;
+    const int64_t base = (int64_t)r * cols;
+    float s1 = 0.f, s2 = 0.f;
+    for (int c = threadIdx.x; c < cols; c += nth) {
+        const float v = CxScalar<T>::to_float(x[base + c]);
+        s1 += v;
+        s2 += v * v;
+    }
+    const float sum = blk_sum(s1, sh, nth);
+    __syncthreads();
+    const float sq = blk_sum(s2, sh, nth);
+    __syncthreads();
+    const float inv_n = 1.f / (float)cols;
+    const float mean = sum * inv_n;
+    const float var = sq * inv_n - mean * mean;
+    const float inv = rsqrtf(var + eps);
+    for (int c = threadIdx.x; c < cols; c += nth) {
+        float v = (CxScalar<T>::to_float(x[base + c]) - mean) * inv;
+        if (gamma) v *= CxScalar<T>::to_float(gamma[c]);
+        if (beta) v += CxScalar<T>::to_float(beta[c]);
+        out[base + c] = CxScalar<T>::from_float(v);
+    }
+}
+
+// VAE：跨通道 L2 归一（Wan 的 RMS_norm）
+
+// @brief ``out[c, p] = ((x[c, p] / ‖x[:, p]‖) * sqrt(C)) * gamma[c]``，每个 ``p`` 一列。
+//
+// 舍入点照 ``WanRMS_norm``：
+// ``normalized = F.normalize(x.float(), dim=1).to(dtype)`` → 落一次；
+// 然后 ``normalized * scale * gamma`` 在 bf16 上两次乘、各自落一次。
+// ``F.normalize`` 的分母是 ``max(‖x‖, 1e-12)``。
+//
+// @param x [C, HW]（``[C, H, W]`` 的稠密视图）。
+// @param gamma [C]。
+// @param out [C, HW]。
+// @param C 通道数。
+// @param hw 空间元素数。
+// @param scale ``sqrt(C)``。
+// @param eps 分母下限（1e-12）。
+// 调用方另接 SiLU（``moss.silu``），本内核只管归一化那一段——SiLU 在模块里是单独的
+// 一次算子，合进来会少一层 bf16 舍入。
+template <typename T>
+__global__ void qi_l2norm_kernel(const T* __restrict__ x, const T* __restrict__ gamma,
+                                 T* __restrict__ out, int C, int64_t hw, float scale,
+                                 float eps) {
+    const int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= hw) return;
+    float s = 0.f;
+    for (int c = 0; c < C; ++c) {
+        const float v = CxScalar<T>::to_float(x[(int64_t)c * hw + p]);
+        s += v * v;
+    }
+    const float nrm = fmaxf(sqrtf(s), eps);
+    for (int c = 0; c < C; ++c) {
+        const float v = CxScalar<T>::to_float(x[(int64_t)c * hw + p]);
+        const T n = CxScalar<T>::from_float(v / nrm);
+        const T t1 = CxScalar<T>::from_float(CxScalar<T>::to_float(n) * scale);
+        out[(int64_t)c * hw + p] =
+            CxScalar<T>::from_float(CxScalar<T>::to_float(t1) * CxScalar<T>::to_float(gamma[c]));
+    }
+}
+
+// VAE：AvgDown3D / DupUp3D（图片特化，T 维按公式算但调用方只给 1 帧）
+
+// @brief AvgDown3D：前补零帧 → pixel-unshuffle → 按 ``group_size`` 求均值。
+//
+// 通道顺序严格照参考实现：``view(C, T/ft, ft, H/fs, fs, W/fs, fs)`` 之后
+// ``permute`` 成 ``(C, ft, fs, fs, ...)`` 再摊平，所以扁平通道号是
+// ``c * factor + ((t_i * fs + h_i) * fs + w_i)``，分组是**这个扁平序**上的连续
+// ``group_size`` 个——会跨 ``c``，别按「通道连续」去凑。
+//
+// @param x [C, T, H, W]。
+// @param out [C_out, T_out, H/fs, W/fs]。
+// @param C 输入通道。
+// @param T 输入帧数。
+// @param H 输入高。
+// @param W 输入宽。
+// @param ft 时间因子。
+// @param fs 空间因子。
+// @param co 输出通道（``C*ft*fs*fs/group``）。
+// @param group ``group_size``。
+// @param pad_t 前补的零帧数（``(ft - T % ft) % ft``）。
+template <typename T>
+__global__ void qi_avgdown_kernel(const T* __restrict__ x, T* __restrict__ out, int C, int nt,
+                                  int H, int W, int ft, int fs, int co, int group, int pad_t) {
+    const int factor = ft * fs * fs;
+    const int H2 = H / fs;
+    const int W2 = W / fs;
+    const int T2 = (nt + pad_t) / ft;
+    const int64_t total = (int64_t)co * T2 * H2 * W2;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t pl = (int64_t)H2 * W2;
+    const int oc = (int)(i / ((int64_t)T2 * pl));
+    const int64_t rest = i - (int64_t)oc * T2 * pl;
+    const int t2 = (int)(rest / pl);
+    const int y = (int)((rest % pl) / W2);
+    const int xx = (int)((rest % pl) % W2);
+    const int64_t ipl = (int64_t)H * W;
+
+    float acc = 0.f;
+    for (int k = 0; k < group; ++k) {
+        const int64_t f = (int64_t)oc * group + k;
+        const int wi = (int)(f % fs);
+        const int hi = (int)((f / fs) % fs);
+        const int ti = (int)((f / (fs * fs)) % ft);
+        const int c = (int)(f / factor);
+        const int ts = t2 * ft + ti - pad_t;
+        if (c >= C || ts < 0 || ts >= nt) continue;  // 补出来的零帧按「加 0」处理
+        const int ys = y * fs + hi;
+        const int xs = xx * fs + wi;
+        acc += CxScalar<T>::to_float(x[(int64_t)c * nt * ipl + (int64_t)ts * ipl
+                                      + (int64_t)ys * W + xs]);
+    }
+    out[i] = CxScalar<T>::from_float(acc / (float)group);
+}
+
+// @brief DupUp3D：``repeat_interleave`` → pixel-shuffle；``first_chunk`` 只留后 ``ft-1`` 帧。
+//
+// 与 AvgDown3D 互逆的通道序：扩张后的扁平通道号 ``e = c_in * repeats + r``，
+// 再按 ``(C_out, ft, fs, fs)`` 分解。
+//
+// @param x [C_in, T, H, W]。
+// @param out [C_out, T*ft - skip, H*fs, W*fs]。
+// @param ci 输入通道。
+// @param T 输入帧数。
+// @param H 输入高。
+// @param W 输入宽。
+// @param ft 时间因子。
+// @param fs 空间因子。
+// @param co 输出通道。
+// @param repeats ``out*factor/in``。
+// @param skip 跳过开头几帧（``first_chunk`` 时是 ``ft-1``，否则 0）。
+template <typename T>
+__global__ void qi_dupup_kernel(T* __restrict__ out, const T* __restrict__ x, int ci, int nt,
+                                int H, int W, int ft, int fs, int co, int repeats, int skip) {
+    const int factor = ft * fs * fs;
+    const int Ho = H * fs;
+    const int Wo = W * fs;
+    const int To = nt * ft - skip;
+    const int64_t total = (int64_t)co * To * Ho * Wo;
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t pl = (int64_t)Ho * Wo;
+    const int oc = (int)(i / ((int64_t)To * pl));
+    const int64_t rest = i - (int64_t)oc * To * pl;
+    const int to = (int)(rest / pl);
+    const int y = (int)((rest % pl) / Wo);
+    const int xx = (int)((rest % pl) % Wo);
+    const int tg = to + skip;          // 在 T*ft 帧里的全局帧号
+    const int ys = y / fs;
+    const int xs = xx / fs;
+    const int yi = y - ys * fs;
+    const int xi = xx - xs * fs;
+    const int ti = tg % ft;
+    const int ts = tg / ft;
+    // out 通道 oc ← 扁平通道 e = oc*factor + ti*fs*fs + yi*fs + xi → 反推输入通道。
+    const int e = oc * factor + (ti * fs + yi) * fs + xi;
+    const int cin = e / repeats;
+    const int64_t ipl = (int64_t)H * W;
+    out[i] = (cin < ci && ts < nt) ? x[(int64_t)cin * nt * ipl + (int64_t)ts * ipl
+                                     + (int64_t)ys * W + xs]
+                                 : CxScalar<T>::from_float(0.f);
+}
+
+// VAE：stride-2 / 非对称 padding 的 3x3 卷积（downsample 专用）
+
+// @brief ``ZeroPad2d((0,1,0,1))`` + ``Conv2d(ks, stride)``：只补右/下，无 bias 也可。
+//
+// 与 ``moss_conv2d`` 的差别只有三点：stride、右/下各多补一行的边界判定、输出尺寸
+// ``(H + 1 - ks) / stride + 1``。padding 不是对称的，所以不能拿 ``pad`` 参数糊过去。
+//
+// @param x [Cin, H, W]。
+// @param w [Cout, Cin, ks, ks]。
+// @param bias 可空，[Cout]。
+// @param out [Cout, Ho, Wo]。
+// @param Cin 输入通道。
+// @param Cout 输出通道。
+// @param H 输入高。
+// @param W 输入宽。
+// @param ks 核大小（3）。
+// @param stride 步长（2）。
+template <typename T>
+__global__ void qi_conv2d_ds_kernel(const T* __restrict__ x, const T* __restrict__ w,
+                                    const T* __restrict__ bias, T* __restrict__ out, int Cin,
+                                    int Cout, int H, int W, int ks, int stride) {
+    const int Ho = (H + 1 - ks) / stride + 1;
+    const int Wo = (W + 1 - ks) / stride + 1;
+    const int y = blockIdx.x;
+    const int oc = blockIdx.y;
+    const int64_t ipl = (int64_t)H * W;
+    for (int xx = threadIdx.x; xx < Wo; xx += blockDim.x) {
+        float acc = bias ? CxScalar<T>::to_float(bias[oc]) : 0.f;
+        for (int ic = 0; ic < Cin; ++ic) {
+            for (int ky = 0; ky < ks; ++ky) {
+                const int ys = y * stride + ky;
+                if (ys >= H) continue;
+                for (int kx = 0; kx < ks; ++kx) {
+                    const int xs = xx * stride + kx;
+                    if (xs >= W) continue;
+                    acc += CxScalar<T>::to_float(x[(int64_t)ic * ipl + (int64_t)ys * W + xs])
+                           * CxScalar<T>::to_float(w[((int64_t)oc * Cin + ic) * ks * ks
+                                                     + ky * ks + kx]);
+                }
+            }
+        }
+        out[(int64_t)oc * (int64_t)Ho * Wo + (int64_t)y * Wo + xx] =
+            CxScalar<T>::from_float(acc);
+    }
+}
+
+// DiT：交错配对 RoPE
+
+// @brief 交错配对 RoPE：``(x[2p], x[2p+1])`` 按角度 ``θ_p`` 旋转，复数乘法在 fp32 上做。
+//
+// Qwen-Image-2.1 的 DiT 走 ``apply_rotary_emb_qwen(use_real=False)``，也就是
+// ``view_as_complex(x.float().reshape(..., -1, 2))`` 的**交错**配对；本仓
+// ``attn.rope_apply`` 是 ``rotate_half`` 的**半分配对**，两者差一个通道置换，
+// 所以这里单独一条。fp32 内算、落一次（参考实现也是 ``x_out.type_as(x)`` 一次）。
+//
+// @param q [M, nh, hd]。
+// @param k [M, nkv, hd]。
+// @param cos [M, rot/2] fp32。
+// @param sin [M, rot/2] fp32。
+// @param qo [M, nh, hd]。
+// @param ko [M, nkv, hd]。
+// @param nh 查询头数。
+// @param nkv kv 头数。
+// @param hd 头维。
+// @param rot 旋转通道数（hd）。
+template <typename T>
+__global__ void qi_rope_int_kernel(const T* __restrict__ q, const T* __restrict__ k,
+                                   const float* __restrict__ cos, const float* __restrict__ sin,
+                                   T* __restrict__ qo, T* __restrict__ ko, int nh, int nkv,
+                                   int hd, int rot) {
+    const int half = rot >> 1;
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= half) return;
+    const int m = blockIdx.y;
+    const bool is_k = blockIdx.z != 0;
+    const T* src = is_k ? k : q;
+    T* dst = is_k ? ko : qo;
+    const int heads = is_k ? nkv : nh;
+    const float c = cos[(int64_t)m * half + p];
+    const float s = sin[(int64_t)m * half + p];
+    for (int h = 0; h < heads; ++h) {
+        const int64_t base = ((int64_t)m * heads + h) * hd + 2 * (int64_t)p;
+        const float x0 = CxScalar<T>::to_float(src[base]);
+        const float x1 = CxScalar<T>::to_float(src[base + 1]);
+        dst[base] = CxScalar<T>::from_float(x0 * c - x1 * s);
+        dst[base + 1] = CxScalar<T>::from_float(x1 * c + x0 * s);
+    }
+}
+
+// @brief 分块 flash 版本：一个 CTA = 一个头 + ``WARPS`` 个连续 query 行（每 warp 一行）。
+//
+// 朴素版（下面那个 kernel）一个 CTA 只治一行，K 的每个元素都要为每一行重新从全局读一次，
+// 而且读法不合并：lane ``j`` 连续读 K[j][0..hd) —— 相邻 lane 的地址差 ``nh*hd*2`` 字节，
+// 每 32B 扇区只用到 2B，带宽掉到理论值的 1/16。1024² 时 J≈4200，实测单层 5.8 s。
+//
+// 这里把 K/V 按 32 键一块合并载入共享区，**一块被 CTA 里全部 ``WARPS`` 行复用**；
+// 算分与 ``P·V`` 都从共享区读；行内归约走共享区而不用 ``__shfl_*``（Iluvatar 上不保证有）。
+// 复用倍数是这条 kernel 的全部意义：每块只读一次全局，算术强度 ∝ ``WARPS``。
+//
+// 每 warp 的寄存器：``acc[DPL]``（本 lane 负责的 ``HD/32`` 维）与 ``m``/``l``（online softmax，
+// 放共享区 ``red``）。
+//
+// @param q [J, nh, hd]。
+// @param k [J, nh, hd]。
+// @param v [J, nh, hd]。
+// @param bound [J]、qcausal [J] 同朴素版。
+// @param out [J, nh, hd]。
+template <typename T, int WARPS, int HD>
+__global__ void qi_blk_attn_flash_kernel(const T* __restrict__ q, const T* __restrict__ k,
+                                         const T* __restrict__ v, const int* __restrict__ bound,
+                                         const int* __restrict__ qcausal, T* __restrict__ out,
+                                         int J, int nh, int hd, float scale) {
+    constexpr int KT = 32;                      // 一块 32 个键 = 一个 warp 的 lane 数
+    constexpr int DPL = HD / 32;                // 每 lane 负责的维数
+    constexpr int P = HD + 1;                   // 共享区行跨距多一格，避开同 bank
+    const int h = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int i = blockIdx.y * WARPS + warp;
+
+    extern __shared__ unsigned char smb[];
+    T* kt = reinterpret_cast<T*>(smb);          // [KT][P]，存原 dtype（省一半共享区）
+    T* vt = kt + KT * P;                        // [KT][P]
+    float* qs = reinterpret_cast<float*>(vt + KT * P);   // [WARPS][HD]
+    float* pj = qs + WARPS * HD;                // [WARPS][KT] 概率
+    float* red = pj + WARPS * KT;               // [WARPS][4]：m, l, corr
+
+    // 本行 q 落共享区（行外的 warp 填 0，仍参与后面的 CTA 级同步）。
+    for (int d = threadIdx.x; d < WARPS * HD; d += blockDim.x) qs[d] = 0.f;
+    if (lane == 0) {
+        red[warp * 4 + 0] = -INFINITY;          // m
+        red[warp * 4 + 1] = 0.f;                // l
+        red[warp * 4 + 2] = 0.f;                // corr
+    }
+    __syncthreads();
+    if (i < J) {
+        const int64_t qb = ((int64_t)i * nh + h) * HD;
+        for (int d = 0; d < DPL; ++d)
+            qs[warp * HD + lane * DPL + d] = CxScalar<T>::to_float(q[qb + lane * DPL + d]);
+    }
+    __syncthreads();
+
+    int lim = J;
+    if (i < J) {
+        lim = bound[i];
+        if (qcausal[i] && i + 1 < lim) lim = i + 1;
+        if (lim > J) lim = J;
+    } else {
+        lim = 0;
+    }
+
+    float acc[DPL];
+    for (int d = 0; d < DPL; ++d) acc[d] = 0.f;
+
+    // 注意：分块的循环上界必须**整块一致**——同一 CTA 的 WARPS 行 lim 各不相同，如果各自
+    // 按 lim 截断，`__syncthreads()` 的次数就会不一样，直接挂死。所以统一走到 J，
+    // 超出本行 lim 的那些块只做同步不做计算（`act=false`）。
+    for (int j0 = 0; j0 < J; j0 += KT) {
+        const bool act = (j0 < lim);
+        const int nk = act ? ((lim - j0 < KT) ? (lim - j0) : KT) : 0;
+        // 载入也必须**整块一致**（除最后一块按 J 截断）：K/V 的一块由全体线程按元素
+        // 平摊（块内 ``j0+jj`` 是共享的，不是每行各自一份），消费端再用各自的 nk 屏蔽。
+        const int nl = (J - j0 < KT) ? (J - j0) : KT;
+        for (int idx = threadIdx.x; idx < nl * HD; idx += blockDim.x) {
+            const int jj = idx / HD;
+            const int d = idx - jj * HD;
+            const int64_t kb = ((int64_t)(j0 + jj) * nh + h) * HD;
+            kt[jj * P + d] = k[kb + d];
+            vt[jj * P + d] = v[kb + d];
+        }
+        __syncthreads();
+
+        // 分数：lane 自己拿一个键，沿 d 串（共享区里 q 是广播读，不冲突）。四条累加链
+        // 打断串行依赖（单链 128 次 FMA 的延迟会把这一段的吞吐压到峰值的几分之几）。
+        float s = -INFINITY;
+        if (act && lane < nk) {
+            const float* qr = qs + warp * HD;
+            const T* kr = kt + lane * P;
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            for (int d = 0; d < HD; d += 4) {
+                a0 += qr[d] * CxScalar<T>::to_float(kr[d]);
+                a1 += qr[d + 1] * CxScalar<T>::to_float(kr[d + 1]);
+                a2 += qr[d + 2] * CxScalar<T>::to_float(kr[d + 2]);
+                a3 += qr[d + 3] * CxScalar<T>::to_float(kr[d + 3]);
+            }
+            s = ((a0 + a1) + (a2 + a3)) * scale;
+        }
+        pj[warp * KT + lane] = s;
+        __syncwarp();
+
+        if (lane == 0 && act) {
+            float tmax = -INFINITY;
+            for (int jj = 0; jj < KT; ++jj) tmax = fmaxf(tmax, pj[warp * KT + jj]);
+            float m_old = red[warp * 4 + 0];
+            float m_new = fmaxf(m_old, tmax);
+            float corr = (m_old == -INFINITY) ? 0.f : fexp(m_old - m_new);
+            float sum = 0.f;
+            for (int jj = 0; jj < KT; ++jj) {
+                const float e = fexp(pj[warp * KT + jj] - m_new);
+                pj[warp * KT + jj] = e;
+                sum += e;
+            }
+            red[warp * 4 + 0] = m_new;
+            red[warp * 4 + 1] = red[warp * 4 + 1] * corr + sum;
+            red[warp * 4 + 2] = corr;
+        }
+        __syncwarp();
+
+        if (act) {
+            const float corr = red[warp * 4 + 2];
+            for (int d = 0; d < DPL; ++d) acc[d] *= corr;
+            for (int jj = 0; jj < KT; ++jj) {
+                const float p = pj[warp * KT + jj];
+                if (p == 0.f) continue;
+                const T* vr = vt + jj * P + lane * DPL;
+                for (int d = 0; d < DPL; ++d)
+                    acc[d] += p * CxScalar<T>::to_float(vr[d]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (i < J) {
+        const int64_t qb = ((int64_t)i * nh + h) * HD;
+        const float l = red[warp * 4 + 1];
+        const float inv = (l > 0.f) ? (1.f / l) : 0.f;
+        for (int d = 0; d < DPL; ++d)
+            out[qb + lane * DPL + d] = CxScalar<T>::from_float(acc[d] * inv);
+    }
+}
+
+// DiT：段内因果 + 块上界的稠密注意力
+
+// @brief 每行一个 ``bound``、一个 ``causal`` 的注意力：一个 CTA 治 (行, 头)。
+//
+// 可见性：
+//   * ``j < bound[i]``——文本行只看自己那一段，条件图行只看「本段之前的文本 + 自己这块」，
+//     目标行看全序列（plan 里直接给 ``seq``）。
+//   * ``qcausal[i]`` 非零时再夹到 ``j <= i``——只有文本 token 段内是因果的；条件图块内
+//     双向（块内互看是 Qwen-Image 的既有语义），目标段整段双向。
+//
+// 数值路径照 torch SDPA（bf16 输入）：``Q·K`` 在 fp32 上累加、softmax 在 fp32 上做、
+// ``P·V`` 也在 fp32 累加，只在写回时落一次 bf16。``-inf`` 掩码靠「大于等于 lim 直接记
+// -INFINITY」表达，与加性掩码等价。
+//
+// 一个 CTA 只做一行一头是朴素做法（``J <= 400`` 量级时够用）：先算整行的分数落共享区，
+// 再单线程求 max/sumexp，最后按输出维并行累加。等 bench 有数字再谈分块。
+//
+// @param q [J, nh, hd]。
+// @param k [J, nh, hd]。
+// @param v [J, nh, hd]。
+// @param bound [J] int32，每行可见的 key 上界（不含）。
+// @param qcausal [J] int32，非零表示该行段内因果。
+// @param out [J, nh, hd]。
+// @param J 序列长度。
+// @param nh 头数。
+// @param hd 头维。
+// @param scale 分数缩放（``hd ** -0.5``）。
+template <typename T>
+__global__ void qi_blk_attn_kernel(const T* __restrict__ q, const T* __restrict__ k,
+                                   const T* __restrict__ v, const int* __restrict__ bound,
+                                   const int* __restrict__ qcausal, T* __restrict__ out, int J,
+                                   int nh, int hd, float scale) {
+    const int h = blockIdx.x;
+    const int i = blockIdx.y;
+    const int t = threadIdx.x;
+    const int nth = blockDim.x;
+
+    // 共享区布局：q 行 [hd] | 分数 [J] | 1/sum [1]。
+    extern __shared__ float sm[];
+    float* qs = sm;
+    float* sc = sm + hd;
+    float* pinv = sm + hd + J;
+
+    const int64_t qb = ((int64_t)i * nh + h) * hd;
+    for (int d = t; d < hd; d += nth) qs[d] = CxScalar<T>::to_float(q[qb + d]);
+    __syncthreads();
+
+    int lim = bound[i];
+    if (qcausal[i] && i + 1 < lim) lim = i + 1;
+    if (lim > J) lim = J;
+
+    for (int j = t; j < J; j += nth) {
+        float s = -INFINITY;
+        if (j < lim) {
+            const int64_t kb = ((int64_t)j * nh + h) * hd;
+            float acc = 0.f;
+            for (int d = 0; d < hd; ++d) acc += qs[d] * CxScalar<T>::to_float(k[kb + d]);
+            s = acc * scale;
+        }
+        sc[j] = s;
+    }
+    __syncthreads();
+
+    if (t == 0) {
+        float mx = -INFINITY;
+        for (int j = 0; j < lim; ++j) mx = fmaxf(mx, sc[j]);
+        float sum = 0.f;
+        for (int j = 0; j < lim; ++j) {
+            const float e = fexp(sc[j] - mx);
+            sc[j] = e;
+            sum += e;
+        }
+        *pinv = (sum > 0.f) ? (1.f / sum) : 0.f;
+    }
+    __syncthreads();
+
+    const float inv = *pinv;
+    for (int d = t; d < hd; d += nth) {
+        float acc = 0.f;
+        for (int j = 0; j < lim; ++j) {
+            acc += sc[j] * CxScalar<T>::to_float(v[((int64_t)j * nh + h) * hd + d]);
+        }
+        out[qb + d] = CxScalar<T>::from_float(acc * inv);
+    }
+}
+
+}  // namespace cx_qi
