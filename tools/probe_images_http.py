@@ -1,4 +1,4 @@
-﻿"""在卡上验 ``/v1/images/generations``：冷/热/1024 三条请求，外带错误路径。
+"""在卡上验 ``/v1/images/generations``：冷/热/1024 三条请求，外带错误路径。
 
 Module: ``coffin/tools``。前置：服务已经起着（``python3 -m entrypoints.cli.images``），
 本探针只发请求、存图、对字节。

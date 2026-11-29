@@ -34,7 +34,7 @@ Constraints:
       两者都已删除：NK 是模型权重唯一的布局，也是后面要专门优化的方向，一份 int8
       权重副本换来的两成速度不值得。
     * 本包**不再调用任何 torch 算子**（``torch.matmul`` / ``mm`` / ``bmm`` / ``F.linear``
-      一个都没有）：投影走 ``cublas``，其余算子走 ``abi/*.cu``。``torch.empty`` /
+      一个都没有）：投影走 ``cublas``，其余算子走 ``*.cu``。``torch.empty`` /
       ``zeros`` 只是分配，``.to()`` 只是窄化，两者不算算子。唯一的例外是
       :func:`_solve_blocked`——那是「扩展不可用」时才走的纯 torch 回退，不在推理链路上。
       验收脚本：``python tools/audit_torch_path.py``。
@@ -44,7 +44,7 @@ Constraints:
     * 每次内核启动都在 ``c10::cuda::getCurrentCUDAStream()`` 上（``.cu`` 文件自己
       完成）。在 legacy stream 上启动不属于 ``torch.cuda.graph`` 的捕获范围，被捕获
       的解码步会重放陈旧输出——这是会被误读成数值问题的正确性 bug。走 ``cxrt`` 的那些
-      出口（``abi/*.cu`` 与 ``cublas``）由 Python 侧显式传流
+      出口（``*.cu`` 与 ``cublas``）由 Python 侧显式传流
       （``torch.cuda.current_stream().cuda_stream``，见 :func:`_stream`）：``cxrt`` 不查
       任何全局「当前流」，所以两条流不会在同一批字节上竞态。
     * ``caps.graph`` 和 ``caps.batch_attn`` 是从算子表推导出来的，不是声明的。只有
@@ -346,22 +346,22 @@ def _restore(y: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 #: :class:`cxrt.GemmOps`，首次使用时建。
 _GEMM_OPS: Any = None
 
-#: :class:`cxrt.W8A8Ops`，首次使用时建（会编 ``abi/w8a8_epilog_abi.cu``）。
+#: :class:`cxrt.W8A8Ops`，首次使用时建（会编 ``w8a8_epilog.cu``）。
 _W8A8_OPS: Any = None
 
-#: :class:`cxrt.GemvOps`，首次使用时建（会编 ``abi/gemv_abi.cu``）。
+#: :class:`cxrt.GemvOps`，首次使用时建（会编 ``gemv.cu``）。
 _GEMV_OPS: Any = None
 
-#: :class:`cxrt.RMSNormOps`，首次使用时建（会编 ``abi/norm_abi.cu``）。
+#: :class:`cxrt.RMSNormOps`，首次使用时建（会编 ``norm.cu``）。
 _NORM_OPS: Any = None
 
-#: :class:`cxrt.ConvOps`，首次使用时建（会编 ``abi/conv_abi.cu``）。
+#: :class:`cxrt.ConvOps`，首次使用时建（会编 ``conv.cu``）。
 _CONV_OPS: Any = None
 
-#: :class:`cxrt.AttnOps`，首次使用时建（会编 ``abi/attn_abi.cu``）。
+#: :class:`cxrt.AttnOps`，首次使用时建（会编 ``attn.cu``）。
 _ATTN_OPS: Any = None
 
-#: :class:`cxrt.SolveOps`，首次使用时建（会编 ``abi/solve_abi.cu``）。
+#: :class:`cxrt.SolveOps`，首次使用时建（会编 ``solve.cu``）。
 _SOLVE_OPS: Any = None
 
 
@@ -517,7 +517,7 @@ def _moe_at_scratch(tokens: int, k: int, device: torch.device) -> torch.Tensor:
 def _norm_ops() -> Any:
     """返回归一化族的 ABI 面，首次调用时编译并装载。
 
-    设备代码是同一份 ``norm_device.inc``（``norm.cu`` 与 ``abi/norm_abi.cu`` 各包含
+    设备代码是同一份 ``norm_device.inc``（``norm.cu`` 与 ``norm.cu`` 各包含
     一次），所以从 torch 扩展换到这里是纯搬家：同样的五个 ``__global__``、同样的
     整数预算，数值逐位相同。区别只有两处：目的地由调用方给（``norm_abi`` 不分配），
     以及参数不再是 ``torch::Tensor`` 而是 ``cxrt.Array`` 视图。
@@ -539,7 +539,7 @@ def _norm_ops() -> Any:
 def _conv_ops() -> Any:
     """返回线性注意力入口那个深度卷积的 ABI 面，首次调用时编译并装载。
 
-    设备代码是同一份 ``conv_device.inc``（``linear_attn.cu`` 与 ``abi/conv_abi.cu``
+    设备代码是同一份 ``conv_device.inc``（``linear_attn.cu`` 与 ``conv.cu``
     各包含一次），三个入口的算术因此逐位相同；批处理那条启动的就是单 token 那条
     内核（行轴收成 ``rows``），不是另一份实现。
 

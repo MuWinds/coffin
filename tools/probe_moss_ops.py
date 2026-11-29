@@ -1,4 +1,4 @@
-"""``moss_abi.cu`` 的卡上数值探针：逐算子对拍 numpy 参考，不加载任何权重。
+"""``moss.cu`` 的卡上数值探针：逐算子对拍 numpy 参考，不加载任何权重。
 
 Module: ``coffin/tools``。
 

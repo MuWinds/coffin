@@ -3,7 +3,7 @@
 由 ``card_verify --model-cmd`` 调（``push_run.py`` 的变体），只为把被报告截掉的
 ``error:`` 行捞出来。不进产物、不进测试。
 
-torch JIT 扩展删掉之后，唯一的编译面就是 ``abi/*.cu`` 这六七个库，所以这里逐个建。
+torch JIT 扩展删掉之后，唯一的编译面就是 ``*.cu`` 这六七个库，所以这里逐个建。
 """
 import os
 import sys

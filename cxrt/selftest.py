@@ -4,7 +4,7 @@ Module: ``coffin/cxrt``。只 import ``rt`` 内的模块与 numpy，不 import
 torch。它回答三个问题：
 
 1. 驱动能不能装、板卡认不认得出来；
-2. ``norm_abi.cu`` / ``solve_abi.cu`` 能不能用厂商 clang 编出来（不经过
+2. ``norm.cu`` / ``solve.cu`` 能不能用厂商 clang 编出来（不经过
    ``torch.utils.cpp_extension``）；
 3. 归一化五出口的数值与 host 侧参考是否一致，bf16 是否逐位相同（最多差 1 个 ULP），
    两个 int8 融合体是否在半个量化步长以内；以及 ``triangular_solve`` 的 fp32/bf16

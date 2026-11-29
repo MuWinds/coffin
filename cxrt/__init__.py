@@ -74,7 +74,8 @@ def kernels_dir() -> Path:
     """返回内核源码目录。
 
     Returns:
-        ``coffin/backends/corex/kernels``，``abi/`` 与 ``norm_device.inc`` 都在它下面。
+        ``coffin/backends/corex/kernels``。一族一个 ``.cu``（内核 + 导出同文件），真正被
+        两个翻译单元共用的设备片段是 ``*.cuh``（当前只有 tp4 融合用到的那几份）。
         内核源码留在 corex 后端目录里（它属于那个后端的资产），运行时只是按路径去编它。
     """
     return Path(__file__).resolve().parent.parent / "backends" / "corex" / "kernels"
@@ -97,7 +98,7 @@ class Runtime:
     index: int
 
     def build_norm(self, arch: str = DEFAULT_ARCH) -> RMSNormOps:
-        """编（或复用）``norm_abi.cu`` 并绑成算子面。
+        """编（或复用）``norm.cu`` 并绑成算子面。
 
         Args:
             arch: 目标 ISA。
@@ -110,7 +111,7 @@ class Runtime:
         """
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "norm_abi.cu"],
+            sources=[root / "norm.cu"],
             includes=[root],
             arch=arch,
             name="coffin_norm",
@@ -118,7 +119,7 @@ class Runtime:
         return RMSNormOps(load_norm_shim(lib), self.cudart, self.alloc)
 
     def build_gemv(self, arch: str = DEFAULT_ARCH) -> GemvOps:
-        """编（或复用）``gemv_abi.cu`` 并绑成投影族算子面。
+        """编（或复用）``gemv.cu`` 并绑成投影族算子面。
 
         Args:
             arch: 目标 ISA。
@@ -132,7 +133,7 @@ class Runtime:
         """
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "gemv_abi.cu"],
+            sources=[root / "gemv.cu"],
             includes=[root],
             arch=arch,
             name="coffin_gemv",
@@ -140,7 +141,7 @@ class Runtime:
         return GemvOps(load_gemv_shim(lib))
 
     def build_attn(self, arch: str = DEFAULT_ARCH) -> AttnOps:
-        """编（或复用）``attn_abi.cu`` 并绑成注意力小算子面。
+        """编（或复用）``attn.cu`` 并绑成注意力小算子面。
 
         Args:
             arch: 目标 ISA。
@@ -156,13 +157,13 @@ class Runtime:
         """
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "attn_abi.cu", root / "abi" / "kv_store_abi.cu",
-                     root / "abi" / "hyper_norm_abi.cu", root / "abi" / "delta_abi.cu",
-                     root / "abi" / "delta_prologue_abi.cu",
-                     root / "abi" / "attn_slice_abi.cu",
-                     root / "abi" / "attn_sparse_abi.cu",
-                     root / "abi" / "fa_bf16_abi.cu",
-                     root / "abi" / "qsa_block_keys_abi.cu"],
+            sources=[root / "attn.cu", root / "kv_store.cu",
+                     root / "hyper_norm.cu", root / "delta.cu",
+                     root / "delta_prologue.cu",
+                     root / "attn_slice.cu",
+                     root / "attn_sparse.cu",
+                     root / "fa_bf16.cu",
+                     root / "qsa_block_keys.cu"],
             includes=[root],
             arch=arch,
             name="coffin_attn",
@@ -170,7 +171,7 @@ class Runtime:
         return AttnOps(load_attn_shim(lib))
 
     def build_moe(self, arch: str = DEFAULT_ARCH) -> MoeOps:
-        """编（或复用）``abi/moe_epilog_abi.cu`` 并绑成 MoE 小算子面。
+        """编（或复用）``moe_epilog.cu`` 并绑成 MoE 小算子面。
 
         Args:
             arch: 目标 ISA。
@@ -185,12 +186,12 @@ class Runtime:
         """
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "moe_epilog_abi.cu", root / "abi" / "moe_router_abi.cu",
-                     root / "abi" / "moe_dispatch_abi.cu",
-                     root / "abi" / "moe_grouped_i8_expert_abi.cu",
-                     root / "abi" / "moe_grouped_i8_abi.cu",
-                     root / "abi" / "moe_i8_tcu_abi.cu",
-                     root / "abi" / "moe_grouped_i8_merge_abi.cu"],
+            sources=[root / "moe_epilog.cu", root / "moe_router.cu",
+                     root / "moe_dispatch.cu",
+                     root / "moe_grouped_i8_expert.cu",
+                     root / "moe_grouped_i8.cu",
+                     root / "moe_i8_tcu.cu",
+                     root / "moe_grouped_i8_merge.cu"],
             includes=[root],
             arch=arch,
             name="coffin_moe",
@@ -198,7 +199,7 @@ class Runtime:
         return MoeOps(load_moe_shim(lib))
 
     def build_w8a8(self, arch: str = DEFAULT_ARCH) -> W8A8Ops:
-        """编（或复用）``abi/w8a8_abi.cu`` + ``abi/w8a8_epilog_abi.cu`` 并绑成量化面。
+        """编（或复用）``w8a8.cu`` + ``w8a8_epilog.cu`` 并绑成量化面。
 
         Args:
             arch: 目标 ISA。
@@ -215,8 +216,8 @@ class Runtime:
         """
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "w8a8_abi.cu", root / "abi" / "w8a8_epilog_abi.cu",
-                     root / "abi" / "w8a8_dp4a_abi.cu"],
+            sources=[root / "w8a8.cu", root / "w8a8_epilog.cu",
+                     root / "w8a8_dp4a.cu"],
             includes=[root],
             arch=arch,
             name="coffin_w8a8",
@@ -224,7 +225,7 @@ class Runtime:
         return W8A8Ops(load_w8a8_shim(lib))
 
     def build_p2p(self, arch: str = DEFAULT_ARCH) -> P2pShim:
-        """编（或复用）``abi/p2p_reduce_abi.cu`` 并绑成四卡 P2P 归约面。
+        """编（或复用）``p2p_reduce.cu`` 并绑成四卡 P2P 归约面。
 
         Args:
             arch: 目标 ISA。
@@ -237,7 +238,7 @@ class Runtime:
         """
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "p2p_reduce_abi.cu"],
+            sources=[root / "p2p_reduce.cu"],
             includes=[root],
             arch=arch,
             name="coffin_p2p",
@@ -245,10 +246,10 @@ class Runtime:
         return load_p2p_shim(lib)
 
     def build_tp4_decode(self, arch: str = DEFAULT_ARCH) -> Tp4DecodeShim:
-        """编（或复用）``abi/tp4_decode_abi.cu`` 并绑成 TP4 解码融合层驱动面。"""
+        """编（或复用）``tp4_decode.cu`` 并绑成 TP4 解码融合层驱动面。"""
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "tp4_decode_abi.cu"],
+            sources=[root / "tp4_decode.cu"],
             includes=[root],
             arch=arch,
             name="coffin_tp4_decode",
@@ -274,7 +275,7 @@ class Runtime:
         return GemmOps(Cublas(lib))
 
     def build_conv(self, arch: str = DEFAULT_ARCH) -> ConvOps:
-        """编（或复用）``conv_abi.cu`` 并绑成卷积算子面。
+        """编（或复用）``conv.cu`` 并绑成卷积算子面。
 
         Args:
             arch: 目标 ISA。
@@ -288,7 +289,7 @@ class Runtime:
         """
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "conv_abi.cu"],
+            sources=[root / "conv.cu"],
             includes=[root],
             arch=arch,
             name="coffin_conv",
@@ -296,7 +297,7 @@ class Runtime:
         return ConvOps(load_conv_shim(lib))
 
     def build_moss(self, arch: str = DEFAULT_ARCH) -> MossOps:
-        """编（或复用）``moss_abi.cu`` 并绑成稠密算子面。
+        """编（或复用）``moss.cu`` 并绑成稠密算子面。
 
         这一族只服务 ``models/mossimage``（逐元素、搬运、稠密注意力、2D 卷积、
         分组归一化、最近邻上采样）。它和 qwen35 的 paged 解码路径没有交集，所以
@@ -313,7 +314,7 @@ class Runtime:
         """
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "moss_abi.cu"],
+            sources=[root / "moss.cu"],
             includes=[root],
             arch=arch,
             name="coffin_moss",
@@ -321,7 +322,7 @@ class Runtime:
         return MossOps(load_moss_shim(lib), self.cudart, self.alloc)
 
     def build_qwenimg(self, arch: str = DEFAULT_ARCH) -> QwenImgOps:
-        """编（或复用）``qwenimg_abi.cu`` 并绑成 Qwen-Image 的稠密算子面。
+        """编（或复用）``qwenimg.cu`` 并绑成 Qwen-Image 的稠密算子面。
 
         这一族只服务 ``models/qwenimage``：DiT 的行 LayerNorm / 门差分 / 交错配对
         RoPE，加 VAE 的跨通道 L2 归一、``AvgDown3D``/``DupUp3D``、右/下补零的
@@ -338,7 +339,7 @@ class Runtime:
         """
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "qwenimg_abi.cu"],
+            sources=[root / "qwenimg.cu"],
             includes=[root],
             arch=arch,
             name="coffin_qwenimg",
@@ -346,7 +347,7 @@ class Runtime:
         return QwenImgOps(load_qwenimg_shim(lib), self.cudart, self.alloc)
 
     def build_solve(self, arch: str = DEFAULT_ARCH) -> SolveOps:
-        """编（或复用）``solve_abi.cu`` 并绑成求解算子面。
+        """编（或复用）``solve.cu`` 并绑成求解算子面。
 
         Args:
             arch: 目标 ISA。
@@ -360,7 +361,7 @@ class Runtime:
         """
         root = kernels_dir()
         lib = build(
-            sources=[root / "abi" / "solve_abi.cu"],
+            sources=[root / "solve.cu"],
             includes=[root],
             arch=arch,
             name="coffin_solve",
