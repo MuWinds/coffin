@@ -34,9 +34,10 @@ class Storage:
     def __init__(self, buf: ctypes.Array, nbytes: int, device: str,
                  owned: bool, owner: object = None) -> None:
         self._buf = buf
-        # 统一成 ``B``（无符号字节）视图：ctypes 数组原生的 ``c`` 格式不支持切片赋值，
-        # 而 ``struct`` 与 :meth:`Array._write_flat` 都通过切片写字节。
-        self._mem = memoryview(buf).cast("B")
+        # 视图按需构造：设备地址上也允许存在 ``Storage``（内核要的是地址），但谁去碰
+        # ``mem`` 都必须是错误——见 :attr:`mem`。宿主存储第一次访问时再建 ``B`` 视图，
+        # 省掉每个设备块一次无用的 ``cast``。
+        self._mem = None
         self.nbytes = int(nbytes)
         self.device = device
         self._owned = owned
@@ -118,9 +119,23 @@ class Storage:
 
     @property
     def mem(self) -> memoryview:
-        """整块存储的 ``memoryview``，``struct`` 与内核都吃它。"""
+        """整块存储的 ``memoryview``，``struct`` 与内核都吃它。
+
+        Raises:
+            ValueError: 存储不在宿主上。设备地址没有宿主内存视图：``xt`` 的算子全是
+                CPU 内核，让它们照着一个设备地址算下去只会得到随机数，所以这里必须
+                亮红，而不是返回一块看起来能用的缓冲。
+        """
         if self._closed:
             raise ValueError("storage is closed")
+        if self.device != "cpu":
+            raise ValueError(
+                f"storage lives on {self.device}: xt kernels are host-only, and no "
+                f"device kernel exists for this operation")
+        if self._mem is None:
+            # 统一成 ``B``（无符号字节）视图：ctypes 数组原生的 ``c`` 格式不支持切片
+            # 赋值，而 ``struct`` 与 :meth:`Array._write_flat` 都通过切片写字节。
+            self._mem = memoryview(self._buf).cast("B")
         return self._mem
 
     def release(self) -> None:
@@ -128,7 +143,7 @@ class Storage:
         if self._closed:
             return
         self._closed = True
-        self._mem = memoryview(bytearray(0))
+        self._mem = None
         self._owner = None
 
     def __repr__(self) -> str:                              # pragma: no cover - 展示

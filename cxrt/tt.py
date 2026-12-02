@@ -35,6 +35,7 @@ import random as _random
 import types
 from typing import Any, Iterable, Sequence
 
+from cxrt import dev as _devstore
 from cxrt import xt
 
 # dtype
@@ -266,7 +267,7 @@ class Tensor:
 
     def item(self) -> Any:
         """单元素张量转 Python 标量。"""
-        return self.data.item()
+        return _hosted(self.data).item()
 
     def __int__(self) -> int:
         """单元素张量转 ``int``：``int(t.argmax())`` 是驱动里最常见的写法。"""
@@ -282,14 +283,14 @@ class Tensor:
 
     def tolist(self) -> Any:
         """转 Python 列表。"""
-        return self.data.tolist()
+        return _hosted(self.data).tolist()
 
     def numpy(self) -> Any:
         """转 numpy（**懒 import**：只有真正要 numpy 的离线工具才会拉它进来）。"""
-        return self.data.numpy()
+        return _hosted(self.data).numpy()
 
     def __array__(self, dtype_: Any = None) -> Any:          # pragma: no cover - 互操作
-        array = self.data.numpy()
+        array = _hosted(self.data).numpy()
         return array if dtype_ is None else array.astype(dtype_)
 
     def __len__(self) -> int:
@@ -330,8 +331,8 @@ class Tensor:
         if want_dtype is not None and want_dtype != self.dtype:
             out = _wrap(_cast(self.data, want_dtype), want_dtype, self.device)
         if want_device is not None:
-            out = _wrap(out.data, out.dtype,
-                        want_device if isinstance(want_device, device) else device(want_device))
+            target = want_device if isinstance(want_device, device) else device(want_device)
+            out = _wrap(_move(out.data, target), out.dtype, target)
         return out
 
     def type_as(self, other: "Tensor") -> "Tensor":
@@ -384,22 +385,27 @@ class Tensor:
 
     def clone(self) -> "Tensor":
         """深拷贝。"""
-        return _wrap(self.data.copy(), self.dtype, self.device)
+        return _wrap(_copy_arr(self.data), self.dtype, self.device)
 
     def contiguous(self, *args: Any, **kwargs: Any) -> "Tensor":
         """保证 C 连续。"""
         if self.data.contiguous:
             return self
-        return _wrap(self.data.copy(), self.dtype, self.device)
+        return _wrap(_copy_arr(self.data), self.dtype, self.device)
 
     def copy_(self, other: Any) -> "Tensor":
         """原地写入，返回自身（torch 语义）。"""
-        self.data.copy_from(_arr(other))
+        src = _cast(_arr(other), self.dtype)
+        if _devstore.enabled() and (_devstore.is_device(self.data)
+                                    or _devstore.is_device(src)):
+            _devstore.copy_into(self.data, src)
+        else:
+            self.data.copy_from(src)
         return self
 
     def fill_(self, value: Any) -> "Tensor":
         """原地填值。"""
-        self.data.fill(float(value))
+        _fill_on(self.data, float(value))
         return self
 
     def zero_(self) -> "Tensor":
@@ -831,9 +837,12 @@ class Tensor:
         """缓冲区地址。
 
         模型层拿它做「这个张量是不是那个张量的稠密视图」的判断（``ops/norm.py``），
-        与设备内核拿它当入参是同一个用途；``xt`` 的数组本来就有真实地址，不需要再
-        合成一个假值。
+        与设备内核拿它当入参是同一个用途。设备上的地址从存储算，**不走**
+        ``xt.Array.ptr``：那个属性只对宿主视图成立，它的存在就是为了让宿主内核
+        在设备地址上亮红。
         """
+        if _devstore.is_device(self.data):
+            return self.data.storage.ptr + self.data.offset
         return self.data.ptr
 
     def addcmul_(self, tensor1: Any, tensor2: Any, value: Any = 1) -> "Tensor":
@@ -909,11 +918,67 @@ def _cast(arr: xt.Array, target: dtype) -> xt.Array:
         target: 目标 dtype。
 
     Returns:
-        转换后的数组（类型相同则原样返回）。
+        转换后的数组（类型相同则原样返回）。设备上的转换走主机往返，见
+        :func:`cxrt.dev.cast`：设备侧的类型转换内核还没写。
     """
     if arr.dtype == target:
         return arr
+    if _devstore.is_device(arr):
+        return _devstore.cast(arr, target)
     return arr.astype(target)
+
+
+def _hosted(arr: xt.Array) -> xt.Array:
+    """把数组搬到宿主，供 ``item`` / ``tolist`` / ``numpy`` 这类只读出口使用。
+
+    Args:
+        arr: 输入数组。
+
+    Returns:
+        宿主上的数组；本来就在宿主上的原样返回。设备上的走 D2H，记账在
+        ``dev.stats()["bridges"]`` 里。
+    """
+    return _devstore.to_host(arr) if _devstore.is_device(arr) else arr
+
+
+def _move(arr: xt.Array, target: device) -> xt.Array:
+    """按设备标记移动数组。
+
+    Args:
+        arr: 输入数组。
+        target: 目标设备标签。
+
+    Returns:
+        目标设备上的数组描述：``cpu``↔``cuda`` 是真拷贝，同一侧只换标签（宿主内存
+        不会因为标签变了就被搬一次）。
+    """
+    src_cuda = _devstore.is_device(arr)
+    dst_cuda = "cuda" in str(target)
+    if src_cuda == dst_cuda:
+        return arr.to_device(str(target))
+    if not _devstore.enabled():
+        # 开关关着时设备只是标签：保持这一层之前的行为，免得现有调用点因为一次
+        # ``x.cuda()`` 就去要驱动。
+        return arr.to_device(str(target))
+    if dst_cuda:
+        return _devstore.to_device(_hosted(arr), str(target))
+    return _devstore.to_host(arr)
+
+
+def _copy_arr(arr: xt.Array) -> xt.Array:
+    """返回一份彼此不共享存储的副本。
+
+    Args:
+        arr: 输入数组。
+
+    Returns:
+        新数组。设备上的副本走 D2H → 宿主拷贝 → H2D，因为设备侧的 strided 拷贝
+        内核还没写；这笔往返记在 ``dev.stats()`` 里。
+    """
+    if _devstore.is_device(arr):
+        tag = getattr(arr.storage, "device", _devstore.DEFAULT_TAG)
+        return _devstore.to_device(_devstore.to_host(arr), tag)
+    return arr.copy()
 
 
 def _make(value: Any) -> xt.Array:
@@ -985,6 +1050,42 @@ def _norm_dtype(dtype_: Any, default: dtype = float32) -> dtype:
     raise TypeError(f"unsupported dtype {dtype_!r}")
 
 
+def _alloc(shape: tuple[int, ...], d: dtype, dev: device) -> xt.Array:
+    """按设备建数组：``COFFIN_TT_DEV=1`` 且要求 ``cuda`` 时落到真显存。
+
+    Args:
+        shape: 形状。
+        d: 存储类型。
+        dev: 目标设备（标签）。
+
+    Returns:
+        ``xt.Array``。宿主设备或开关关闭时是宿主数组，与这一层之前的语义一致。
+
+    Raises:
+        RtError: 设备存储打开但驱动不可用、或显存不足。这里的失败必须冒出来：一个
+            要显存却静默拿到宿主内存的张量，会让后面的内核读到野指针。
+    """
+    if _devstore.enabled() and "cuda" in str(dev):
+        return _devstore.zeros(shape, d, _devstore.DEFAULT_TAG)
+    return xt.Array.zeros(shape, d)
+
+
+def _fill_on(arr: xt.Array, value: float) -> None:
+    """把一个数组填成常量，设备上的走 ``dev.fill``。
+
+    Args:
+        arr: 目标数组。
+        value: 填充值。
+
+    Returns:
+        无。设备上走主机往返，记账在 ``dev.stats()`` 里；宿主上直接写字节。
+    """
+    if _devstore.is_device(arr):
+        _devstore.fill(arr, float(value))
+        return
+    arr.fill(float(value))
+
+
 # ---------------------------------------------------------------------------
 # 容器与常量
 # ---------------------------------------------------------------------------
@@ -997,7 +1098,7 @@ def zeros(*shape: Any, dtype: Any = None, device: Any = None, **kwargs: Any) -> 
         shape_t = (int(shape[0]),)
     else:
         shape_t = _shape_tuple(shape)
-    return _wrap(xt.Array.zeros(shape_t, d), d, _dev(device))
+    return _wrap(_alloc(shape_t, d, _dev(device)), d, _dev(device))
 
 
 def ones(*shape: Any, dtype: Any = None, device: Any = None, **kwargs: Any) -> Tensor:
@@ -1005,7 +1106,10 @@ def ones(*shape: Any, dtype: Any = None, device: Any = None, **kwargs: Any) -> T
     d = _norm_dtype(dtype, float32)
     shape_t = (int(shape[0]),) if len(shape) == 1 and not isinstance(shape[0], (tuple, list)) \
         else _shape_tuple(shape)
-    return _wrap(xt.Array.full(shape_t, 1.0, d), d, _dev(device))
+    dev = _dev(device)
+    body = _alloc(shape_t, d, dev)
+    _fill_on(body, 1.0)
+    return _wrap(body, d, dev)
 
 
 def empty(*shape: Any, dtype: Any = None, device: Any = None, **kwargs: Any) -> Tensor:
@@ -1013,7 +1117,7 @@ def empty(*shape: Any, dtype: Any = None, device: Any = None, **kwargs: Any) -> 
     d = _norm_dtype(dtype, float32)
     shape_t = (int(shape[0]),) if len(shape) == 1 and not isinstance(shape[0], (tuple, list)) \
         else _shape_tuple(shape)
-    return _wrap(xt.Array.zeros(shape_t, d), d, _dev(device))
+    return _wrap(_alloc(shape_t, d, _dev(device)), d, _dev(device))
 
 
 def full(shape: Any, value: Any, dtype: Any = None, device: Any = None,
@@ -1021,7 +1125,10 @@ def full(shape: Any, value: Any, dtype: Any = None, device: Any = None,
     """填值张量。"""
     d = _norm_dtype(dtype, float32)
     shape_t = _shape_tuple((shape,))
-    return _wrap(xt.Array.full(shape_t, float(value), d), d, _dev(device))
+    dev = _dev(device)
+    body = _alloc(shape_t, d, dev)
+    _fill_on(body, float(value))
+    return _wrap(body, d, dev)
 
 
 def zeros_like(other: Tensor, dtype: Any = None, device: Any = None, **kwargs: Any) -> Tensor:

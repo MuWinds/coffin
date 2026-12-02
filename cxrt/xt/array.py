@@ -349,9 +349,19 @@ class Array:
 
     @property
     def ptr(self) -> int:
-        """视图起点的字节地址。裸指针 + 元素步长，就是内核的全部输入。"""
+        """视图起点的字节地址。裸指针 + 元素步长，就是内核的全部输入。
+
+        Raises:
+            ValueError: 视图不在宿主上。``xt`` 的内核全是 CPU 内核，把设备地址交给
+                它们只会得到随机数（或者更糟：一次非法访问）。设备地址请走
+                :class:`cxrt.Array` 或 ``tt.Tensor.data_ptr``。
+        """
         if self._closed:
             raise ValueError("Array is closed")
+        if self.storage.device != "cpu":
+            raise ValueError(
+                f"Array on {self.storage.device} has no host address: xt kernels are "
+                f"host-only; use a device kernel instead")
         return self.storage.ptr + self.offset
 
     def data_ptr(self) -> int:
