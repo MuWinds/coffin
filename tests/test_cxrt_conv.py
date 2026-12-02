@@ -1,7 +1,7 @@
 """``cxrt.conv`` 的单元测试：线性注意力入口卷积的编组、校验与 numpy 复刻。
 
 Module: ``coffin/tests``。没有卡时能验的是「送进去的东西对不对」：三条出口的参数顺序、
-激活 dtype、状态长度、行间距；数值由 ``abi/conv_abi.cu`` 与 ``linear_attn.cu`` 共用同一份
+激活 dtype、状态长度、行间距；数值由 ``conv.cu`` 与 ``linear_attn.cu`` 共用同一份
 ``conv_device.inc`` 保证，最终在卡上对拍。
 """
 

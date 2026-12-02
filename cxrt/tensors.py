@@ -35,8 +35,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
-
 from cxrt.array import Array
 from cxrt.dtypes import BF16, BY_CODE, BY_NAME, DType, I32, bf16_bits, bf16_to_f32
 from cxrt.errors import ShapeError
@@ -281,6 +279,8 @@ def _array_cast(t: Array, code: int) -> Array:
         ShapeError: 分配器不可用。
     """
     target = BY_CODE[code]
+    import numpy as np
+
     values = t.to_numpy()
     if code_of(t) == BF16C:
         values = bf16_to_f32(values)

@@ -90,6 +90,13 @@ def _linear(w: torch.Tensor | QWeight, x: torch.Tensor,
         the distinction the three ``linear*`` names hide from the caller.
     """
     compute = torch.promote_types(x.dtype, weight_dtype)
+    if isinstance(w, QWeight) and x.ndim <= 2:
+        # 壳下 ``F`` 是 ``cxrt.ttnn.functional``，那里有一个把 int8 权重留在 int8、
+        # 标尺折进 GEMM 的入口（W8A16）。真 torch 没有这个函数，于是落回下面的
+        # 反量化 + ``F.linear``——本文件只依赖 torch，不为加速去 import 内核层。
+        fused = getattr(F, "linear_qweight", None)
+        if fused is not None:
+            return fused(x, w)
     dense = w.dequant(compute) if isinstance(w, QWeight) else w.to(compute)
     return F.linear(x.to(compute), dense).to(x.dtype)
 

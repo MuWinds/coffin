@@ -52,6 +52,9 @@ python3 -m entrypoints.cli.runtime chat --user "用一句话介绍你自己" -n 
 | `COFFIN_BACKEND` | 钉住后端（`hip` / `corex` / `reference`），不设则自动探测 |
 | `COFFIN_PARALLEL` | 多卡拓扑：`tp`（默认）/ `pp` / `ep` |
 | `COFFIN_COREX_EXT` | 覆盖 CoreX 扩展名后缀，同一棵树里多人改内核时各自拥有独立构建目录 |
+| `XT_NATIVE` / `XT_THREADS` / `XT_CACHE` / `XT_CC` | `cxrt/xt`（宿主张量层）的开关：强制 Python 回退（`0`）、GEMM 线程数（默认 16）、内核编译缓存、编译器。见 `docs/XT.md` |
+| `XT_ISA` / `XT_MM_SPLIT_BYTES` | 指令集档（`sse2`/`avx2`，缺省按 CPU 自动选，档位进缓存键）、GEMM 每线程至少摊多少字节的权重才开线程（默认 256 KiB，`0` 不设门槛） |
+| `COFFIN_MOE_EXPERT_CACHE_MB` / `COFFIN_MOE_CACHE_STATS` | MoE 折过的专家权重缓存：全进程共享的字节预算（默认 `0` = 关，实测 1 GiB 预算命中率仍为 0）、`1` 在退出时打命中率 |
 
 
 ## 2. 单机测试：`run_chat.py`
@@ -309,6 +312,33 @@ curl -s localhost:18100/v1/images/generations -H 'content-type: application/json
 新 prompt 约 50 s（编码 15 s + 33 s），同一 prompt 再来只要 33 s（ctx 缓存命中）；
 `n=3` 约 100 s。`/v1/images/edits`、`variations` 不实现（没有图生图 encoder），
 `background=transparent` 直接 400（VAE 没有 alpha 通道）。
+
+## 9. 无 torch 的宿主张量层：`cxrt/xt`
+
+壳（`cxrt.tt` / `cxrt.ttnn`）底下的存储与算术是自研的 `cxrt/xt`，不是 numpy：真 bf16 字节、
+严格 RNE、C 内核 + 逐位等价的 Python 回退、GEMM 多线程不改累加顺序。判据是**运行路径一行
+`import numpy` 都没有**，而且是跑出来的——`tools/numpy_ban.py` 装一个 `sys.meta_path`
+阻断器再 runpy 目标模块，任何 `numpy*` 的导入直接抛并打调用栈：
+
+```sh
+cd coffin
+python3 tools/xt_selftest.py                 # 三层自检，末行 native=native
+python3 tools/xt_parity.py --old <旧 tt.py>  # 与 numpy 版逐算子对拍
+python3 tools/xt_threads_check.py           # XT_THREADS=1 与 16 逐位相同
+python3 tools/numpy_ban.py cxrt.run_qwen35 --model <ckpt> --raw "The capital of France is" -n 8
+```
+
+同一份 4B 权重在这个阻断器下出的 8 个 token 与 numpy 版基线逐 token 相同；换成 MoE 的
+`occamy-1.0-W8A8-nk` 则与真 torch（`tools/probe_occamy_torch_ref.py`）逐 token 相同。设计与
+欠账见 `docs/XT.md`，落地过程、性能表与踩过的坑见 `docs/COREX-NO-TORCH.md` §9。
+
+性能上这一层只做两件事：把权重读得动、把乘加塞满流水。指令集分 `sse2`/`avx2` 两档（档位
+进缓存键，两档库并存，且因 `-ffp-contract=off` 而**逐位相同**），AVX-512 不做；int8→bf16
+的反量化在整数域里做 RNE，8 个一组（3.28 G 元素/s）。GEMM 走一条 nk 点积内核
+（`xt_mm_nk_op`）：权重按 checkpoint 的原生排布 `[N, K]` 读，内层是一次连续的 SIMD 点积，
+`QWeight` 的 int8 权重**不离 int8**、标尺在点积之后乘一次（W8A16），所以专家权重不必先膨胀
+成 bf16；`m == 1` 的 decode 按列切线程。同一条 8 token：4B 稠密 decode 8.1 s、occamy MoE
+decode 11.7 s（整条 27.1 s / 29.0 s，RSS 15.4 GB / 15.8 GB），ids 与基线逐 token 相同。
 
 ## 10. 排障
 

@@ -558,3 +558,197 @@ encoder，`background=transparent` 也拒（VAE 3 通道）。
   入口，不冒充 chat 模型。它有自己的 HTTP 适配器（`entrypoints/images`），与 chat 的
   `entrypoints/openai` 并列而不是同一进程。
 
+
+## 9. 2026-11-30 追加：把 tt 的 numpy 宿主后端换成自研 xt
+
+§6 的层②是"进程里没有真 torch，壳下整条链出 token"。但壳下的 `cxrt.tt` / `cxrt.ttnn`
+当时是"**numpy 存储 + numpy 计算**"：token 出来了，可进程里仍有一整套第三方数值栈在跑，
+bf16 还得靠搬位手工装。这一节把那个宿主后端整个换成自研的 `cxrt/xt`，判据是**运行路径
+一行 `import numpy` 都没有**，且数值与 numpy 版逐位相同。
+
+换的是**宿主**后端，不是设备后端。`torch.zeros(..., device=_device)` 在壳下 `device` 只是
+标签，落的还是宿主内存——这是层②的既有语义，不是这一节要改的东西。层③（`cxrt.tt` 从
+numpy 后端起成设备后端）没动。
+
+### 9.1 三层结构，加一条"单签名单源"
+
+`cxrt/xt/` 六个文件，从上到下三层：
+
+| 层 | 文件 | 管什么 |
+| --- | --- | --- |
+| 描述层 | `dtype.py` / `storage.py` / `array.py` | 12 个 dtype 的码表与 bf16 位运算、ctypes 宿主内存与零拷贝视图、numpy 式基本/高级索引 |
+| 内核层 | `core.c` + `kernel.py` | C 里 10 个 `xt_*` 导出、ctypes 绑定、编译缓存，**每个算子都有一条纯 Python 回退**（`XT_NATIVE=0` 可强制） |
+| 语义层 | `ops.py` | `einsum` / `matmul` / `softmax` / `sort` / `pad` / `dequant_rows` 这些"算子的意思" |
+
+dtype 码表与设备 ABI 的前 8 个码对齐（`0 f32 / 1 bf16 / 2 i8 / 3 i32 / 4 i64 / 5 u8 /
+6 u16 / 7 u32`），xt 另有 4 个宿主专有码（`8 f16 / 9 f64 / 10 bool / 11 int16`）。xt 自己
+gcc 编 `core.c` 成 dll/so，**不接设备 ABI**；但它沿用 §2 那次 ABI 重构的思路：导出声明、
+`argtypes`、Python 回退三处同名同参，签名只有一份真相。这条纪律直接换来了 9.6 里
+`cumsum` 那一类"argtypes 多一项、一调就崩"的错能被一句话定位。
+
+### 9.2 数值口径：逐位一致，不是"差不多"
+
+- **double 读入 → 计算 → 写回一次舍入**：任何一条从 bf16/int8 出发的表达式，中间过程
+  都在 double 里走，只在写回时舍入一次，所以 C 内核与 Python 回退逐位相同。
+- **bf16 写入一律 RNE**，靠位运算做，不用 numpy 的 `astype`。
+- **融合反量化** `xt_dequant_rows`：double 里乘完先舍到 f32，再交给 `xt_store` 做
+  f32→bf16，与"先 `astype(F32)`、再乘、再窄化"逐位相同。这条把权重落地从 134 s 打到 3.5 s。
+- **GEMM 多线程不破顺序**：按行（`m >= 2`）或按列（decode 的 `m == 1`）切给 pthread，
+  但每个输出元素仍由单线程按 `p = 0..k-1` 累加，所以 `XT_THREADS=1` 与 `16` 的裸字节完全
+  相同（`tools/xt_threads_check.py`：`bitwise identical: True (96936 bytes)`）。
+
+例外只有一处：**GEMM 的累加是 f32**。常见布局走 `xt_mm_try_fast`（内层翻成 `axpy`、
+累加器留 L1、-O3 向量化），它与 Python 回退的 double 累加不再逐位相同，只按相对误差比
+（`xt_selftest` 的 `mm`/`bmm`、`xt_parity` 的容差分支）。这是明确换来的性能，不是精度
+退化：整条 4B 端到端在 f32 累加下仍与 numpy 基线逐 token 相同。
+
+### 9.3 验收（本机 + 集群两边都跑）
+
+| 口径 | 工具 | 结果 |
+| --- | --- | --- |
+| 三层自检 | `tools/xt_selftest.py` | 22 例，`native=native`（`mm`/`bmm` 按 1e-5 相对误差比） |
+| 新旧算子对拍 | `tools/xt_parity.py --old <旧 tt>` | 58 例全过（native 与 Python 回退各一遍；`relu`/`tile` 跳过，旧实现没有） |
+| 线程一致性 | `tools/xt_threads_check.py` | 1 vs 16 线程逐位相同（快路径也成立） |
+| 4B 稠密端到端 | `tools/numpy_ban.py cxrt.run_qwen35` | 8 token 文本 `' Paris.\nA. True\nB'`，ids 与 numpy 基线（作业 5930）**逐 token 相同** |
+| MoE 端到端 | 同上，`occamy-1.0-W8A8-nk` | `' Paris, a city'`，ids `[11751, 11, 264, 3177]`，与真 torch（`tools/probe_occamy_torch_ref.py`）**逐 token 相同** |
+| 用例 | `tests.test_cxrt_tt` + `tests.test_cxrt_numpyfree` | 32 + 1 例 |
+
+`numpy_ban.py` 的做法是 `import` 目标模块之前装一个 `sys.meta_path` 阻断器：任何
+`numpy*` 的 `find_spec` 直接抛 `ImportError` 并打调用栈。上面两条端到端都是在这个阻断器
+下跑完的，所以"运行路径零 numpy"不是 grep 出来的，是**跑出来的**。
+
+### 9.4 性能（同一张卡 gpu-node-06，作业 q19 / q40 / q52 / q59）
+
+| 阶段 | 换之前 | q19（换完） | q52（+ GEMM f32、按需折专家、fill 段写、AVX2 档、反量化向量化、线程门槛） | q59（+ int8 融合 nk GEMM） |
+| --- | --- | --- | --- | --- |
+| `load_dense`（4B，441 张量） | 134 s | 3.5 s | 7.1 s（冷页缓存） | 1.6 s |
+| `build`（32 层） | 23.2 s | 1.7 s | 3.5 s（冷缓存） | 1.4 s |
+| prefill 5 tok | 209.6 s | 17.7 s | **12.5 s** | **10.8 s** |
+| decode 8 tok | 126.7 s | 17.6 s | **11.6 s** | **8.1 s** |
+| 整条 4B / 8 token | 319.6 s | 48.2 s | **28.8 s** | **27.1 s**（页缓存热，RSS 15.36 GB） |
+| decode 16 tok | — | — | — | 16.1 s（整条 35.2 s） |
+
+MoE 那份（40 层、256 专家、top-8）：`load` 从 43.3 s / 32.26 GiB 降到 **2.3 s / 2.26 GiB**
+（int8 栈原样留着，标尺进 dict），`build` 1.5 s、prefill **14.1 s**（q52 是 17.2）、
+**decode 8 tok 11.7 s**（q52 是 18.5）、16 tok 23.8 s（q52 是 37.0），整条 **29.0 s**
+（q52 是 39.9），峰值 RSS 15.75 GB（q52 15.8）——只折被选中的专家，而现在连折都不折了：
+专家权重以 `QWeight`（int8 + 标尺）走进融合 GEMM，mmap 的 int8 栈只有被读到的页进内存。
+
+同一条 occamy 8 token 上做过三档专家缓存的对照（q43）：预算 1 GiB 命中率 0、4 GiB 命中率
+0.3625，但整条 45.1 / 44.4 / 43.7 s（1 GiB / 4 GiB / 关）没有差别，所以缓存默认关
+（`COFFIN_MOE_EXPERT_CACHE_MB=0`）。GEMM 线程门槛也做过 A/B（q53，按"每个线程摊多少字节
+的 B"）：0 / 64 KiB / 256 KiB / 1 MiB 四档的 occamy decode 是 19.3 / 19.1 / **18.5** / 22.2 s。
+q56 的 profile（occamy 3 token）里，融合 GEMM 之后 `kernel.matmul_nk` 1.9 s，而
+`kernel.binary`（6.7 s）和通用 `kernel.mm`（4.7 s，全是分块注意力那批 64×64×128 的 f32）
+已经排到前面——下一步的账在这里。
+
+### 9.5 集群上跑的作业
+
+同一套沙箱队列（`~/coffin-work/base/sandbox`，同名 `done/*.rc` 存在会跳过，重投必须换名）：
+q4→q10 逐轮修 bug，q10 首次 `rc=0` 出 token；q11/q12/q13 是 8 token、线程 1/8/16 一致性
+与两轮提速；q14 融合反量化；q15/q16/q17 是 16 token、build profile 与 memcpy 快路径；
+q19 是 4B + MoE 全绿；q28/q31 是 MoE 逐站差分与修好后的复验；q40 是 GEMM 换 f32 与 MoE
+按需折专家的复验（4B 文本仍与基线逐 token 相同，MoE 仍与真 torch 相同）；q41→q53 是这一轮
+的深化：q42 真 torch 对照、q43 专家缓存三档、q44 AVX2 档（4B/occamy 文本不变）、q45 反量化
+向量化、q46/q47/q48 profile 与 mm 形状汇总、q49/q49b 线程门槛走偏（乘加数判据把 GEMV 判成
+单线程 + 一次 `job->dtb` 笔误让内核静默落到 Python 回退）、q52/q53 修好后的复验与门槛 A/B；
+q55 是 int8 融合 GEMM 的复验（4B/occamy 8 与 16 token 文本仍与基线逐 token 相同）、q56 是
+它之后的新 profile、q57/q58 探"还剩哪些 mm 没走 nk 内核"、q59 收尾的时间与 RSS。
+
+### 9.6 这一轮踩的坑：多数"不报错，只出错数"
+
+- **三维专家栈没折**：`load_dense` 只把二维 int8 反量化，MoE 的 `[E, N, K]` 栈被原样当成
+  bf16 权重喂进 `_experts_dense`——不崩、不告警，专家输出直接炸到 6.5e7 量级，整模型吐
+  乱码 `'amax-INFigiousibold'`。定位靠"一层五站差分"（9.3 的 MoE 行）：route 权重与下标
+  两边一模一样，`experts` 一站先分叉。修法是把前导维折平成 `[E*N, K]` 交给同一个逐行
+  内核，再折回来（`test_dequant_stack_keeps_expert_axis` 守这条）。
+- **`cumsum` 的 argtypes 多了一项**：`lib.xt_cumsum_op.argtypes = lib.xt_reduce_op.argtypes`
+  把 `op` 也带进来了，一调就 `this function takes at least 11 arguments (10 given)`；
+  内核约定"被累加的那一维已从形状里摘掉、沿 `red_stride` 走 `red_len` 步"，原实现传整块
+  形状会重复写。
+- **einsum 的批维对齐不能靠"右对齐"**：`ghcd,gsd->ghcs` 广播后 `index` 比操作数自己的
+  批维长，`b.strides[1]` 越界。改成按**标签**对齐（`_align_batch`），目标批前缀是
+  `batch + free0[:-1]`，缺的补长度 1。
+- **`masked_fill_` 手算坐标没处理长度 1 的维**：`struct.error: unpack_from ... actual
+  buffer size is 25`。改成走 `xt_select_op` 内核（`dst = cond ? a : b`，支持标量与广播）。
+- **`tolist()` / `item()` 不管 dtype 都返回 float**：`torch.unique(index).tolist()` 的元素
+  被当专家下标用，于是 `stack[float]` 直接报 `got 0 (key kinds ['float'])`。改成按
+  `HType.kind` 给 int/bool/float，索引里的整数 `list` 先折成 int64 数组。
+- **非连续切片赋值**：`kcache[:, p0:p1] = ...` 原来要求目标连续，现在直接走
+  `ops.copy_into`（内核按两侧各自字节步长走 odometer，基本切片不自重叠）。
+- **编不出来会静默落到 Python 回退**：`xt_mm_dispatch` 里把 `job`（值）写成 `job->dtb`，
+  集群 gcc 直接报错、库没编出来，但调用方只看到"没有原生内核"、照样跑——4B 一条 8 token
+  从 29 s 变成 15 分钟以上（还看不出错，因为文档里写过"没编译器会自动回退"）。现在
+  `xt_selftest` 加了一条硬判：**有编译器却编不出来就失败**，并且每次改动后先打一行
+  `kernel.native()`。这一类"语义对、慢几十倍"的坑最容易被跳过。
+
+### 9.7 两笔账已经清掉，以及剩下的
+
+原计划挂着两条：GEMM 的 naive double 累加、MoE 整栈折稠密。这一轮都动了（用户明确放行
+"不要求逐位一致 / 整栈可以动"）：
+
+- **GEMM 换成 f32 axpy 快路径**（`core.c` 的 `xt_mm_try_fast`）。数学定义没变，还是
+  `C[i][j] = sum_p a[i][p] * b[p][j]`、p 仍从小到大，只是把两层循环对调，让内层对 j 连续、
+  累加器留在 L1，-O3 才有得向量化。代价是累加精度从 double 变 f32，与 Python 回退不再
+  逐位相同——所以 `xt_selftest` 的 `mm`/`bmm` 改成按相对误差比，`xt_parity` 走它的容差
+  分支。**但线程间逐位一致仍然成立**（每个输出元素仍由单线程算完），
+  `xt_threads_check` 依旧是 96936 字节完全相同。不开 `-march=native`：缓存库跨节点共享，
+  钉死某一代 CPU 的指令集会在别的节点 `illegal instruction`。
+- **MoE 改成按需折专家**（`models/qwen35/moe.py` 的 `_Int8Stack`）。`load_dense` 不再把
+  `[E, N, K]` 整栈折 bf16，而是原样留 int8、把 `#scale` 一起带进 dict；栈的 `[e]` 才走
+  融合反量化内核折那一份 `[N, K]`，折过的进一份**全进程共享、按字节算预算的 LRU**
+  （`COFFIN_MOE_EXPERT_CACHE_MB`）。效果是 occamy 的 `load` 从 43.3 s/32.26 GiB 变成
+  2.3 s/2.26 GiB、峰值 RSS 从 104 GB 到 15.8 GB，而文本仍是 `' Paris, a city'`（与真 torch
+  逐 token 相同）。
+- **`fill` 换成按尾部连续段"一段一次"**：常数 0（且非负零）走 `memset`，f32/bf16 走定长
+  循环，其余 dtype 逐元素；`Array.fill` 同时从"要求连续"改成走内核按任意步长写。4B 的
+  prefill/decode 各再快 0.3 / 0.2 s。
+- **指令集分 sse2 / avx2 两档，档位进缓存键**。共享 `$HOME` 的编译缓存里两种库并存，
+  谁也不会读到不适用的那份；AVX2 那份加 `-ffp-contract=off`，防止 `crow[j] += a * b`
+  被收成 FMA 而与 SSE2 档差最后一位——本地 5×37 的 mm 摘要、集群两档的完整文本都相同。
+  AVX-512 明确不在目标里（用户口径：只做 SSE2/AVX256）。
+- **int8→bf16 反量化向量化**：`xt_dequant_op` 行连续时按 8 个一组，bf16 的 RNE 在整数域
+  里做、NaN 通道回落逐元素。320 份专家切片 0.204 s（3.28 G 元素/s），occamy decode
+  20.8 → 18.7 s，输出与逐元素版逐位相同。
+- **GEMM 线程门槛按「B 的字节」而非乘加数**：decode 的 GEMV 只有 2 M 次乘加但要看 4 MB
+  权重，按乘加数判会判成单线程（occamy 18.7 → 34.7 s）；每头投影 64×64×128 只有 16 KB
+  的 B，16 个 pthread 的建立/回收比算它还贵。门槛默认 256 KiB/线程，`XT_MM_SPLIT_BYTES`
+  可调，四档 A/B 的结论见 9.4。
+- **int8 融合 GEMM（`xt_mm_nk_op` / `ops.matmul_nk`）**：这是"唯一剩下的大件"，用户放行
+  "不要求逐位一致"之后做的。权重不再先反量化成 bf16，而是 int8 + 每行 f32 标尺直接进点积
+  内核，标尺在点积算完之后只乘一次（W8A16）。入口只有两条，都在 `ttnn.linear` 里：
+  `weight` 是 `[N, K]` 稠密（bf16/f32）走 nk 点积，是 `QWeight`（鸭子类型看 `wq`）时带上
+  标尺。`backends/reference._linear` 通过 `F.linear_qweight` 拿这条快路径——真 torch 上没有
+  这个名字，那边自动落回 `QWeight.dequant` + `F.linear`，所以参考后端仍然只依赖 torch。
+  `_Int8Stack.__getitem__(int)` 随之从"折 bf16"改成返回零拷贝的 `QWeight`。
+  验收：4B/occamy 的 8 与 16 token 文本、ids 与基线逐 token 相同（基线见 9.3），
+  4B decode 11.6 → 8.1 s、occamy 18.5 → 11.7 s。数值上与"先舍 bf16 再 GEMM"不是逐位
+  相同（相对误差 ~5e-3，正是 bf16 的权重舍入），新路径其实更接近真权重；两档（AVX2 八路 /
+  SSE2 四路）之间也允许末位不同，`XT.md` 的数值纪律第 6、8 条记着。
+
+还留着的：
+
+- **元素级算子仍逐元素**：`unary`/`eltwise` 的通用内层还是 `xt_load`/`xt_store`。q56 的
+  profile（occamy 3 token）里 `kernel.binary` 已经是第一（6.7 s / 29 s，141k 次调用），
+  它现在压着 GEMM；下一步该做的是"一条算式一次过"的融合（`silu(g) * u`、`x + b`）和每次
+  调用的固定开销（`Array.empty` 一个算子一次分配、`_byte_strides` 一次算）。
+- **通用 `matmul` 里还有一批 f32 小块**：q58 的探针显示剩下 10040 次通用 mm 全部来自
+  `ops.matmul`，是分块线性注意力的 64×64×128（还有一批 B 的 N 轴带 512 步长的视图），
+  合计 4.7 s。它们已经吃了 `xt_mm_try_fast`，但每块太小、且 f32 走的是 double 通用尾部；
+  可以按"B 的 K 轴连续就走 nk 内核"再收一遍，收益约 0.5 s/3 token，未做。
+- **GEMM 还是 GEMV 结构**：`m == 1` 的 decode 已是"权重读一遍、算一遍乘加"，但 AVX2 八路
+  每步要做 int8→f32 的转换（`vpmovsxbd` + `vcvtdq2ps`），实测 2.7 GMAC/s（单线程）；
+  再往前走是 w8a8 整数点积（`vpmaddubsw` + `vpmaddwd`，每步 16 次乘加），那要先把激活量化
+  成 int8、数值口径再变一次，没做。prefill 的 `m >= 4` 则缺寄存器分块（同一段 B 只用了
+  一次）。AVX-512 按用户口径不做。
+- **专家缓存默认关**：整数专家现在给零拷贝 `QWeight`、根本不折 bf16，缓存只剩"整栈按序列
+  取"这一条路在用；q43 的三档实测本来就无差，默认 `0` 更没异议。
+- **dev-only 模块仍用 numpy**：`cxrt/mock.py`（101 处）、`cxrt/selftest.py`（102）、
+  `cxrt/refs.py`（44）、`cxrt/diag_norm.py`（16）。它们是 oracle，不在运行路径上；
+  判据是"runtime 零 numpy + `test_cxrt_numpyfree` 守门"，已 grep 确认运行时无引用。
+- `tests/test_cxrt_attn/conv/gemv/solve/w8a8/tensors/install` 没系统性复跑：`discover` 的
+  大批 import 失败属"本机无 torch"的既有基线失败，与本轮改动无关。
+
+模块本身的速查（文件职责、`XT_*` 环境变量、内核缓存、常用工具）在 `docs/XT.md`。
+
+

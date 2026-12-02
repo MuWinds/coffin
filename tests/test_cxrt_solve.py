@@ -2,7 +2,7 @@
 
 Module: ``coffin/tests``。没有卡时能验三件事：参数个数与顺序（错了只会整体错位一格）、
 目的地与布局校验、以及「批步长为 0 的唯一块」被原样穿过。数值的最终验收在卡上——
-``abi/solve_abi.cu`` 与 ``solve.cu`` 共用同一份 ``solve_kernel``。
+``solve.cu`` 与 ``solve.cu`` 共用同一份 ``solve_kernel``。
 """
 
 from __future__ import annotations

@@ -9,18 +9,19 @@ autograd，只负责三件真实需要的事：
 
 ``functional`` 是一个命名空间对象（不是子模块），因为模型里写的是
 ``F = torch.nn.functional`` 再 ``F.pad(...)``；只要属性访问拿得到函数就够了。
+
+算子全部经 ``cxrt.xt``：这个文件只留形状与语义，不留数值实现——上一版在
+``gelu`` / ``pad`` / ``rms_norm`` 里各写了一段 numpy，正好是「两处实现走散」的来源。
 """
 
 from __future__ import annotations
 
+import math
 import types
 from typing import Any, Iterable, Iterator
 
-import numpy as np
-
-from cxrt.tt import (
-    Tensor, bfloat16, cat, float32, int64, matmul, ones, softmax, zeros,
-)
+from cxrt import tt, xt
+from cxrt.tt import Tensor, bfloat16, float32, ones, zeros
 
 
 class Parameter(Tensor):
@@ -29,10 +30,6 @@ class Parameter(Tensor):
     def __init__(self, data: Any, requires_grad: bool = True) -> None:
         super().__init__(data)
         self.requires_grad = requires_grad
-
-    def detach(self) -> Tensor:
-        """返回不带参数标记的视图。"""
-        return Tensor(self.data, self.dtype, self.device)
 
 
 class Module:
@@ -50,7 +47,7 @@ class Module:
         object.__setattr__(self, "_modules", {})
         object.__setattr__(self, "_non_persistent", set())
 
-    # 挂载 ---------------------------------------------------------------
+    # 挂载
 
     def __setattr__(self, name: str, value: Any) -> None:
         if isinstance(value, Parameter):
@@ -83,11 +80,11 @@ class Module:
             self._parameters[name] = value
             object.__setattr__(self, name, value)
 
-    def add_module(self, name: str, module: Module | None) -> None:
+    def add_module(self, name: str, module: "Module" | None) -> None:
         """登记子模块。"""
         setattr(self, name, module)
 
-    # 前向 ---------------------------------------------------------------
+    # 前向
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:   # pragma: no cover - 抽象
         raise NotImplementedError
@@ -95,7 +92,7 @@ class Module:
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.forward(*args, **kwargs)
 
-    # 遍历 ---------------------------------------------------------------
+    # 遍历
 
     def children(self) -> Iterator["Module"]:
         """直接子模块。"""
@@ -138,6 +135,15 @@ class Module:
         """全部缓冲区。"""
         yield from self._buffers.values()
 
+    def named_buffers(self, prefix: str = "") -> Iterator[tuple[str, Tensor]]:
+        """带点号键的全部缓冲区。"""
+        for name, value in self._buffers.items():
+            key = f"{prefix}.{name}" if prefix else name
+            yield key, value
+        for name, child in self._modules.items():
+            sub = f"{prefix}.{name}" if prefix else name
+            yield from child.named_buffers(sub)
+
     def state_dict(self) -> dict[str, Tensor]:
         """扁平点号键的权重表，与 checkpoint 的命名一致。
 
@@ -151,15 +157,6 @@ class Module:
             if key not in self._non_persistent:
                 out[key] = value
         return out
-
-    def named_buffers(self, prefix: str = "") -> Iterator[tuple[str, Tensor]]:
-        """带点号键的全部缓冲区。"""
-        for name, value in self._buffers.items():
-            key = f"{prefix}.{name}" if prefix else name
-            yield key, value
-        for name, child in self._modules.items():
-            sub = f"{prefix}.{name}" if prefix else name
-            yield from child.named_buffers(sub)
 
     def load_state_dict(self, state: dict[str, Any], strict: bool = True) -> Any:
         """按点号键灌权重。
@@ -180,22 +177,23 @@ class Module:
             target = want.get(key)
             if target is None:
                 continue
-            src = value.data if isinstance(value, Tensor) else np.asarray(value)
-            target.data[...] = src.reshape(target.shape)
+            source = value if isinstance(value, Tensor) else Tensor(value)
+            target.copy_(source.reshape(target.shape))
         return types.SimpleNamespace(missing_keys=missing, unexpected_keys=unexpected)
 
-    # 模式开关（都是空实现） ---------------------------------------------
+    # 模式开关（都是空实现）
 
     def to(self, *args: Any, **kwargs: Any) -> "Module":
         """递归迁 dtype / 设备。"""
         dtype_ = None
         for item in args:
-            if hasattr(item, "name") and hasattr(item, "np_dtype"):
+            if isinstance(item, xt.HType):
                 dtype_ = item
         dtype_ = kwargs.get("dtype", dtype_)
         for name, value in list(self._parameters.items()) + list(self._buffers.items()):
             migrated = value.to(dtype_) if dtype_ is not None else value
-            self._parameters[name] = migrated if name in self._parameters else None
+            if name in self._parameters:
+                self._parameters[name] = migrated
             self._buffers[name] = migrated
             object.__setattr__(self, name, migrated)
         for child in self._modules.values():
@@ -208,7 +206,7 @@ class Module:
 
     def half(self) -> "Module":
         """递归转 fp16。"""
-        return self
+        return self.to(tt.float16)
 
     def bfloat16(self) -> "Module":
         """递归转 bf16。"""
@@ -310,7 +308,7 @@ class Linear(Module):
 
     def forward(self, x: Tensor) -> Tensor:
         """前向。"""
-        out = matmul(x, self.weight.transpose(-1, -2))
+        out = tt.matmul(x, self.weight.transpose(-1, -2))
         if self.bias is not None:
             out = out + self.bias
         return out
@@ -331,9 +329,8 @@ class Embedding(Module):
         self.weight = Parameter(zeros((num_embeddings, embedding_dim), dtype=dtype or float32))
 
     def forward(self, index: Tensor) -> Tensor:
-        """按 id 取行。"""
-        idx = index.data.astype(np.int64)
-        return Tensor(self.weight.data[idx], self.weight.dtype, self.weight.device)
+        """按 id 取行。索引张量直接下标即可：``xt`` 的整数数组索引给一份拷贝。"""
+        return self.weight[index.long()]
 
 
 class LayerNorm(Module):
@@ -353,21 +350,33 @@ class LayerNorm(Module):
         """前向：减均值、除标准差。"""
         axes = tuple(range(x.ndim - len(self.normalized_shape), x.ndim))
         mean = x.mean(dim=axes, keepdim=True)
-        var = ((x - mean) ** 2).mean(dim=axes, keepdim=True)
-        out = (x - mean) / (var + self.eps).sqrt()
+        centered = x - mean
+        var = (centered * centered).mean(dim=axes, keepdim=True)
+        out = centered / (var + self.eps).sqrt()
         if "weight" in self._parameters:
             out = out * self.weight + self.bias
         return out
 
 
-# ---------------------------------------------------------------------------
 # functional
-# ---------------------------------------------------------------------------
 
 
 def linear(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
-    """``x @ W^T + b``。"""
-    out = matmul(x, weight.transpose(-1, -2))
+    """``x @ W^T + b``。
+
+    ``weight`` 是 ``[N, K]`` 时走 nk 点积内核，不做转置视图——转置出来的 B 末维不
+    连续，通用矩阵乘只能逐元素寻址。``weight`` 是 :class:`~int8_weights.QWeight`
+    （鸭子类型，看有没有 ``wq``）时权重留 int8，标尺在点积之后乘一次，省掉反量化
+    出的 bf16 副本。
+    """
+    wq = getattr(weight, "wq", None)
+    if wq is not None and x.ndim <= 2:
+        out = tt.matmul_nk(x, wq, weight.scale)
+    elif (isinstance(weight, Tensor) and weight.ndim == 2 and x.ndim <= 2
+          and weight.dtype in (xt.BF16, xt.F32) and x.dtype in (xt.BF16, xt.F32)):
+        out = tt.matmul_nk(x, weight)
+    else:
+        out = tt.matmul(x, weight.transpose(-1, -2))
     return out if bias is None else out + bias
 
 
@@ -377,25 +386,28 @@ def silu(x: Tensor) -> Tensor:
 
 
 def gelu(x: Tensor, approximate: str = "none") -> Tensor:
-    """GELU（tanh 近似与精确式都实现）。"""
-    v = x.data.astype(np.float32)
+    """GELU（tanh 近似与精确式都实现）。
+
+    Args:
+        x: 输入。
+        approximate: ``"tanh"`` 走 tanh 近似，其余走 erf 精确式。
+
+    Returns:
+        与输入同形同 dtype。
+    """
+    body = x.float()
     if approximate == "tanh":
-        out = 0.5 * v * (1.0 + np.tanh(math_sqrt_2_over_pi * (v + 0.044715 * v ** 3)))
+        inner = body + (body * body * body) * 0.044715
+        scaled = inner * _SQRT_2_OVER_PI
+        out = body * (scaled.tanh() + 1.0) * 0.5
     else:
-        out = 0.5 * v * (1.0 + np.vectorize(_erf)(v / np.sqrt(2.0)))
-    return Tensor(out, x.dtype, x.device)
+        erf = xt.ops.unary("erf", (body / math.sqrt(2.0)).data)
+        out = tt.Tensor(erf, float32) * body * 0.5 + body * 0.5
+    return out.to(x.dtype)
 
 
 #: GELU tanh 近似里的常数，单独提出来免得在表达式里写一长串。
-math_sqrt_2_over_pi = float(np.sqrt(2.0 / np.pi))
-
-
-def _erf(value: np.ndarray) -> np.ndarray:
-    """误差函数（numpy 没有 ``erf``，用 ``math.erf``）。"""
-    import math
-
-    return np.array([math.erf(float(v)) for v in np.asarray(value).reshape(-1)],
-                    dtype=np.float32).reshape(np.shape(value))
+_SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
 
 
 def pad(x: Tensor, pad_spec: tuple[int, ...], mode: str = "constant",
@@ -403,48 +415,55 @@ def pad(x: Tensor, pad_spec: tuple[int, ...], mode: str = "constant",
     """按 torch 的 ``(last_dim_left, last_dim_right, ...)`` 顺序补边。"""
     if len(pad_spec) % 2:
         raise ValueError(f"pad spec must have even length, got {pad_spec}")
-    widths = [(int(pad_spec[i]), int(pad_spec[i + 1])) for i in range(0, len(pad_spec), 2)]
-    np_mode = {"constant": "constant", "reflect": "reflect", "replicate": "edge"}[mode]
-    pad_width = [(0, 0)] * x.ndim
-    for depth, (left, right) in enumerate(widths):
-        pad_width[x.ndim - 1 - depth] = (left, right)
-    out = np.pad(x.data, pad_width, mode=np_mode, constant_values=value)
-    return Tensor(out, x.dtype, x.device)
+    mapped = {"constant": "constant", "reflect": "reflect", "replicate": "replicate"}[mode]
+    return tt.Tensor(xt.ops.pad(x.data, pad_spec, mapped, float(value)), x.dtype, x.device)
 
 
 def softmax_(x: Tensor, dim: int = -1) -> Tensor:
     """softmax 的函数形式。"""
-    return softmax(x, dim)
+    return tt.softmax(x, dim)
 
 
 def rms_norm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:
     """零中心 RMSNorm：``x / sqrt(mean(x**2) + eps) * w``。
 
-    均方与 rsqrt 在 fp32 里算，增益乘在激活 dtype 上——与内核的顺序一致，所以
-    它既能当参考也能当 oracle。``F.rms_norm`` 是 torch 2.4+ 的入口，参考后端
-    为了避免版本差异本来手写，这里补上同名函数是为了别的调用方也能用。
+    均方与 rsqrt 在 fp32 里算，增益乘在激活 dtype 上——与内核的顺序一致，所以它既能
+    当参考也能当 oracle。``F.rms_norm`` 是 torch 2.4+ 的入口。
     """
-    v = x.data.astype(np.float32)
-    mean_sq = np.mean(v * v, axis=-1, keepdims=True)
-    inv = 1.0 / np.sqrt(mean_sq + float(eps))
-    out = (v * inv).astype(np.float32) * weight.data.astype(np.float32)
-    return Tensor(out, x.dtype, x.device)
+    return tt.Tensor(xt.ops.rms_norm(x.data, weight.data, float(eps)), x.dtype, x.device)
 
 
 def softplus(x: Tensor, beta: float = 1.0, threshold: float = 20.0) -> Tensor:
     """``log(1 + exp(beta * x)) / beta``，超过 ``threshold`` 直接线性。"""
-    v = x.data.astype(np.float32) * beta
-    out = np.where(v > threshold, v, np.log1p(np.exp(np.minimum(v, threshold))))
-    return Tensor((out / beta).astype(np.float32), x.dtype, x.device)
+    body = x.float() * beta
+    nonlinear = (body.exp() + 1.0).log() / beta
+    return tt.where(body > threshold, body / beta, nonlinear).to(x.dtype)
 
 
 def sigmoid_(x: Tensor) -> Tensor:
     """logistic 的函数形式。"""
-    return 1.0 / (1.0 + (-x).exp())
+    return x.sigmoid()
+
+
+def linear_qweight(x: Tensor, weight: object) -> Tensor:
+    """int8 权重的线性层：``x @ (wq * scale[:, None])^T``，权重不离 int8。
+
+    给 ``backends.reference._linear`` 用：真 torch 上没有这个名字，那边就落回
+    ``QWeight.dequant`` + ``F.linear``；壳下走到这里，省掉反量化出来的 bf16 副本。
+
+    Args:
+        x: ``[C, K]`` 或 ``[K]`` 激活。
+        weight: :class:`~int8_weights.QWeight`（鸭子类型，需要 ``wq`` / ``scale``）。
+
+    Returns:
+        与 ``x`` 同 dtype，``[C, N]`` 或 ``[N]``。
+    """
+    return linear(x, weight)                          # type: ignore[arg-type]
 
 
 functional = types.SimpleNamespace(
     linear=linear,
+    linear_qweight=linear_qweight,
     silu=silu,
     gelu=gelu,
     pad=pad,
@@ -456,5 +475,6 @@ functional = types.SimpleNamespace(
 
 __all__ = [
     "Embedding", "Identity", "LayerNorm", "Linear", "Module", "ModuleList", "Parameter",
-    "functional", "gelu", "linear", "pad", "rms_norm", "silu", "softplus",
+    "functional", "gelu", "linear", "linear_qweight", "pad", "rms_norm", "silu",
+    "softplus",
 ]

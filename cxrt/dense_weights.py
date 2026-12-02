@@ -9,8 +9,8 @@ Module: ``coffin/cxrt``。盘上的预量化目录是 **nk** 布局：``int8 [N,
 23 个还没搬的算子，也不需要把 ``backends`` 适配层重写——只需要模型代码本身能在这套
 壳上跑。等 token 出来、数值对齐之后，再逐个把稠密路径换成 ABI 内核，改动才有对照。
 
-内存：4B 的 int8 权重是 4.3 GB，折成 bf16 是 8.6 GB 量级；用 ``np.memmap`` 逐分片读、
-逐分片折，峰值只多一个分片。
+内存：4B 的 int8 权重是 4.3 GB，折成 bf16 是 8.6 GB 量级。``safetensors`` 那边用
+``mmap`` 按页映射，这里逐分片折、逐分片放，峰值只多一个分片。
 """
 
 from __future__ import annotations
@@ -18,10 +18,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterator
 
-import numpy as np
-
-from cxrt import safetensors
-from cxrt.tt import Tensor, bfloat16, float32
+from cxrt import safetensors, xt
+from cxrt.tt import Tensor, bfloat16
 
 #: 标尺键的后缀。量化目录里每个需量化的张量都配一条 ``<key>#scale``。
 SCALE_SUFFIX = "#scale"
@@ -40,27 +38,44 @@ def shards(model_dir: Path) -> list[Path]:
 
 
 def dequantize(weight: Tensor, scale: Tensor, target: Tensor | None = None) -> Tensor:
-    """``w8a8`` 反量化：``int8 [N, K]`` × 每行标尺 ``[N]`` → ``bf16 [N, K]``。
+    """``w8a8`` 反量化：``int8 [..., N, K]`` × 每行标尺 ``[...]`` → ``bf16 [..., N, K]``。
+
+    MoE 的专家栈是**三维** ``[E, N, K]``（每层 256 个专家叠一起），标尺是 ``[E, N]``：
+    「行」是前若干维的全部组合，只有最后一维 ``K`` 是被缩减的那一维。所以这里把前导
+    维折平成 ``[rows, K]`` 交给逐行内核，算完再折回原形——语义与二维时完全同一条。
 
     Args:
-        weight: ``int8 [N, K]``——盘上的 nk 存储序，一行输出通道连续。
-        scale: ``float32 [N]``，每个输出行一个标尺。
+        weight: ``int8 [..., N, K]``——盘上的 nk 存储序，一行输出通道连续。
+        scale: ``float32 [...]``，与 ``weight.shape[:-1]`` 同形，每个输出行一个标尺。
         target: 目标 dtype；``None`` 取 bf16（模型的稠密路径吃这个）。
 
     Returns:
-        稠密 ``[N, K]`` 张量，形状与盘上一致（nk 与模型的行主序本来就一致）。
+        稠密 ``[..., N, K]`` 张量，形状与盘上一致（nk 与模型的行主序本来就一致）。
 
     Raises:
         ValueError: 维度或长度对不上——对不上时乘出来是「尺寸正确、内容错位」的权重。
     """
-    if weight.ndim != 2:
-        raise ValueError(f"weight must be 2-D, got {weight.shape}")
-    rows = int(weight.shape[0])
-    if scale.ndim != 1 or int(scale.numel()) != rows:
-        raise ValueError(f"scale must be [{rows}] (one per output row), got {scale.shape}")
-    dense = weight.data.astype(np.float32) * scale.data.astype(np.float32)[:, None]
+    if weight.ndim < 2:
+        raise ValueError(f"weight must be at least 2-D, got {weight.shape}")
+    rows_shape = tuple(int(d) for d in weight.shape[:-1])
+    if tuple(int(d) for d in scale.shape) != rows_shape:
+        raise ValueError(
+            f"scale must be {list(rows_shape)} (one per output row), got {list(scale.shape)}")
     out_dtype = target.dtype if isinstance(target, Tensor) else bfloat16
-    return Tensor(np.ascontiguousarray(dense), out_dtype).to(out_dtype)
+    cols = int(weight.shape[-1])
+    rows = 1
+    for d in rows_shape:
+        rows *= d
+    flat_scale = scale.reshape(rows)
+    flat_weight = weight.reshape(rows, cols)
+    if flat_weight.dtype == xt.I8 and flat_scale.dtype == xt.F32:
+        # 走融合内核：一次遍历把 int8 → bf16（或别的目标类型），结果与「先 astype(F32)
+        # 再按行乘、再窄化」逐位相同（见 core.c 里 xt_dequant_rows 的说明）。
+        body = xt.ops.dequant_rows(flat_weight.data, flat_scale.data, out_dtype)
+    else:
+        wide = flat_weight.data.astype(xt.F32) * flat_scale.data.astype(xt.F32).reshape(rows, 1)
+        body = wide.astype(out_dtype)
+    return Tensor(body.reshape(rows_shape + (cols,)))
 
 
 def load_dense(model_dir: Path, *, limit_gib: float | None = None,
@@ -87,10 +102,19 @@ def load_dense(model_dir: Path, *, limit_gib: float | None = None,
     seen = 0.0
     for path in files:
         table = safetensors.load(path)
+        # 专家栈 ``[E, N, K]`` 不在这里整块折：40 层 256 专家折成 bf16 是 32 GiB（实测
+        # 峰值 RSS 104 GB），而一次解码只碰几个专家。原样留着 int8，把标尺也留在 dict
+        # 里，由模型的专家栈按需折那几行（``models/qwen35/moe.py`` 的 ``_Int8Stack``）。
+        stacked = {k for k, v in table.items()
+                   if v.dtype.name == "int8" and v.ndim >= 3}
         for key, value in table.items():
             if key.endswith(SCALE_SUFFIX):
+                if key[:-len(SCALE_SUFFIX)] in stacked:
+                    out[key] = value                   # 按需折的栈要带走自己的标尺
                 continue
-            if value.dtype.name == "int8" and value.ndim == 2:
+            if value.dtype.name == "int8" and key in stacked:
+                out[key] = value
+            elif value.dtype.name == "int8" and value.ndim == 2:
                 scale_key = key + SCALE_SUFFIX
                 scale = table.get(scale_key)
                 if scale is None:

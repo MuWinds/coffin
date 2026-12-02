@@ -28,6 +28,8 @@ Constraints:
 
 from __future__ import annotations
 
+import collections
+import json
 import os
 
 import torch
@@ -65,6 +67,190 @@ _EXPERT_K_ALIGN = 128
 _EXPERT_TCU_ALIGN = 64
 
 
+#: 折过的专家权重缓存：全进程一份、按字节算预算的 LRU。
+#:
+#: 为什么不是「每层 N 个」：每层各自的计数器会让总占用随层数线性放大（40 层 × 16 个
+#: × 6 MB ≈ 3.8 GB，全落在没人用的热专家上），而真实需求是「最近用过的那些专家」——
+#: 跨层共享一份预算，热点自然留在里面、冷专家自然被挤掉。
+#:
+#: 现在它只是**兜底**：``_Int8Stack[e]`` 给的是零拷贝 ``QWeight``，权重不离 int8、标尺
+#: 折进 nk 点积 GEMM，单专家投影根本不需要稠密副本。只剩「整栈按序列取」还要稠密张量，
+#: 那条路才过这里。
+#:
+#: **默认 0（关）**，这是实测的结果，不是保守：occamy 8 token 上
+#: 1 GiB 预算 = 341 条、命中 0 次（7344 次全部落空）；4 GiB = 1365 条、命中率 36%，
+#: 但整条时间 45.1 / 44.4 / 43.7 s（1 GiB / 4 GiB / 关）三者没有区别——反量化本身
+#: 只有每 token 约 0.2 s，省下来的那点时间买不回 1-4 GiB 的 RSS。长驻服务、同一话题
+#: 连续生成时命中率另算，那时用 ``COFFIN_MOE_EXPERT_CACHE_MB`` 打开即可。
+#:
+#: 条目大小是折出来那份 ``[N, K]`` bf16 的字节数：gate_up 4 MB、down 2 MB（occamy 的
+#: N/K）。命中率与淘汰数打在 ``COFFIN_MOE_CACHE_STATS=1`` 的收尾行里。
+_CACHE_MB = float(os.environ.get("COFFIN_MOE_EXPERT_CACHE_MB", "0") or "0")
+_EXPERT_CACHE: "_ExpertCache | None" = None
+#: 每个栈的身份号。用单调计数而不是 ``id(self)``：后者在对象被回收后会被复用，
+#: 一个新栈撞上旧 id 就会拿到别人的专家权重（形状往往还合法，只会算错）。
+_NEXT_UID = iter(range(1, 1 << 62))
+
+
+class _ExpertCache:
+    """按字节预算的全局 LRU（跨所有层的专家栈共用）。
+
+    Attributes:
+        budget: 预算字节数；``0`` 表示不缓存。
+        used: 当前占用字节数。
+        hits: 命中次数。
+        misses: 未命中次数。
+        evictions: 淘汰次数。
+    """
+
+    def __init__(self, budget: int) -> None:
+        """建一个空缓存。
+
+        Args:
+            budget: 预算字节数，``0`` 关缓存。
+        """
+        self.budget = max(budget, 0)
+        self.used = 0
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+        self._items: "collections.OrderedDict[tuple, tuple[object, int]]" = collections.OrderedDict()
+
+    def get(self, key: tuple):
+        """按 key 取；命中就把它挪到队尾（最近使用）。
+
+        Args:
+            key: 缓存键。
+
+        Returns:
+            缓存的张量；没命中返回 ``None``。
+        """
+        hit = self._items.get(key)
+        if hit is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        self._items.move_to_end(key)
+        return hit[0]
+
+    def put(self, key: tuple, value, size: int) -> None:
+        """写进缓存，超预算就从最旧那头淘汰。
+
+        Args:
+            key: 缓存键。
+            value: 要缓存的张量。
+            size: 它占多少字节。
+        """
+        if self.budget <= 0 or size > self.budget:
+            return
+        old = self._items.pop(key, None)
+        if old is not None:
+            self.used -= old[1]
+        self._items[key] = (value, size)
+        self.used += size
+        while self.used > self.budget and self._items:
+            _, (_, dropped) = self._items.popitem(last=False)
+            self.used -= dropped
+            self.evictions += 1
+
+    def stats(self) -> dict:
+        """命中统计（给 profile 与收尾行用）。"""
+        total = self.hits + self.misses
+        return {
+            "budget_mb": round(self.budget / 2**20, 1),
+            "used_mb": round(self.used / 2**20, 1),
+            "entries": len(self._items),
+            "hits": self.hits,
+            "misses": self.misses,
+            "evictions": self.evictions,
+            "hit_rate": round(self.hits / total, 4) if total else 0.0,
+        }
+
+
+def _expert_cache() -> _ExpertCache:
+    """取（并按需建）全进程那份专家缓存。"""
+    global _EXPERT_CACHE
+    if _EXPERT_CACHE is None:
+        _EXPERT_CACHE = _ExpertCache(int(_CACHE_MB * 2**20))
+        if os.environ.get("COFFIN_MOE_CACHE_STATS", "") not in ("", "0"):
+            import atexit
+
+            atexit.register(
+                lambda: print(f"[moe-cache] {json.dumps(_EXPERT_CACHE.stats())}", flush=True))
+    return _EXPERT_CACHE
+
+
+class _Int8Stack:
+    """int8 专家栈 ``[E, N, K]`` + 逐 (专家, 列) 标尺，按专家零拷贝交给融合 GEMM。
+
+    加载期把整栈折成 bf16 的代价是 32 GiB（40 层 256 专家，实测峰值 RSS 104 GB），而
+    一次解码只碰 top_k 个专家。起先是 ``stack[e]`` 才折那一份 ``[N, K]``（走
+    ``cxrt.dense_weights`` 的融合反量化内核），现在干脆不折：``stack[e]`` 返回
+    :class:`~int8_weights.QWeight`，int8 与标尺直接走进 ``ops.matmul_nk``，标尺在点积
+    之后乘一次——反量化这一步整个消失，down/gate_up 的投影只读 int8。
+
+    栈本身留在 int8（mmap，只有被读到的页进 RSS）。按序列取（``stack[[e1, e2]]``）仍然
+    要稠密张量，那条路才进 :class:`_ExpertCache`。
+
+    Attributes:
+        weight: ``int8 [E, N, K]``，nk 布局（K 连续）。
+        scale: ``float32 [E, N]``，每个输出行一个标尺。
+    """
+
+    def __init__(self, weight, scale) -> None:
+        """接管一对已经对齐的栈与标尺。
+
+        Args:
+            weight: ``int8 [E, N, K]``。
+            scale: ``float32 [E, N]``。
+        """
+        if tuple(weight.shape[:-1]) != tuple(scale.shape):
+            raise ValueError(
+                f"scale {list(scale.shape)} does not cover [{', '.join(map(str, weight.shape[:-1]))}] rows")
+        self.weight = weight
+        self.scale = scale
+        self._uid = next(_NEXT_UID)                # 缓存键里的身份号
+        rows, cols = int(weight.shape[-2]), int(weight.shape[-1])
+        self._entry = rows * cols * 2              # 折出来是 bf16
+
+    @property
+    def shape(self) -> tuple:
+        """栈的形状 ``(E, N, K)``。"""
+        return self.weight.shape
+
+    @property
+    def dtype(self):
+        """栈的 dtype（int8）。"""
+        return self.weight.dtype
+
+    def __getitem__(self, key):
+        """取第 ``key`` 个专家；整数给零拷贝的 :class:`QWeight`，序列给稠密栈。
+
+        Args:
+            key: 整数专家号，或整数序列（沿首轴挑）。
+
+        Returns:
+            单个专家时是 ``QWeight``（``[N, K]`` int8 + ``[N]`` f32 标尺，与栈共享
+            内存）；序列时是按序列挑出的稠密 ``[k, N, K]``。
+        """
+        if isinstance(key, int):
+            # 不再在这里折 bf16：``QWeight`` 直接带着 int8 与标尺走进 ``bops.linear``，
+            # 那边的 nk 融合 GEMM 把标尺乘在点积之后，反量化这一步整个消失。
+            return QWeight.from_nk(self.weight[key], self.scale[key])
+        picks = [int(v) for v in key.tolist()] if hasattr(key, "tolist") else [int(v) for v in key]
+        cache = _expert_cache()
+        rows = []
+        for e in picks:
+            hit = cache.get((self._uid, e))
+            if hit is None:
+                from cxrt import dense_weights
+
+                hit = dense_weights.dequantize(self.weight[e], self.scale[e])
+                cache.put((self._uid, e), hit, self._entry)
+            rows.append(hit)
+        return torch.stack(rows)
+
+
 def _fuse_experts(sd: dict, p: str, num_experts: int):
     """把 256 个逐专家投影融合成两整栈，并删掉 state dict 里的源条目。
 
@@ -91,7 +277,18 @@ def _fuse_experts(sd: dict, p: str, num_experts: int):
     # ``experts.gate_up_stack`` / ``experts.down_stack``，加载侧因此少读 30720 个张量。
     fused_gu = sd.pop(f"{p}.experts.gate_up_stack", None)
     fused_dn = sd.pop(f"{p}.experts.down_stack", None)
+    gu_scale = sd.pop(f"{p}.experts.gate_up_stack#scale", None)
+    dn_scale = sd.pop(f"{p}.experts.down_stack#scale", None)
     if fused_gu is not None and fused_dn is not None:
+        # 盘上的栈是 int8 + 逐 (专家, 列) 标尺：不在这里折（32 GiB），包成按需折的栈。
+        if (gu_scale is None) != (dn_scale is None):
+            raise ValueError(f"{p}: expert stacks carry only one of the two scales")
+        if gu_scale is not None:
+            if fused_gu.dtype.name != "int8" or fused_dn.dtype.name != "int8":
+                raise ValueError(
+                    f"{p}: stacks come with scales but are {fused_gu.dtype.name}, "
+                    f"which would mean a lost dequantisation")
+            return _Int8Stack(fused_gu, gu_scale), _Int8Stack(fused_dn, dn_scale)
         return fused_gu, fused_dn
     groups = []
     for name in ("gate_proj", "up_proj", "down_proj"):
@@ -156,8 +353,8 @@ def _native_ops() -> frozenset:
 def _expert_project(stack, index: int, x: torch.Tensor) -> torch.Tensor:
     """把一行或几行激活投到第 ``index`` 个专家上。
 
-    三种栈走三条路：int8 交给 ``bops.linear``（本卡的 w8a8 内核）、稠密张量交给
-    ``F.linear``、packed W4 只能走分组内核（调用方保证不会到这里）。
+    三种栈走三条路：int8 交给 ``bops.linear``（参考后端在壳下把它折进 nk 点积 GEMM，权重
+    不离 int8）、稠密张量交给 ``F.linear``、packed W4 只能走分组内核（调用方保证不会到这里）。
 
     Args:
         stack: :class:`~int8_weights.QWeightMoE` 或稠密 ``[E, 2I, H]`` / ``[E, H, I]``。

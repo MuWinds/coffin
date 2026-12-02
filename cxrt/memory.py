@@ -21,8 +21,6 @@ from __future__ import annotations
 
 import ctypes
 
-import numpy as np
-
 from cxrt.driver import Cudart
 from cxrt.dtypes import DType
 from cxrt.errors import RtError
@@ -134,8 +132,6 @@ class BorrowedBuffer:
 
 class Allocator:
     """按档位复用的设备内存池。
-
-    Attributes:
 
     Attributes:
         retained: 当前留在池里的空闲字节数。
@@ -256,6 +252,8 @@ class HostBuffer:
         if hook is not None:
             return hook(self.ptr, dtype, count)
         block = (ctypes.c_char * need).from_address(self.ptr)
+        import numpy as np
+
         return np.frombuffer(block, dtype=dtype.numpy, count=count)
 
     def close(self) -> None:

@@ -2,7 +2,7 @@
 
 Module: ``coffin/cxrt``。要跑起来就必须能读权重，而仓库里的 checkpoint 是
 ``torch.save`` 的产物（``Qwen3.5-4B-int8-nk``、``occamy-1.0-W8A8-nk``）。这里按它
-真实的容器格式解，不引入 torch：
+真实的容器格式解，不引入 torch、不 import numpy：
 
 - 新格式是一个 zip：``<name>/data.pkl`` + ``<name>/data/<key>`` + ``version`` +
   ``byteorder``；
@@ -10,10 +10,10 @@ Module: ``coffin/cxrt``。要跑起来就必须能读权重，而仓库里的 ch
   ``torch.Size`` 与各种 ``*Storage`` 类型。做法是给这些 global 名注册本地替身，
   让 unpickler 把它们解析到本模块的函数/类上；
 - 真正的字节在 zip 的 ``data/<key>`` 里，``persistent_id`` 给出 ``(storage_type,
-  key, location, numel)``，据此把原始缓冲读成 numpy。
+  key, location, numel)``，据此把原始缓冲读成 :class:`cxrt.xt.Array`。
 
-读出来的是 :class:`cxrt.tt.Tensor`（``bfloat16`` 存储按 7 位尾数还原成 fp32），
-所以下游可以直接当 ``state_dict`` 灌进 ``nn.Module``。
+读出来的是 :class:`cxrt.tt.Tensor`。``BFloat16Storage`` 的 16 位位模式**原样**装进
+``xt`` 的 bf16 存储（旧版会先移位成 fp32，等于把每个 bf16 权重翻倍）。
 """
 
 from __future__ import annotations
@@ -24,21 +24,21 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+from cxrt import xt
+from cxrt.tt import Tensor
 
-from cxrt.tt import Tensor, bfloat16, dtype as tt_dtype, from_numpy
-
-#: torch 的存储类名到 numpy 类型的映射；``BFloat16Storage`` 单独处理（uint16 + 移位）。
+#: torch 的存储类名到 ``xt`` dtype。没有对应类型的存储（如 ``ShortStorage``）不猜，
+#: 遇到就报错：猜错会让一次读盘错误表现为数值漂移。
 _STORAGE_TYPES: dict[str, Any] = {
-    "FloatStorage": np.float32,
-    "DoubleStorage": np.float64,
-    "HalfStorage": np.float16,
-    "CharStorage": np.int8,
-    "ByteStorage": np.uint8,
-    "ShortStorage": np.int16,
-    "IntStorage": np.int32,
-    "LongStorage": np.int64,
-    "BoolStorage": np.bool_,
+    "FloatStorage": xt.F32,
+    "DoubleStorage": xt.F64,
+    "HalfStorage": xt.F16,
+    "CharStorage": xt.I8,
+    "ByteStorage": xt.U8,
+    "IntStorage": xt.I32,
+    "LongStorage": xt.I64,
+    "BoolStorage": xt.BOOL,
+    "BFloat16Storage": xt.BF16,
 }
 
 
@@ -65,17 +65,27 @@ class _Size(tuple):
         return super().__new__(cls, values)
 
 
-def _bf16_from_bits(raw: np.ndarray) -> np.ndarray:
-    """把 bf16 的 uint16 存储还原成 fp32。
+def _storage_array(raw: bytes, dtype: Any, numel: int) -> xt.Array:
+    """把一段裸字节包成 ``[numel]`` 的一维数组。
 
     Args:
-        raw: ``uint16`` 数组。
+        raw: zip 里读出来的字节。
+        dtype: ``xt`` 的存储类型。
+        numel: 元素个数。
 
     Returns:
-        ``float32`` 数组，值按 bf16 精度。
+        一维数组，内容就是 ``raw`` 的前 ``numel * itemsize`` 字节。
+
+    Raises:
+        ValueError: zip 里的字节不够。
     """
-    bits = np.asarray(raw, dtype=np.uint16).astype(np.uint32) << np.uint32(16)
-    return bits.view(np.float32).astype(np.float32, copy=False)
+    need = numel * dtype.itemsize
+    if len(raw) < need:
+        raise ValueError(f"storage holds {len(raw)} B, expected {need} B "
+                         f"({numel} x {dtype.itemsize})")
+    # ``bytes`` 是只读缓冲，包不进可写视图；这里给一份 ``bytearray`` 拷贝。
+    # 解开的权重本来就要被模型改写（量化后的 scale 会被原地重算），所以不是浪费。
+    return xt.Array.from_buffer(bytearray(raw[:need]), (numel,), dtype)
 
 
 class _Loader(pickle.Unpickler):
@@ -91,7 +101,7 @@ class _Loader(pickle.Unpickler):
         super().__init__(io.BytesIO(archive.read(prefix + "data.pkl")))
         self.archive = archive
         self.prefix = prefix
-        self.cache: dict[str, np.ndarray] = {}
+        self.cache: dict[str, xt.Array] = {}
 
     def find_class(self, module: str, name: str) -> Any:
         """解析 pickle 里的 global 名。
@@ -107,15 +117,13 @@ class _Loader(pickle.Unpickler):
             pickle.UnpicklingError: 出现未支持的类型（宁可报错也不猜）。
         """
         if module.startswith("torch"):
-            if name == "_rebuild_tensor_v2":
-                return _rebuild_tensor_v2
-            if name == "_rebuild_tensor":
+            if name in {"_rebuild_tensor_v2", "_rebuild_tensor"}:
                 return _rebuild_tensor_v2
             if name in {"_rebuild_parameter", "_rebuild_parameter_with_state"}:
                 return _rebuild_parameter
             if name == "Size":
                 return _Size
-            if name in _STORAGE_TYPES or name == "BFloat16Storage":
+            if name in _STORAGE_TYPES:
                 return _StorageType(name)
             if name in {"Tensor", "Parameter"}:
                 return Tensor
@@ -124,7 +132,7 @@ class _Loader(pickle.Unpickler):
             return super().find_class(module, name)
         raise pickle.UnpicklingError(f"unsupported global {module}.{name}")
 
-    def _storage(self, storage: Any, key: str, numel: int) -> np.ndarray:
+    def _storage(self, storage: Any, key: str, numel: int) -> xt.Array:
         """读出一个 storage 的真实内容。
 
         Args:
@@ -133,25 +141,25 @@ class _Loader(pickle.Unpickler):
             numel: 元素个数。
 
         Returns:
-            numpy 数组。
+            一维数组（多个张量共享同一块时返回同一个对象）。
+
+        Raises:
+            pickle.UnpicklingError: 存储类型没有对应的 ``xt`` dtype。
         """
         got = self.cache.get(key)
         if got is not None:
             return got
+        dtype = _STORAGE_TYPES.get(storage.name)
+        if dtype is None:
+            raise pickle.UnpicklingError(
+                f"{storage.name}: no xt dtype for this torch storage type")
         raw = self.archive.read(self.prefix + "data/" + key)
-        if storage.name == "BFloat16Storage":
-            arr = _bf16_from_bits(np.frombuffer(raw, dtype=np.uint16, count=numel))
-        else:
-            arr = np.frombuffer(raw, dtype=_STORAGE_TYPES[storage.name], count=numel)
+        arr = _storage_array(raw, dtype, int(numel))
         self.cache[key] = arr
         return arr
 
 
-# persistent_load 需要同时拿到 storage 类与 key、numel，所以把「解析 storage」拆成
-# 一个显式的两步：先把 pid 原样交给这里，再由它决定用哪个缓存。
-
-
-def _resolve_storage(loader: _Loader, pid: tuple) -> np.ndarray:
+def _resolve_storage(loader: _Loader, pid: tuple) -> xt.Array:
     """把 ``('storage', type, key, numel)`` 解析成数组。
 
     Args:
@@ -159,13 +167,12 @@ def _resolve_storage(loader: _Loader, pid: tuple) -> np.ndarray:
         pid: persistent id。
 
     Returns:
-        numpy 数组。
+        一维数组。
     """
-    if len(pid) == 4:
-        _kind, storage, key, numel = pid
+    if len(pid) >= 4:
+        storage, key, numel = pid[1], pid[2], pid[3]
     else:
-        _kind, storage, key = pid[0], pid[1], pid[2]
-        numel = pid[3] if len(pid) > 3 else 0
+        storage, key, numel = pid[1], pid[2], 0
     return loader._storage(storage, str(key), int(numel))       # noqa: SLF001
 
 
@@ -175,32 +182,30 @@ def _rebuild_tensor_v2(storage: Any, storage_offset: int, size: Any, stride: Any
     """``_rebuild_tensor_v2`` 的替身：按 offset + size + stride 取出视图并拷贝。
 
     Args:
-        storage: 已被 :func:`_resolve_storage` 换过的 numpy 数组，或 pid tuple。
+        storage: 已被 :func:`_resolve_storage` 换过的一维数组。
         storage_offset: 元素偏移。
         size: 形状。
-        stride: 元素步长。
+        stride: **元素**步长。
         requires_grad: 忽略。
         backward_hooks: 忽略。
         metadata: 忽略。
 
     Returns:
         :class:`cxrt.tt.Tensor`。
+
+    Raises:
+        pickle.UnpicklingError: storage 没有被事先解析成数组。
     """
-    arr = storage
-    if isinstance(arr, np.ndarray):
-        itemsize = arr.dtype.itemsize
-        base = arr[int(storage_offset):]
-        shape = tuple(int(v) for v in size)
-        strides = tuple(int(v) * itemsize for v in stride)
-        view = np.lib.stride_tricks.as_strided(base, shape=shape, strides=strides,
-                                              writeable=False)
-        out = np.array(view, copy=True)
-        return from_numpy(out)
-    raise pickle.UnpicklingError("storage was not resolved before rebuild")
+    if not isinstance(storage, xt.Array):
+        raise pickle.UnpicklingError("storage was not resolved before rebuild")
+    shape = tuple(int(v) for v in size)
+    view = xt.Array(storage.storage, shape, tuple(int(v) for v in stride), storage.dtype,
+                    int(storage_offset) * storage.dtype.itemsize)
+    return Tensor(view.contiguous_copy())
 
 
 def _rebuild_parameter(data: Any, requires_grad: bool = True, backward_hooks: Any = None,
-                      state: Any = None) -> Tensor:
+                       state: Any = None) -> Tensor:
     """``_rebuild_parameter`` 的替身：本项目没有梯度，按普通张量给出。
 
     Args:
@@ -212,15 +217,12 @@ def _rebuild_parameter(data: Any, requires_grad: bool = True, backward_hooks: An
     Returns:
         :class:`cxrt.tt.Tensor`。
     """
+    del requires_grad, backward_hooks, state
     return data
 
 
 class _StoreLoader(_Loader):
-    """:class:`_Loader` 的收尾版：persistent id 直接解析成数组。
-
-    之所以在子类里覆盖：``persistent_load`` 拿不到 ``self`` 之外的上下文，而
-    ``_rebuild_tensor_v2`` 需要的是真实数组，所以两条路都在这里接上。
-    """
+    """:class:`_Loader` 的收尾版：persistent id 直接解析成数组。"""
 
     def persistent_load(self, pid: Any) -> Any:
         """返回 ``('storage', ...)`` 解析后的数组。
@@ -229,7 +231,10 @@ class _StoreLoader(_Loader):
             pid: persistent id。
 
         Returns:
-            numpy 数组。
+            一维数组。
+
+        Raises:
+            pickle.UnpicklingError: 不是存储引用。
         """
         if not (isinstance(pid, tuple) and pid and pid[0] == "storage"):
             raise pickle.UnpicklingError(f"unsupported persistent id {pid!r}")
@@ -244,6 +249,9 @@ def _find_prefix(archive: zipfile.ZipFile) -> str:
 
     Returns:
         前缀，形如 ``"archive/"`` 或 ``""``。
+
+    Raises:
+        ValueError: zip 里没有 ``data.pkl``。
     """
     for name in archive.namelist():
         if name.endswith("data.pkl"):
@@ -290,20 +298,24 @@ def load(path: Any) -> Any:
 
 
 def save(obj: Any, path: Any) -> None:
-    """写我们自己的存档（``.npz``），不追求 torch 兼容。
+    """写我们自己的存档（safetensors），不追求 torch 兼容。
 
     Args:
         obj: ``dict[str, Tensor]`` 或 ``Tensor``。
         path: 目标路径。
+
+    Raises:
+        ValueError: 载荷不是字典也不是张量。
     """
-    fp = Path(path)
-    payload: dict[str, np.ndarray] = {}
+    from cxrt import safetensors as _st
+
     if isinstance(obj, dict):
-        for key, value in obj.items():
-            payload[key] = value.data if isinstance(value, Tensor) else np.asarray(value)
+        tensors = {k: v for k, v in obj.items() if isinstance(v, Tensor)}
+    elif isinstance(obj, Tensor):
+        tensors = {"value": obj}
     else:
-        payload["value"] = obj.data if isinstance(obj, Tensor) else np.asarray(obj)
-    np.savez(fp, **payload)
+        raise ValueError(f"unsupported payload {type(obj)}")
+    _st.save(Path(path).with_suffix(".safetensors"), tensors)
 
 
 def state_dict_of(path: Any) -> dict[str, Tensor]:
@@ -314,6 +326,9 @@ def state_dict_of(path: Any) -> dict[str, Tensor]:
 
     Returns:
         ``{"layer.weight": Tensor}``。
+
+    Raises:
+        ValueError: 载荷既不是字典也不是张量。
     """
     raw = load(path)
     if isinstance(raw, dict):

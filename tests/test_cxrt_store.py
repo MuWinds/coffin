@@ -166,9 +166,9 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(w.shape, (2, 2))
         want = np.array([[self._data[0], self._data[1]],
                          [self._data[4], self._data[5]]], dtype=np.float32)
-        self.assertTrue(np.array_equal(w.data, want))
+        self.assertTrue(np.array_equal(w.numpy(), want))
         b = obj["b"]
-        self.assertTrue(np.array_equal(b.data, self._data[5:8]))
+        self.assertTrue(np.array_equal(b.numpy(), self._data[5:8]))
 
     def test_reads_bf16_storage(self) -> None:
         """bf16 存储是 uint16，要按 7 位尾数还原，而不是当 uint16 直接给。"""
@@ -195,12 +195,12 @@ class StoreTests(unittest.TestCase):
             self.store.load(path)
 
     def test_roundtrip_own_format(self) -> None:
-        """自有 ``save`` / ``load`` 走 npz，能来回。"""
+        """自有 ``save`` 落的是 safetensors，``load`` 能原样读回。"""
         from cxrt import tt
 
-        path = Path(self._tmp.name) / "mine.npz"
+        path = Path(self._tmp.name) / "mine.bin"
         self.store.save({"w": tt.ones(2, 2)}, path)
-        back = np.load(path)["w"]
+        back = self.store.load(path.with_suffix(".safetensors"))["w"]
         self.assertEqual(back.tolist(), [[1.0, 1.0], [1.0, 1.0]])
 
 

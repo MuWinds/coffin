@@ -56,9 +56,9 @@ class SafetensorsTests(unittest.TestCase):
                            ("q", "I8", (4,), q.tobytes())])
         table = safetensors.load(self.path)
         self.assertEqual(table["w"].shape, (2, 3))
-        self.assertTrue(np.array_equal(table["w"].data, w))
+        self.assertTrue(np.array_equal(table["w"].numpy(), w))
         self.assertEqual(table["q"].dtype.name, "int8")
-        self.assertTrue(np.array_equal(table["q"].data, q))
+        self.assertTrue(np.array_equal(table["q"].numpy(), q))
 
     def test_bf16_restored_to_fp32(self) -> None:
         """bf16 存的是 uint16，读出来要是 1.0 / 2.0 / -1.0，而不是三个整数。"""
@@ -79,8 +79,8 @@ class SafetensorsTests(unittest.TestCase):
         _write(self.path, [("a", "F32", (2, 4), a.tobytes()),
                            ("b", "F32", (1, 2), b.tobytes())])
         table = safetensors.load(self.path)
-        self.assertTrue(np.array_equal(table["a"].data, a))
-        self.assertTrue(np.array_equal(table["b"].data, b))
+        self.assertTrue(np.array_equal(table["a"].numpy(), a))
+        self.assertTrue(np.array_equal(table["b"].numpy(), b))
 
     def test_store_dispatch_by_extension(self) -> None:
         """``cxrt.store.load`` 见到 ``.safetensors`` 就转给这个模块。"""

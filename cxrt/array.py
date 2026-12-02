@@ -21,12 +21,17 @@ Constraints:
 
 from __future__ import annotations
 
-import numpy as np
+import math
 
 from cxrt.driver import Cudart
 from cxrt.dtypes import BF16, BY_CODE, DType, bf16_bits, from_numpy
 from cxrt.errors import RtError, ShapeError
 from cxrt.memory import Allocator, BorrowedBuffer, Buffer, HostBuffer
+
+
+def _prod(shape: tuple[int, ...]) -> int:
+    """元素总数；``math.prod`` 的本地写法，避免为一个乘法 import numpy。"""
+    return math.prod(shape) if shape else 1
 
 
 def _dense_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -132,6 +137,8 @@ class Array:
             ShapeError: ``dtype`` 与内容无法无损对应（例如 fp64 没有设备侧对应）。
             RtError: 显存不足。
         """
+        import numpy as np
+
         source = np.ascontiguousarray(values)
         if dtype is None:
             dtype = _dtype_of_host(source)
@@ -255,7 +262,7 @@ class Array:
         """
         if not self.contiguous:
             raise ShapeError(f"view needs a contiguous array, got {self.describe()}")
-        if int(np.prod(shape)) != self.numel:
+        if int(_prod(tuple(shape))) != self.numel:
             raise ShapeError(f"view{shape} does not fit {self.describe()}")
         return Array(self._rt, self._buf, tuple(int(s) for s in shape),
                      _dense_strides(shape), self.dtype, self.offset)
@@ -369,6 +376,8 @@ class Array:
             ShapeError: 元素数不匹配。
             RtError: 拷贝失败。
         """
+        import numpy as np
+
         source = np.ascontiguousarray(values)
         if source.size != self.numel:
             raise ShapeError(f"copy_from: host has {source.size} elements, "
@@ -398,6 +407,8 @@ class Array:
         """
         if not self.contiguous:
             raise ShapeError(f"to_numpy needs a contiguous array, got {self.describe()}")
+        import numpy as np
+
         staging = HostBuffer(self._rt, self.numel * self.dtype.itemsize)
         try:
             self._rt.copy_d2h(staging.ptr, self.ptr, self.numel * self.dtype.itemsize, stream)
