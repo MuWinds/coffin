@@ -40,6 +40,38 @@ from models.mossimage.rt import Eng, Shards
 CFG_BATCH_MAX_ROWS = 4300
 
 
+def _pad8(n: int) -> int:
+    """向上取到 8 的倍数。
+
+    Args:
+        n: 行数。
+
+    Returns:
+        不小于 ``n`` 的最小 8 的倍数。
+    """
+    return -(-n // 8) * 8
+
+
+def _pad_rows(table: np.ndarray, rows: int) -> np.ndarray:
+    """把表补到 ``rows`` 行，多出来的行填 0。
+
+    补出来的行只给 GEMM 凑 M 用（cublas 在奇数 M 上会掉到 2 TFLOP/s），注意力按
+    ``spans`` 只看真实行，所以这些行里的 0 永远不参与任何归约。
+
+    Args:
+        table: ``[n, hd]`` 的表。
+        rows: 目标行数，不小于 ``n``。
+
+    Returns:
+        ``[rows, hd]``。
+    """
+    if table.shape[0] == rows:
+        return table
+    out = np.zeros((rows, table.shape[1]), dtype=table.dtype)
+    out[:table.shape[0]] = table
+    return out
+
+
 class Dit:
     """MOSS-Image 的 DiT。
 
@@ -244,13 +276,15 @@ class Dit:
             text: 文本 token 数。
 
         Returns:
-            ``(cos, sin)``，各 ``[height*width + text, hd]`` 的设备 fp32。
+            ``(cos, sin)``，各 ``[pad8(height*width + text), hd]`` 的设备 fp32。
         """
         key = (height, width, text)
         hit = self._rope_cache.get(key)
         if hit is None:
             cos, sin = self._rope(height, width, text)
-            hit = (self.eng.to_dev(cos, F32), self.eng.to_dev(sin, F32))
+            rows = _pad8(len(cos))
+            hit = (self.eng.to_dev(_pad_rows(cos, rows), F32),
+                   self.eng.to_dev(_pad_rows(sin, rows), F32))
             self._rope_cache[key] = hit
         return hit
 
@@ -282,7 +316,8 @@ class Dit:
         cos_d, sin_d = self._rope_tables(h, wd, sx)
         text = self._text_refine(ctx, sx, hw, cos_d, sin_d)
 
-        x = eng.zeros((s, self.dim), BF16)
+        rows = _pad8(s)
+        x = eng.zeros((rows, self.dim), BF16)
         eng.moss.cast(xv, BF16, out=x.rows(0, hw))
         eng.moss.cast(text, BF16, out=x.rows(hw, s))
         if verbose:
@@ -294,7 +329,7 @@ class Dit:
             if i in skip:
                 continue
             t1 = time.time()
-            self._block(L, x, mod, s, cos_d, sin_d, ((0, s),))
+            self._block(L, x, mod, rows, cos_d, sin_d, ((0, s),))
             if verbose:
                 print(f'  [dit] L{i:02d} {1000 * (time.time() - t1):.1f} ms', flush=True)
 
@@ -315,15 +350,18 @@ class Dit:
             sx_n: 负向条件的文本 token 数。
 
         Returns:
-            ``(cos, sin)``，各 ``[height*width + sx_c + height*width + sx_n, hd]`` fp32。
+            ``(cos, sin)``，各 ``[pad8(两支拼起来的行数), hd]`` fp32。
         """
         key = (height, width, sx_c, sx_n)
         hit = self._cfg_rope_cache.get(key)
         if hit is None:
             cos_c, sin_c = self._rope(height, width, sx_c)
             cos_n, sin_n = self._rope(height, width, sx_n)
-            hit = (self.eng.to_dev(np.concatenate((cos_c, cos_n), 0), F32),
-                   self.eng.to_dev(np.concatenate((sin_c, sin_n), 0), F32))
+            cos = np.concatenate((cos_c, cos_n), 0)
+            sin = np.concatenate((sin_c, sin_n), 0)
+            rows = _pad8(len(cos))
+            hit = (self.eng.to_dev(_pad_rows(cos, rows), F32),
+                   self.eng.to_dev(_pad_rows(sin, rows), F32))
             self._cfg_rope_cache[key] = hit
         return hit
 
@@ -368,7 +406,8 @@ class Dit:
         text_c = self._text_refine(ctx, sx_c, hw, cos_c, sin_c)
         text_n = self._text_refine(nctx, sx_n, hw, cos_n, sin_n)
 
-        x = eng.zeros((total, self.dim), BF16)
+        rows = _pad8(total)
+        x = eng.zeros((rows, self.dim), BF16)
         eng.moss.cast(xv, BF16, out=x.rows(0, hw))
         eng.moss.cast(text_c, BF16, out=x.rows(hw, s_c))
         eng.moss.cast(xv, BF16, out=x.rows(s_c, s_c + hw))
@@ -381,10 +420,12 @@ class Dit:
         for i, L in enumerate(self.W['layers']):
             t1 = time.time()
             if i in skip:
+                # 跳过的这一层只算 cond：行数给 s_c（不补齐），否则 xs 会把 uncond 的头几行
+                # 一起卷进残差里写坏。补行的 7 次 cast 就留在这一层。
                 self._block(L, x, mod, s_c, cos_d.rows(0, s_c), sin_d.rows(0, s_c),
                             ((0, s_c),))
             else:
-                self._block(L, x, mod, total, cos_d, sin_d, ((0, s_c), (s_c, total)))
+                self._block(L, x, mod, rows, cos_d, sin_d, ((0, s_c), (s_c, total)))
             if verbose:
                 print(f'  [dit] L{i:02d} {1000 * (time.time() - t1):.1f} ms', flush=True)
 
@@ -494,10 +535,12 @@ class Dit:
             L: 块权重。
             x: 残差流，只动前 ``rows`` 行（就地）。
             mod: 6 组调制。
-            rows: 这一层要算多少行。
+            rows: 这一层的 GEMM 与逐元素算子算多少行。调用方给的是补到 8 的倍数的行数
+                （cublas 在奇数 M 上会掉到 2 TFLOP/s），补出来的尾行是 0、只参与
+                GEMM，不进注意力。
             cos/sin: 前 ``rows`` 行的 RoPE 表。
-            spans: 注意力分段，每段是一次独立的联合自注意力。单支时是 ``((0, rows),)``；
-                CFG 批融合时两支各占一段，因为联合注意力不能跨支。
+            spans: 注意力分段，每段是一次独立的联合自注意力，落在真实行之内。单支时是
+                ``((0, s),)``；CFG 批融合时两支各占一段，因为联合注意力不能跨支。
 
         Raises:
             RuntimeError: flash attention 拒绝这个形状（head dim 不是 128）。
@@ -530,7 +573,7 @@ class Dit:
         hid = eng.gemm(y, L['ffn_hid'])
         gate = eng.gemm(y, L['ffn_gate'])
         a = eng.moss.situ(hid, gate)
-        y = eng.gemm(a, L['ffn_down'])
+        y = eng.gemm_wide(a, L['ffn_down'])
         eng.moss.res(xs, y, gate_f)
 
 

@@ -277,6 +277,27 @@ class Eng:
         res = self.gemm_ops.bf16_nk(xp, w, None, out_code=code)
         return res.rows(0, m)
 
+    def gemm_wide(self, x: Array, w: Array, *, f32_from: int = 3500) -> Array:
+        """``out = x @ w^T``，给 K 特别宽的那一档（DiT 的 ``ffn_down``：K=8192）。
+
+        库的 TN 路径在这个形状上掉速，而**换成 fp32 目的地反而更快**：M=4124 上
+        ``[4124,8192]x[3072,8192]`` 出 bf16 要 10.80 ms（19.2 TFLOP/s），出 fp32 只要
+        8.81 ms（23.6 TFLOP/s），再加一次窄化。M 小的时候反过来——M=1052 上出 bf16
+        1.70 ms、出 fp32 2.25 ms——所以按 M 卡一刀，阈值取在实测的两个点（2104 与 4124）
+        中间。
+
+        Args:
+            x: ``[M, K]`` bf16。
+            w: ``[N, K]`` bf16。
+            f32_from: M 不小于它就走 fp32 目的地。
+
+        Returns:
+            ``[M, N]`` bf16。
+        """
+        if int(x.shape[0]) < f32_from:
+            return self.gemm(x, w)
+        return self.moss.cast(self.gemm(x, w, f32_out=True), BF16)
+
     def gemm_f32(self, x: Array, w: Array, out: Array | None = None) -> Array:
         """``out = x @ w^T``（fp32）。VAE 全走这一条，补行规则同 :meth:`gemm`。"""
         if out is not None:
