@@ -348,6 +348,97 @@ class GemmOps:
                             ldc=n, compute=_compute_code("32f"), transa=OP_T, transb=OP_N)
         return out
 
+    def bf16_nk_split(self, x: T.TensorLike, wtn: T.TensorLike, out: T.TensorLike | None = None,
+                      parts: int = 2, stream: int | None = None) -> T.TensorLike:
+        """把 K 拆成 ``parts`` 段各自 GEMM，累加进同一个 fp32 目的地。
+
+        库的 TN 路径在 K=8192 上只有 20.1 TFLOP/s（M=4124，DiT 的 ``ffn_down`` 就是
+        这个形状），而同样 M 下 K=3072 是 38.9。拆 K 不需要拷贝任何一边：``lda`` /
+        ``ldb`` 保持整块 K 的行距，``k`` 取 ``K / parts``，第一段 ``beta=0``、其余
+        ``beta=1``。目的地必须是 fp32——两段各自舍入成 bf16 再相加，误差会翻倍。
+
+        Args:
+            x: ``[M, K]`` bf16 激活，稠密。
+            wtn: ``[N, K]`` bf16 权重，nk 原缓冲。
+            out: ``[M, N]`` fp32 累加器；``None`` 时分配。
+            parts: 拆几段；``K % parts`` 必须为 0。
+            stream: 流句柄。
+
+        Returns:
+            ``out``（fp32）。
+
+        Raises:
+            ShapeError: 维度、dtype、连续性不符，或 ``K`` 不能被 ``parts`` 整除。
+        """
+        m, k, n = self._operands(x, wtn, T.BF16C, "bf16")
+        if parts < 1 or k % parts:
+            raise ShapeError(f"K={k} cannot be split into {parts} parts")
+        if out is None:
+            out = T.new_empty(x, (m, n), T.F32)
+        self._check_out(out, (m, n), T.F32, "out")
+        if m == 0 or n == 0:
+            return out
+        kk = k // parts
+        self.cublas.set_stream(stream)
+        for i in range(parts):
+            self.cublas.gemm_ex(m=n, n=m, k=kk,
+                                alpha=ctypes.byref(self._one_f),
+                                beta=ctypes.byref(self._zero_f if i == 0 else self._one_f),
+                                a=T.ptr_of(wtn) + i * kk * 2, a_type=CUDA_R_16BF, lda=k,
+                                b=T.ptr_of(x) + i * kk * 2, b_type=CUDA_R_16BF, ldb=k,
+                                c=T.ptr_of(out), c_type=CUDA_R_32F, ldc=n,
+                                compute=_compute_code("32f"), transa=OP_T, transb=OP_N)
+        return out
+
+    def bf16_nk_part(self, x: T.TensorLike, wtn: T.TensorLike, out: T.TensorLike | None = None,
+                     *, index: int = 0, parts: int = 2,
+                     stream: int | None = None) -> T.TensorLike:
+        """算 :meth:`bf16_nk` 的第 ``index`` 段（K 维拆成 ``parts`` 段），``beta=0``。
+
+        与 :meth:`bf16_nk_split` 的差别是每段各写各的目的地。fp32 累加（``beta=1``）在这
+        张卡上会把整段拖慢：M=4124 上两段 K=4096 累加是 9.37 ms，而两段各写各的只要
+        6.0 ms——多出来的 3.3 ms 全在 ``beta=1`` 那条路径上。所以分段结果由调用方用逐元素
+        加法合起来（``moss.res`` 就能做）。
+
+        Args:
+            x: ``[M, K]`` bf16 激活，稠密。
+            wtn: ``[N, K]`` bf16 权重，nk 原缓冲。
+            out: ``[M, N]`` 目的地，bf16 或 fp32；``None`` 时按 ``x`` 的 dtype 分配。
+            index: 第几段，从 0 起。
+            parts: 拆几段；``K % parts`` 必须为 0。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+
+        Raises:
+            ShapeError: 维度、dtype、连续性不符，``K`` 不能被 ``parts`` 整除，或
+                ``index`` 越界。
+        """
+        m, k, n = self._operands(x, wtn, T.BF16C, "bf16")
+        if parts < 1 or k % parts:
+            raise ShapeError(f"K={k} cannot be split into {parts} parts")
+        if not 0 <= index < parts:
+            raise ShapeError(f"part index {index} out of range for {parts} parts")
+        if out is None:
+            out = T.new_empty(x, (m, n), T.BF16C)
+        code = T.code_of(out)
+        if code not in (T.BF16C, T.F32):
+            raise ShapeError(f"out must be bf16 or fp32, got {BY_CODE[code].name}")
+        self._check_out(out, (m, n), code, "out")
+        if m == 0 or n == 0:
+            return out
+        kk = k // parts
+        self.cublas.set_stream(stream)
+        self.cublas.gemm_ex(m=n, n=m, k=kk,
+                            alpha=ctypes.byref(self._one_f), beta=ctypes.byref(self._zero_f),
+                            a=T.ptr_of(wtn) + index * kk * 2, a_type=CUDA_R_16BF, lda=k,
+                            b=T.ptr_of(x) + index * kk * 2, b_type=CUDA_R_16BF, ldb=k,
+                            c=T.ptr_of(out),
+                            c_type=CUDA_R_16BF if code == T.BF16C else CUDA_R_32F,
+                            ldc=n, compute=_compute_code("32f"), transa=OP_T, transb=OP_N)
+        return out
+
     def f32_nk(self, x: T.TensorLike, wtn: T.TensorLike, out: T.TensorLike | None = None,
                stream: int | None = None) -> T.TensorLike:
         """``out[m, n] = sum_k x[m, k] * wtn[n, k]``，fp32 入出。
