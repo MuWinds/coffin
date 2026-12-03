@@ -145,6 +145,103 @@ def sec_gemm(eng, cfg: dict, rows: tuple[int, ...]) -> None:
         eng.trim()
 
 
+def sec_gemm_k(eng, cfg: dict, rows: tuple[int, ...]) -> None:
+    """``ffn_down``（K=8192）在各个 K 上的吞吐，以及拆 K 累加的实测。
+
+    库在大 K 上掉速：M=4124 时 K=8192 只有 20.1 TFLOP/s，K=3072 是 38.9。拆 K 不用拷
+    贝任何一边（``lda`` / ``ldb`` 保持整块 K 的行距），所以这里把「单次 K=8192」「拆两段
+    累加进 fp32 再窄化」「拆四段」都量一遍，拆不拆由数字定。
+
+    Args:
+        eng: 算子面。
+        cfg: DiT 配置。
+        rows: 要扫的 M。
+    """
+    from cxrt import BF16, F32
+
+    d = int(cfg['dim'])
+    for m in rows:
+        for k in (2048, 3072, 4096, 6144, 8192):
+            x = eng.zeros((m, k), BF16)
+            w = eng.zeros((d, k), BF16)
+            out = eng.zeros((m, d), BF16)
+            sec = _timeit(eng, lambda: eng.gemm(x, w, out=out))
+            print(f'[gemmk] M={m:5d} K={k:5d} single bf16-out {sec * 1e3:8.3f} ms '
+                  f'{2.0 * m * d * k / sec / 1e12:6.2f} TFLOP/s', flush=True)
+            del x, w, out
+        x = eng.zeros((m, 8192), BF16)
+        w = eng.zeros((d, 8192), BF16)
+        acc = eng.zeros((m, d), F32)
+        out = eng.zeros((m, d), BF16)
+        for parts in (2, 4):
+            def split(parts: int = parts) -> None:
+                eng.gemm_ops.bf16_nk_split(x, w, acc, parts=parts)
+                eng.moss.cast(acc, BF16, out=out)
+
+            sec = _timeit(eng, split)
+            print(f'[gemmk] M={m:5d} K= 8192 split{parts}+cast    {sec * 1e3:8.3f} ms '
+                  f'{2.0 * m * d * 8192 / sec / 1e12:6.2f} TFLOP/s', flush=True)
+        # 每段各写各的目的地，再逐元素相加：fp32 累加那条路（beta=1）在这张卡上慢，
+        # 所以把「相加」交给 moss.res，两种精度各量一遍。
+        sec = _timeit(eng, lambda: eng.gemm(x, w, out=acc, f32_out=True))
+        print(f'[gemmk] M={m:5d} K= 8192 single f32-out  {sec * 1e3:8.3f} ms '
+              f'{2.0 * m * d * 8192 / sec / 1e12:6.2f} TFLOP/s', flush=True)
+        p0 = eng.zeros((m, d), F32)
+        p1 = eng.zeros((m, d), F32)
+
+        def parts_f32() -> None:
+            eng.gemm_ops.bf16_nk_part(x, w, p0, index=0, parts=2)
+            eng.gemm_ops.bf16_nk_part(x, w, p1, index=1, parts=2)
+            eng.moss.res(p0, p1)
+            eng.moss.cast(p0, BF16, out=out)
+
+        sec = _timeit(eng, parts_f32)
+        print(f'[gemmk] M={m:5d} K= 8192 2xf32+res+cast {sec * 1e3:8.3f} ms '
+              f'{2.0 * m * d * 8192 / sec / 1e12:6.2f} TFLOP/s', flush=True)
+        del p0, p1
+        b0 = eng.zeros((m, d), BF16)
+        b1 = eng.zeros((m, d), BF16)
+
+        def parts_bf16() -> None:
+            eng.gemm_ops.bf16_nk_part(x, w, b0, index=0, parts=2)
+            eng.gemm_ops.bf16_nk_part(x, w, b1, index=1, parts=2)
+            eng.moss.res(b0, b1)
+
+        sec = _timeit(eng, parts_bf16)
+        print(f'[gemmk] M={m:5d} K= 8192 2xbf16+res      {sec * 1e3:8.3f} ms '
+              f'{2.0 * m * d * 8192 / sec / 1e12:6.2f} TFLOP/s', flush=True)
+        del x, w, acc, out, b0, b1
+        eng.trim()
+
+
+def sec_gemm_i8(eng, cfg: dict, rows: tuple[int, ...]) -> None:
+    """DiT 的三种投影形状上 int8 的吞吐。
+
+    §8.8.6 那条「int8 在这条链路上最多与 bf16 打平」的依据是库的 int8 上限 39.5 TOPS；
+    这里把它放到 DiT 的真实形状上量一遍，让那条结论从推出来的变成测出来的。
+
+    Args:
+        eng: 算子面。
+        cfg: DiT 配置。
+        rows: 要扫的 M（int8 要求 4 的倍数）。
+    """
+    from cxrt import I8, I32
+
+    d, f = int(cfg['dim']), int(cfg['ffn_dim'])
+    shapes = (('proj', d, d), ('up', f, d), ('down', d, f))
+    rng = np.random.default_rng(7)
+    for m in rows:
+        for tag, n, k in shapes:
+            x = eng.to_dev(rng.integers(-8, 8, size=(m, k), dtype=np.int8), I8)
+            w = eng.to_dev(rng.integers(-8, 8, size=(n, k), dtype=np.int8), I8)
+            out = eng.empty((m, n), I32)
+            sec = _timeit(eng, lambda: eng.gemm_ops.i8_nk(x, w, out), iters=10)
+            print(f'[gemmi8] M={m:5d} {tag:5s} [{m},{k}]x[{n},{k}] '
+                  f'{sec * 1e3:8.3f} ms {2.0 * m * n * k / sec / 1e12:6.2f} TOPS', flush=True)
+            del x, w, out
+        eng.trim()
+
+
 def sec_attn(eng, cfg: dict, rows: tuple[int, ...]) -> None:
     """flash attention 在各个序列长度上的耗时。
 
@@ -424,6 +521,104 @@ def _report(tag: str, ref: np.ndarray, got: np.ndarray) -> None:
           f'ref_absmax={scale:.3e} ref_std={float(a.std()):.3e}', flush=True)
 
 
+def sec_digest(eng, model: Path) -> None:
+    """固定输入下 DiT / VAE 输出的摘要，给「改动前后是否逐位相同」当判据。
+
+    基线树与工作树在同一个作业里各跑一遍，两边的 sha 必须一致：补行只该动那些永远
+    不读的尾行，真实行的数值得逐位不变。数值对拍（:func:`sec_verify`）比的是同一棵树
+    里的新旧两条路径，比不出「这次改动有没有动到结果」。
+
+    Args:
+        eng: 算子面。
+        model: checkpoint 根目录。
+    """
+    import hashlib
+
+    from cxrt import BF16
+    from models.mossimage.dit import Dit
+    from models.mossimage.vae import Vae
+
+    def line(tag: str, arr: np.ndarray) -> None:
+        a = np.ascontiguousarray(arr, dtype=np.float32)
+        print(f'[digest] {tag:15s} sum={float(a.sum()):14.6f} absmax={float(np.abs(a).max()):9.6f} '
+              f'std={float(a.std()):9.6f} sha={hashlib.sha1(a.tobytes()).hexdigest()[:16]}',
+              flush=True)
+
+    rng = np.random.default_rng(11)
+    dit = Dit(eng, model / 'transformer', verbose=False)
+    latent = rng.standard_normal((1, 128, 32, 32), dtype=np.float32)
+    ctx = eng.to_dev(rng.standard_normal((35, 4096), dtype=np.float32), BF16)
+    nctx = eng.to_dev(rng.standard_normal((28, 4096), dtype=np.float32), BF16)
+    line('dit cond', dit.forward(latent, 0.5, ctx))
+    line('dit uncond', dit.forward(latent, 0.5, nctx, skip_layers=(22,)))
+    both = dit.forward_cfg(latent, 0.5, ctx, nctx, skip_layers=(22,))
+    line('dit cfg cond', both[0])
+    line('dit cfg uncond', both[1])
+    # 1024² 那一档单支也要摘一个：ffn_down 的 fp32 目的地只在 M >= 3500 时才走，
+    # 512² 的摘要照不到那条路。
+    big = rng.standard_normal((1, 128, 64, 64), dtype=np.float32)
+    line('dit cond 1024', dit.forward(big, 0.5, ctx))
+    del big
+    del dit, ctx, nctx
+    gc.collect()
+    eng.trim()
+
+    vae = Vae(eng, model / 'vae', verbose=False)
+    line('vae 512', vae.decode(vae.unpatch(vae.denorm(latent))))
+    del vae
+    gc.collect()
+    eng.trim()
+
+
+def sec_solver(eng, model: Path, size: int = 512) -> None:
+    """采样器对照：Euler 与二阶多步的各个步数，量它们与 56 步参考的差距。
+
+    步数是采样时间里最大的一根杠杆（28 步 → 14 步等于采样直接快一倍），但步数不能白减。
+    这里用「二阶多步 56 步」当参考——它比 Euler 28 更接近真解——量每个配置的 latent /
+    图像 cos 与 PSNR，并把 PNG 存下来给人眼看。
+
+    Args:
+        eng: 算子面。
+        model: checkpoint 根目录。
+        size: 图像边长。
+    """
+    from PIL import Image
+
+    from models.mossimage.pipeline import Pipeline
+
+    def cos(a: np.ndarray, b: np.ndarray) -> float:
+        x = a.astype(np.float64).ravel()
+        y = b.astype(np.float64).ravel()
+        return float(x @ y / (np.linalg.norm(x) * np.linalg.norm(y) + 1e-12))
+
+    pipe = Pipeline(eng, model, keep=('text', 'dit', 'vae'), verbose=False)
+    ctx, nctx = pipe.encode('a photo of a corgi puppy on a sandy beach at sunset')
+    cases = (('euler', 28), ('euler', 14), ('multistep2', 10), ('multistep2', 12),
+             ('multistep2', 14), ('multistep2', 16), ('multistep2', 20),
+             ('multistep2', 28), ('multistep2', 56))
+    got: list[tuple[str, int, float, np.ndarray, np.ndarray]] = []
+    for solver, steps in cases:
+        t0 = time.perf_counter()
+        lat = pipe.sample(ctx, nctx, height=size, width=size, steps=steps, guidance=3.0,
+                          seed=7, keep_loaded=True, solver=solver)
+        sec = time.perf_counter() - t0
+        img = pipe.decode(lat, keep_loaded=True)
+        got.append((solver, steps, sec, lat, img))
+        print(f'[solver] {solver:11s} steps={steps:3d} sample {sec:6.2f}s '
+              f'latent_std={float(lat.std()):.4f}', flush=True)
+    ref_lat, ref_img = got[-1][3], got[-1][4]
+    for solver, steps, sec, lat, img in got:
+        mse = float(((img - ref_img) ** 2).mean())
+        psnr = float(10.0 * np.log10(4.0 / mse)) if mse > 0 else float('inf')
+        px = np.clip(img.transpose(1, 2, 0) * 127.5 + 127.5, 0, 255).astype(np.uint8)
+        name = f'solver_{solver}_{steps}.png'
+        Image.fromarray(px).save(name)
+        print(f'[solver] {solver:11s} steps={steps:3d} vs ms2-56: '
+              f'latent_cos={cos(lat, ref_lat):.6f} img_cos={cos(img, ref_img):.6f} '
+              f'psnr={psnr:6.2f} dB -> {name}', flush=True)
+    pipe.close()
+
+
 def sec_verify(eng, model: Path) -> None:
     """数值对拍：改过算术的两处各自与旧路径比一遍。
 
@@ -535,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--model', default=str(MODEL))
     ap.add_argument('--device', type=int, default=0)
-    ap.add_argument('--only', default='mem,gemm,attn,ops,load,dit,vae,verify,e2e')
+    ap.add_argument('--only', default='mem,gemm,gemmk,gemmi8,attn,ops,load,dit,vae,verify,e2e')
     ap.add_argument('--rows', default='1052,2104,4124,8248')
     ap.add_argument('--sizes', default='32,64')
     ap.add_argument('--img-sizes', default='512,1024')
@@ -566,12 +761,16 @@ def main(argv: list[str] | None = None) -> int:
     # 跟着丢——上一次就是 VAE 挂在 256x256 的转置上，端到端那一节整个没跑。
     sections = (
         ('gemm', lambda: sec_gemm(eng, cfg, rows)),
+        ('gemmk', lambda: sec_gemm_k(eng, cfg, rows)),
+        ('gemmi8', lambda: sec_gemm_i8(eng, cfg, rows)),
         ('attn', lambda: sec_attn(eng, cfg, rows)),
         ('ops', lambda: sec_ops(eng, cfg, rows[0])),
         ('load', lambda: sec_load(eng, model)),
         ('dit', lambda: sec_dit(eng, model, sizes, args.ctx_len)),
         ('vae', lambda: sec_vae(eng, model, img)),
         ('verify', lambda: sec_verify(eng, model)),
+        ('digest', lambda: sec_digest(eng, model)),
+        ('solver', lambda: sec_solver(eng, model)),
         ('e2e', lambda: sec_e2e(eng, model, img, args.steps,
                                 keep=('text', 'dit', 'vae') if args.keep == 'all' else (),
                                 rounds=args.rounds)),
