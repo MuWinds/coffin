@@ -230,25 +230,29 @@ extern "C" __global__ __launch_bounds__(kThreads) void fa_bf16_fwd(
 
         CX_FA_LOAD(kb0 + CX_FA_BN)  // 下一块：先把 load 发出去，等本块算完再落
 
+        // key 组放在最内层：四个组各持一份累加器，相邻两次 mma 写的是不同寄存器。
+        // 原来是「同一个累加器连着 8 次 mma」，那条依赖链的延迟藏不住（实测整核只有
+        // 11.75 TFLOP/s，而同一张卡的 cublas 是 39）。按累加器看求和顺序没变（kb 外、
+        // call 内），所以结果逐位相同。
 #pragma unroll
-        for (int t = 0; t < CX_FA_BN / 16; ++t) {
-            int key = 16 * t + c;
+        for (int kb = 0; kb < 4; ++kb) {
 #pragma unroll
-            for (int kb = 0; kb < 4; ++kb) {
-                f32v4 a0 = {sc[t][0], sc[t][1], sc[t][2], sc[t][3]};
+            for (int call = 0; call < 2; ++call) {
+                bf4 av = *(bf4*)(&qf[kb][call * 4]);
 #pragma unroll
-                for (int call = 0; call < 2; ++call) {
-                    bf4 bv;
+                for (int t = 0; t < CX_FA_BN / 16; ++t) {
+                    int key = 16 * t + c;
                     int dim = kb * 32 + call * 16 + 2 * q;
+                    bf4 bv;
                     *(unsigned*)(&bv) = *(const unsigned*)(&sK[key][dim]);
                     *(unsigned*)((char*)&bv + 4) = *(const unsigned*)(&sK[key][dim + 8]);
-                    bf4 av = *(bf4*)(&qf[kb][call * 4]);
+                    f32v4 a0 = {sc[t][0], sc[t][1], sc[t][2], sc[t][3]};
                     a0 = __ivcorex_matrix_mad_f32x4_bf16x4(av, bv, a0);
+                    sc[t][0] = a0.x;
+                    sc[t][1] = a0.y;
+                    sc[t][2] = a0.z;
+                    sc[t][3] = a0.w;
                 }
-                sc[t][0] = a0.x;
-                sc[t][1] = a0.y;
-                sc[t][2] = a0.z;
-                sc[t][3] = a0.w;
             }
         }
         CX_FA_PHASE(1)
@@ -319,22 +323,25 @@ extern "C" __global__ __launch_bounds__(kThreads) void fa_bf16_fwd(
             *(unsigned*)(&pf[call][0]) = *(const unsigned*)(&sP[w][key][2 * q]);
             *(unsigned*)(&pf[call][2]) = *(const unsigned*)(&sP[w][key][2 * q + 8]);
         }
+        // 同上：call 放外层、dim 段放内层，八段各持一份累加器。按累加器看求和顺序
+        // （call 0..3）也没变。
 #pragma unroll
-        for (int ns = 0; ns < 8; ++ns) {
-            int dim = 16 * ns + c;
-            f32v4 o = {acc[ns][0], acc[ns][1], acc[ns][2], acc[ns][3]};
+        for (int call = 0; call < CX_FA_BN / 16; ++call) {
+            bf4 av = *(bf4*)&pf[call][0];
 #pragma unroll
-            for (int call = 0; call < CX_FA_BN / 16; ++call) {
-                bf4 bv;
+            for (int ns = 0; ns < 8; ++ns) {
+                int dim = 16 * ns + c;
                 int k2 = call * 16 + 2 * q;
+                bf4 bv;
                 *(unsigned*)(&bv) = *(const unsigned*)(&sV[dim][k2]);
                 *(unsigned*)((char*)&bv + 4) = *(const unsigned*)(&sV[dim][k2 + 8]);
-                o = __ivcorex_matrix_mad_f32x4_bf16x4(*(bf4*)&pf[call][0], bv, o);
+                f32v4 o = {acc[ns][0], acc[ns][1], acc[ns][2], acc[ns][3]};
+                o = __ivcorex_matrix_mad_f32x4_bf16x4(av, bv, o);
+                acc[ns][0] = o.x;
+                acc[ns][1] = o.y;
+                acc[ns][2] = o.z;
+                acc[ns][3] = o.w;
             }
-            acc[ns][0] = o.x;
-            acc[ns][1] = o.y;
-            acc[ns][2] = o.z;
-            acc[ns][3] = o.w;
         }
         CX_FA_PHASE(3)
 
