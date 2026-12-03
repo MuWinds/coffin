@@ -285,13 +285,13 @@ python3 tools/quant_disk.py      --checkpoint $HOME/models/Qwen3.5-4B --out $HOM
 
 ```sh
 python3 -m models.mossimage.run --prompt "a photo of a corgi puppy on a sandy beach at sunset" \
-    --out corgi.png                       # 512² / 28 步 / cfg 3.0
+    --out corgi.png                       # 512² / 20 步二阶多步 / cfg 3.0
 python3 -m models.mossimage.run --prompt "..." --height 1024 --width 1024 --out big.png
 ```
 
 模型默认指 `/data/home/2024240384035/coffin-work/models/MOSS-Image-SFT`（ModelScope
-`openmoss/MOSS-Image-SFT`），用 `--model` 改。512² 整进程约 31 s（采样 21.4 s、VAE
-0.7 s、装载 8.3 s），1024² 约 133 s。入口在开头和收尾各断言一次 `sys.modules` 里没有任何
+`openmoss/MOSS-Image-SFT`），用 `--model` 改。512² 整进程约 24 s（采样 14.5 s、VAE
+0.7 s、装载 8.3 s），1024² 约 97 s。入口在开头和收尾各断言一次 `sys.modules` 里没有任何
 `torch*`，所以这条路径的 torch-free 是运行时保证，不是靠 grep。数值验收、踩过的坑与
 步时细节见 `docs/COREX-NO-TORCH.md` §8。
 
@@ -306,9 +306,10 @@ curl -s localhost:18100/v1/images/generations -H 'content-type: application/json
 
 三块权重合计 24.4 GiB（文本塔 15139 MiB + DiT 9695 MiB + VAE 132 MiB），1024² 的
 激活峰值 28.1 GiB，32 GiB 的卡装得下，所以默认 `--keep auto` 落在三块常驻：一条请求
-只付采样的钱。512² 28 步一条 22.3 s（采样 21.4 s + VAE 0.7 s + 编码 0.2 s），1024²
-约 123 s；优化前是 41.8 s / 146.7 s（逐请求装卸，每条都要重付 15.5 s 的文本塔装载与
-7.4 s 的 DiT 装载）。一条请求里 `n` 张共用一次编码，DiT/VAE 也不重复装。
+只付采样的钱。采样默认是**二阶多步 20 步**（`--solver` / `--steps` 可改）：512² 一条
+15.2 s（采样 14.5 s + VAE 0.7 s + 编码 0.2 s），1024² 约 88 s；`quality=medium` 走 14 步
+是 10.9 s / 63 s，`quality=low` 走 12 步。优化前（Euler 28 步、逐请求装卸）是 41.8 s /
+146.7 s。一条请求里 `n` 张共用一次编码，DiT/VAE 也不重复装。
 `/v1/images/edits`、`variations` 不实现（没有图生图 encoder），`background=transparent`
 直接 400（VAE 没有 alpha 通道）。
 
