@@ -80,7 +80,7 @@ class TextTower:
         self.inter = int(cfg['intermediate_size'])
         self.kinds = list(cfg['layer_types'])
 
-        sh = Shards(path)
+        sh = eng.shards(path)
         t0 = time.time()
         self.embed = eng.to_dev(sh.raw('language_model.embed_tokens.weight'), BF16)
         self.final_gain = eng.to_dev(gain_of(sh.raw('language_model.norm.weight')), BF16)

@@ -151,11 +151,27 @@ class AllocatorTest(unittest.TestCase):
         self.assertEqual(self.rt.peak, 1024)
 
     def test_bucket_rounds_up_to_power_of_two(self) -> None:
-        """档位是 2 的幂，最小 256 B。"""
+        """1 MiB 以下的档位是 2 的幂，最小 256 B。"""
         a = Array.empty(self.rt, self.alloc, (3, 3), F32)      # 36 B
         self.assertEqual(a._buf.nbytes, 256)  # noqa: SLF001 - 断言内部档位
         b = Array.empty(self.rt, self.alloc, (300,), F32)      # 1200 B
         self.assertEqual(b._buf.nbytes, 2048)  # noqa: SLF001
+
+    def test_large_bucket_steps_by_two_mib(self) -> None:
+        """1 MiB 以上按 2 MiB 步长：18 MiB 的投影不再被抬到 32 MiB。"""
+        a = Array.empty(self.rt, self.alloc, (3072, 3072), BF16)     # 恰好 18 MiB
+        self.assertEqual(a._buf.nbytes, 18 << 20)  # noqa: SLF001 - 断言内部档位
+        b = Array.empty(self.rt, self.alloc, (8192, 3072), BF16)     # 恰好 48 MiB
+        self.assertEqual(b._buf.nbytes, 48 << 20)  # noqa: SLF001
+        c = Array.empty(self.rt, self.alloc, (3072, 3073), BF16)     # 18 MiB 多 6 KiB
+        self.assertEqual(c._buf.nbytes, 20 << 20)  # noqa: SLF001
+
+    def test_stats_report_rounding_waste(self) -> None:
+        """``stats`` 要把取整吃掉的显存算出来，否则三块常驻为什么装不下查不出来。"""
+        a = Array.empty(self.rt, self.alloc, (3072, 3073), BF16)     # 18 MiB 多 6 KiB
+        self.assertIn('waste=1 MiB', self.alloc.stats())   # 1.99 MiB，按整 MiB 截断
+        a.close()
+        self.assertIn('waste=0 MiB', self.alloc.stats())
 
     def test_foreign_free_is_counted_not_given_to_driver(self) -> None:
         """释放别人的指针必须只计数，绝不能传给 ``cudaFree``。"""

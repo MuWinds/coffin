@@ -21,6 +21,8 @@ Constraints:
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from cxrt.driver import Cudart
@@ -115,7 +117,7 @@ class Array:
 
     @classmethod
     def from_numpy(cls, rt: Cudart, alloc: Allocator, values: np.ndarray,
-                   dtype: DType | None = None) -> "Array":
+                   dtype: DType | None = None, staging: Any | None = None) -> "Array":
         """把宿主数组拷到设备。
 
         Args:
@@ -124,6 +126,8 @@ class Array:
             values: 宿主数组；非连续或非本机字节序会先规整。
             dtype: 目标类型；``None`` 时按 numpy dtype 映射，bf16 必须显式给出
                 （numpy 没有 bf16，映射不到）。
+            staging: 可选的 :class:`~cxrt.memory.Staging`；权重装载传它，
+                免得每个张量各锁一次页。
 
         Returns:
             设备上的新数组。
@@ -143,7 +147,7 @@ class Array:
         else:
             payload = source.astype(dtype.numpy, copy=False)
         out = cls.empty(rt, alloc, payload.shape, dtype)
-        out.copy_from(payload)
+        out.copy_from(payload, staging=staging)
         return out
 
     # 元数据
@@ -359,11 +363,15 @@ class Array:
 
     # 数据搬运
 
-    def copy_from(self, values: np.ndarray, stream: int | None = None) -> None:
+    def copy_from(self, values: np.ndarray, stream: int | None = None,
+                  staging: Any | None = None) -> None:
         """把宿主数组写进这块设备内存。
 
         Args:
             values: 宿主数组，形状与元素数必须与本数组一致。
+            stream: 拷贝所在的流；``None`` 表示默认流（同步）。
+            staging: 可选的 :class:`~cxrt.memory.Staging`。给了就按它的分段上限复用同一块
+                pinned 内存分多段拷；不给就是原来的「每次新分配一块」，只适合零星的小拷贝。
 
         Raises:
             ShapeError: 元素数不匹配。
@@ -377,12 +385,24 @@ class Array:
             raise ShapeError(f"copy_from: host dtype {source.dtype} != {self.dtype.name}")
         if not self.contiguous:
             raise ShapeError(f"copy_from needs a contiguous destination, got {self.describe()}")
-        staging = HostBuffer(self._rt, self.numel * self.dtype.itemsize)
-        try:
-            staging.view(self.dtype, self.numel)[:] = source.reshape(-1)
-            self._rt.copy_h2d(self.ptr, staging.ptr, self.numel * self.dtype.itemsize, stream)
-        finally:
-            staging.close()
+        item = self.dtype.itemsize
+        if staging is None:
+            host = HostBuffer(self._rt, self.numel * item)
+            try:
+                host.view(self.dtype, self.numel)[:] = source.reshape(-1)
+                self._rt.copy_h2d(self.ptr, host.ptr, self.numel * item, stream)
+            finally:
+                host.close()
+            return
+        flat = source.reshape(-1)
+        per = max(staging.chunk // item, 1)
+        first = 0
+        while first < self.numel:
+            count = min(per, self.numel - first)
+            host = staging.reserve(count * item)
+            host.view(self.dtype, count)[:] = flat[first:first + count]
+            self._rt.copy_h2d(self.ptr + first * item, host.ptr, count * item, stream)
+            first += count
 
     def to_numpy(self, stream: int | None = None) -> np.ndarray:
         """把设备内容读回宿主，返回一份独立拷贝。

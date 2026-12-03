@@ -27,6 +27,8 @@ import numpy as np
 
 import cxrt
 from cxrt import Array, BF16, F32, I32
+from cxrt.dtypes import from_numpy as _dev_dtype
+from cxrt.memory import HostBuffer, Staging
 
 #: safetensors 的 dtype 名到 numpy 位容器。bf16 没有 numpy 类型，用 ``uint16`` 承载。
 _PACK = {
@@ -44,15 +46,27 @@ class Shards:
 
     Attributes:
         entries: ``name -> (文件, 数据起点, 形状, dtype 名)``。
+        cache: 宿主缓存模式，``off`` / ``pageable`` / ``pinned``。
     """
 
-    def __init__(self, folder: str | Path, prefix: str = '') -> None:
+    def __init__(self, folder: str | Path, prefix: str = '', *,
+                 rt: Any | None = None, cache: str = 'off') -> None:
         """扫描目录，解析每个分片的 JSON 头。
 
         Args:
             folder: 权重目录。
             prefix: 只登记这个前缀下的键，并按前缀裁掉（模型只吃文本塔时用）。
+            rt: 运行时句柄；``cache='pinned'`` 时必须给。
+            cache: 宿主缓存模式。``off`` 每次都从盘上读；``pageable`` 首次读进普通宿主
+                内存；``pinned`` 首次读进 pinned 内存，之后重装只剩 H2D。
+
+        Raises:
+            ValueError: ``cache`` 不认识，或 ``pinned`` 没给 ``rt``。
         """
+        if cache not in ('off', 'pageable', 'pinned'):
+            raise ValueError(f'cache must be off/pageable/pinned, got {cache!r}')
+        if cache == 'pinned' and rt is None:
+            raise ValueError("cache='pinned' needs the runtime handle")
         self.entries: dict[str, tuple[Path, int, tuple[int, ...], str]] = {}
         for path in sorted(Path(folder).glob('*.safetensors')):
             with open(path, 'rb') as f:
@@ -67,6 +81,10 @@ class Shards:
                 key = name[len(prefix):] if prefix else name
                 self.entries[key] = (path, base + meta['data_offsets'][0],
                                      tuple(meta['shape']), meta['dtype'])
+        self.cache = cache
+        self._rt = rt
+        self._mm: dict[Path, np.memmap] = {}
+        self._host: dict[str, tuple[Any, np.ndarray]] = {}
 
     def __contains__(self, name: str) -> bool:
         """名字在不在索引里。"""
@@ -77,7 +95,10 @@ class Shards:
         return self.entries.keys()
 
     def raw(self, name: str) -> np.ndarray:
-        """返回一块宿主视图（``np.memmap`` 切片，不拷数据）。
+        """返回一块宿主视图；开了缓存时第二次起返回缓存里那一份。
+
+        同一个文件的 ``np.memmap`` 只建一次：原来每个张量各建一个映射，装一次 DiT
+        就是五百个映射对象，而映射本身不是零成本。
 
         Args:
             name: 张量名（已裁掉前缀）。
@@ -88,11 +109,41 @@ class Shards:
         Raises:
             KeyError: 名字不在索引里。
         """
+        hit = self._host.get(name)
+        if hit is not None:
+            return hit[1]
         path, off, shape, dt = self.entries[name]
-        view = np.memmap(path, dtype=np.uint8, mode='r')
+        mm = self._mm.get(path)
+        if mm is None:
+            mm = np.memmap(path, dtype=np.uint8, mode='r')
+            self._mm[path] = mm
         count = int(np.prod(shape)) if shape else 1
-        payload = view[off:off + count * np.dtype(_PACK[dt]).itemsize]
-        return payload.view(_PACK[dt]).reshape(shape)
+        nbytes = count * np.dtype(_PACK[dt]).itemsize
+        disk = mm[off:off + nbytes].view(_PACK[dt]).reshape(shape)
+        if self.cache == 'off':
+            return disk
+        if self.cache == 'pinned':
+            host = HostBuffer(self._rt, nbytes)
+            view = host.view(_dev_dtype(np.dtype(_PACK[dt])), count).reshape(shape)
+            view[...] = disk
+            self._host[name] = (host, view)
+            return view
+        keep = np.empty(count, dtype=_PACK[dt]).reshape(shape)
+        keep[...] = disk
+        self._host[name] = (None, keep)
+        return keep
+
+    def release(self) -> None:
+        """丢掉宿主缓存（pinned 那部分会还给驱动）。幂等。"""
+        for owner, _ in self._host.values():
+            if owner is not None:
+                owner.close()
+        self._host.clear()
+
+    @property
+    def cached_bytes(self) -> int:
+        """已经读进宿主缓存的字节数。"""
+        return sum(int(arr.nbytes) for _, arr in self._host.values())
 
 
 class Eng:
@@ -108,11 +159,15 @@ class Eng:
         moss: :class:`cxrt.MossOps`。
     """
 
-    def __init__(self, index: int = 0) -> None:
+    def __init__(self, index: int = 0, *, stage_bytes: int = 64 << 20,
+                 host_cache: str = 'off') -> None:
         """打开设备并编（或复用）四条 shim。
 
         Args:
             index: 设备序号。
+            stage_bytes: 权重装载的 pinned 暂存分段上限。
+            host_cache: 权重宿主缓存模式（``off`` / ``pageable`` / ``pinned``）。长跑的服务
+                用 ``pinned``：第一次装载照常读盘，之后每次重装只剩 H2D。
         """
         self.runtime = cxrt.open_runtime(index)
         self.cudart = self.runtime.cudart
@@ -123,6 +178,9 @@ class Eng:
         self.moss = self.runtime.build_moss()
         self.bf16 = BF16
         self.f32 = F32
+        self.staging = Staging(self.cudart, chunk=stage_bytes)
+        self.host_cache = host_cache
+        self._shards: dict[str, Shards] = {}
 
     # 内存
 
@@ -137,6 +195,9 @@ class Eng:
     def to_dev(self, values: np.ndarray, dtype: Any | None = None) -> Array:
         """把宿主数组搬到设备。
 
+        走 :attr:`staging` 那块复用暂存：权重装载有几百个张量，每个都新锁一次页
+        会把 9.5 GiB 的 DiT 拖成 7.5 s。
+
         Args:
             values: 宿主数据；bf16 用 ``uint16`` 位。
             dtype: 目标 dtype；``None`` 时按 numpy 类型映射。
@@ -144,7 +205,32 @@ class Eng:
         Returns:
             设备数组。
         """
-        return Array.from_numpy(self.cudart, self.alloc, values, dtype)
+        return Array.from_numpy(self.cudart, self.alloc, values, dtype, staging=self.staging)
+
+    def shards(self, folder: str | Path, prefix: str = '') -> Shards:
+        """按目录取一份权重索引，进程内复用。
+
+        复用是宿主缓存能跨装卸存活的前提：模型卸掉时只丢设备上的权重，索引与它
+        攥着的 pinned 副本还在 ``Eng`` 里。
+
+        Args:
+            folder: 权重目录。
+            prefix: 只登记这个前缀下的键，并按前缀裁掉。
+
+        Returns:
+            索引对象。
+        """
+        key = f'{Path(folder).resolve()}::{prefix}'
+        sh = self._shards.get(key)
+        if sh is None:
+            sh = Shards(folder, prefix, rt=self.cudart, cache=self.host_cache)
+            self._shards[key] = sh
+        return sh
+
+    def release_host_cache(self) -> None:
+        """把权重宿主缓存全部还给操作系统。"""
+        for sh in self._shards.values():
+            sh.release()
 
     def sync(self) -> None:
         """等设备做完。"""
