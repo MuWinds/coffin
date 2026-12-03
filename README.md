@@ -290,25 +290,27 @@ python3 -m models.mossimage.run --prompt "..." --height 1024 --width 1024 --out 
 ```
 
 模型默认指 `/data/home/2024240384035/coffin-work/models/MOSS-Image-SFT`（ModelScope
-`openmoss/MOSS-Image-SFT`），用 `--model` 改。512² 整进程约 50 s（采样 23 s、VAE 3 s、
-装载 23 s），1024² 约 154 s。入口在开头和收尾各断言一次 `sys.modules` 里没有任何
+`openmoss/MOSS-Image-SFT`），用 `--model` 改。512² 整进程约 31 s（采样 21.4 s、VAE
+0.7 s、装载 8.3 s），1024² 约 133 s。入口在开头和收尾各断言一次 `sys.modules` 里没有任何
 `torch*`，所以这条路径的 torch-free 是运行时保证，不是靠 grep。数值验收、踩过的坑与
 步时细节见 `docs/COREX-NO-TORCH.md` §8。
 
 要服务化就起这个（OpenAI Images 的形状，`/v1/images/generations`）：
 
 ```sh
-python3 -m entrypoints.cli.images --port 18100      # 默认 --keep swap
+python3 -m entrypoints.cli.images --port 18100      # 默认 --keep auto（三块常驻）
 curl -s localhost:18100/v1/images/generations -H 'content-type: application/json' \
     -d '{"prompt":"a corgi on a beach","size":"512x512","seed":7}' | jq -r '.data[0].b64_json' \
     | base64 -d > corgi.png
 ```
 
-文本塔单独 18319 MiB，加 DiT 就 `cudaMalloc -> 2`，所以这张卡上三块不可能常驻：
-`--keep swap` 逐请求装卸，一条请求里 `n` 张共用一次编码、DiT/VAE 也不重复装。512²
-新 prompt 约 50 s（编码 15 s + 33 s），同一 prompt 再来只要 33 s（ctx 缓存命中）；
-`n=3` 约 100 s。`/v1/images/edits`、`variations` 不实现（没有图生图 encoder），
-`background=transparent` 直接 400（VAE 没有 alpha 通道）。
+三块权重合计 24.4 GiB（文本塔 15139 MiB + DiT 9695 MiB + VAE 132 MiB），1024² 的
+激活峰值 28.1 GiB，32 GiB 的卡装得下，所以默认 `--keep auto` 落在三块常驻：一条请求
+只付采样的钱。512² 28 步一条 22.3 s（采样 21.4 s + VAE 0.7 s + 编码 0.2 s），1024²
+约 123 s；优化前是 41.8 s / 146.7 s（逐请求装卸，每条都要重付 15.5 s 的文本塔装载与
+7.4 s 的 DiT 装载）。一条请求里 `n` 张共用一次编码，DiT/VAE 也不重复装。
+`/v1/images/edits`、`variations` 不实现（没有图生图 encoder），`background=transparent`
+直接 400（VAE 没有 alpha 通道）。
 
 ## 10. 排障
 
