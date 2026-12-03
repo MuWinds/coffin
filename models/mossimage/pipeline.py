@@ -3,12 +3,12 @@
 Module: ``coffin/models/mossimage``。CLI（``run.py``）和 HTTP 服务
 （``entrypoints/images``）都走这里，所以两条入口的数值不可能跑偏。
 
-三块模型各自 15.9 GiB / 9.5 GiB / 0.23 GiB，32 GiB 的卡上装不下前两块。所以
-这里的常驻策略是可配的：
+三块模型实测 15139 / 9695 / 132 MiB（分配器改成 2 MiB 步长之后，见
+``docs/COREX-NO-TORCH.md`` §8.8.1），三块同时常驻 24976 MiB，1024² 采样的激活峰值
+28800 MiB，卡上 32481 MiB 可用——装得下。所以这里的常驻策略是可配的：
 
 * ``keep=()``：用完即卸，一块一块来。CLI 用这个，峰值 = 最大那一块。
-* ``keep=("text","dit","vae")``：全常驻。服务用这个，每张图只花采样的时间，
-  代价是常驻 25.4 GiB。
+* ``keep=("text","dit","vae")``：全常驻。服务用这个，每张图只花采样的时间。
 
 Constraints:
     * 文本塔的 ctx 是设备上的 bf16 ``[S, 4096]``，跟着 ctx 一起被 DiT 用；所以
@@ -212,7 +212,7 @@ class Pipeline:
     def sample(self, ctx, nctx, *, height: int, width: int, steps: int, guidance: float,
                seed: int | None = None, latent: np.ndarray | None = None,
                skip_layer: int = 22, on_step=None,
-               keep_loaded: bool = False) -> np.ndarray:
+               keep_loaded: bool = False, cfg_batch: bool | None = None) -> np.ndarray:
         """CFG 采样循环，返回 ``[1, 128, H/16, W/16]`` 的宿主 fp32 latent。
 
         Args:
@@ -228,6 +228,7 @@ class Pipeline:
             on_step: 每步回调 ``(i, total, sigma, seconds, latents)``，服务用来打进度。
             keep_loaded: 跑完不卸 DiT。一批图连着出时置真，省掉每张 7.6 s 的装载；
                 调用方负责最后 :meth:`drop`。
+            cfg_batch: cond/uncond 是否合成一次前向；``None`` 用 DiT 自己的开关。
 
         Returns:
             最终 latent。
@@ -246,12 +247,21 @@ class Pipeline:
         sched = Scheduler(shift=5.0)
         timesteps = sched.set_timesteps(steps)
         skip = (skip_layer,) if skip_layer >= 0 else ()
+        if cfg_batch is None:
+            # 两支拼起来的行数决定批融合是赚是亏：512² 赚、1024² 亏（见 dit.CFG_BATCH_MAX_ROWS）。
+            batch = dit.use_cfg_batch(lat_hw[0] * lat_hw[1], int(ctx.shape[0]), int(nctx.shape[0]))
+        else:
+            batch = bool(cfg_batch)
         t_all = time.time()
         for i, t in enumerate(timesteps):
             ti = time.time()
-            cond = dit.forward(latents, float(t), ctx, verbose=self.verbose)
-            uncond = dit.forward(latents, float(t), nctx, skip_layers=skip,
-                                 verbose=self.verbose)
+            if batch:
+                cond, uncond = dit.forward_cfg(latents, float(t), ctx, nctx,
+                                               skip_layers=skip, verbose=self.verbose)
+            else:
+                cond = dit.forward(latents, float(t), ctx, verbose=self.verbose)
+                uncond = dit.forward(latents, float(t), nctx, skip_layers=skip,
+                                     verbose=self.verbose)
             pred = uncond + np.float32(guidance) * (cond - uncond)
             latents = sched.step(pred, i, latents)
             if on_step is not None:

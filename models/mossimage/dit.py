@@ -31,6 +31,14 @@ import numpy as np
 from cxrt import Array, BF16, F32
 from models.mossimage.rt import Eng, Shards
 
+#: CFG 批融合的序列长度上限（两支拼起来之后的行数）。
+#:
+#: 批融合把 GEMM 的 M 从 s 抬到 2s，值不值得取决于 M 扫描（作业 mossperf4/5，
+#: BI-V100）：512² 上 ``s=1059``、``2s=2118``，proj 从 36.1 抬到 39.4 TFLOP/s，省下的还有
+#: 每层一半的发射；1024² 上 ``s=4131``、``2s=8262``，proj 从 38.95 掉到 29.51 TFLOP/s，
+#: 批融合反而更慢。所以按行数卡一刀，而不是全开或全关。
+CFG_BATCH_MAX_ROWS = 4300
+
 
 class Dit:
     """MOSS-Image 的 DiT。
@@ -64,7 +72,13 @@ class Dit:
         self.hd = self.dim // self.heads
         self.bands = int(self.hd // 8)
 
-        sh = Shards(path)
+        sh = self.eng.shards(path)
+        self._rope_cache: dict[tuple[int, int, int], tuple[Array, Array]] = {}
+        self._cfg_rope_cache: dict[tuple[int, int, int, int], tuple[Array, Array]] = {}
+        self._text_cache: dict[tuple[int, int, int], tuple[Array, Array]] = {}
+        #: 采样循环是否**允许**用 :meth:`forward_cfg` 把 cond/uncond 合成一次前向；
+        #: 这一档分辨率到底用不用由 :meth:`use_cfg_batch` 按行数再判一次。
+        self.cfg_batch = True
         t0 = time.time()
         W = self._load(sh)
         self.W = W
@@ -188,6 +202,58 @@ class Dit:
         return (np.concatenate((cos, cos), -1).astype(np.float32),
                 np.concatenate((sin, sin), -1).astype(np.float32))
 
+    def _text_refine(self, ctx: Array, sx: int, hw: int, cos: Array, sin: Array) -> Array:
+        """文本精炼（embedder 投影 + 2 个 ``TextBlock``），按 ``(ctx, 形状)`` 缓存。
+
+        这两块的输入只有 ctx 与 RoPE 表，都不随 sigma 或 latent 变，而一次采样要跑
+        28 步 × CFG 两支 = 56 次前向，原来每次都重算一遍。缓存里留着 ctx 的引用，
+        命中与否按对象身份判（不是按地址，地址会被下一个同形状的张量复用）。
+
+        Args:
+            ctx: ``[sx, 4096]`` bf16 文本塔输出。
+            sx: 文本 token 数。
+            hw: 图像 token 数（RoPE 表里文本段的偏移）。
+            cos/sin: 全序列的设备 RoPE 表。
+
+        Returns:
+            ``[sx, dim]`` 精炼后的文本条件；调用方只读它。
+        """
+        key = (int(ctx.ptr), sx, hw)
+        hit = self._text_cache.get(key)
+        if hit is not None and hit[0] is ctx:
+            return hit[1]
+        eng = self.eng
+        text = eng.gemm(ctx, self.W['tp'])
+        eng.bias(text, self.W['tpb'])
+        for tb in self.W['tblocks']:
+            text = self._tblock(tb, text, sx, cos, sin, hw)
+        if len(self._text_cache) >= 8:
+            self._text_cache.pop(next(iter(self._text_cache)))
+        self._text_cache[key] = (ctx, text)
+        return text
+
+    def _rope_tables(self, height: int, width: int, text: int) -> tuple[Array, Array]:
+        """按 ``(高, 宽, 文本 token 数)`` 缓存的设备 RoPE 表。
+
+        表本身不随 sigma 变，而一次采样要跑 28 步 × CFG 两支 = 56 次前向。原来每次
+        都在宿主 fp64 上重算一遍 sin/cos 再上卡，56 次下来是几百毫秒的纯宿主时间。
+
+        Args:
+            height: latent 高。
+            width: latent 宽。
+            text: 文本 token 数。
+
+        Returns:
+            ``(cos, sin)``，各 ``[height*width + text, hd]`` 的设备 fp32。
+        """
+        key = (height, width, text)
+        hit = self._rope_cache.get(key)
+        if hit is None:
+            cos, sin = self._rope(height, width, text)
+            hit = (self.eng.to_dev(cos, F32), self.eng.to_dev(sin, F32))
+            self._rope_cache[key] = hit
+        return hit
+
     def forward(self, latent: np.ndarray, sigma: float, ctx: Array, *,
                 skip_layers: tuple[int, ...] = (), verbose: bool = False) -> np.ndarray:
         """一个采样步：吃 packed latent 与文本条件，吐 ``v``（同形状，fp32）。
@@ -213,13 +279,8 @@ class Dit:
         xv = eng.gemm(eng.to_dev(video_in, BF16), self.W['video_w'])
         eng.bias(xv, self.W['video_b'])
 
-        cos, sin = self._rope(h, wd, sx)
-        cos_d = eng.to_dev(cos, F32)
-        sin_d = eng.to_dev(sin, F32)
-        text = eng.gemm(ctx, self.W['tp'])
-        eng.bias(text, self.W['tpb'])
-        for tb in self.W['tblocks']:
-            text = self._tblock(tb, text, sx, cos_d, sin_d, hw)
+        cos_d, sin_d = self._rope_tables(h, wd, sx)
+        text = self._text_refine(ctx, sx, hw, cos_d, sin_d)
 
         x = eng.zeros((s, self.dim), BF16)
         eng.moss.cast(xv, BF16, out=x.rows(0, hw))
@@ -233,7 +294,7 @@ class Dit:
             if i in skip:
                 continue
             t1 = time.time()
-            self._block(L, x, mod, s, cos_d, sin_d)
+            self._block(L, x, mod, s, cos_d, sin_d, ((0, s),))
             if verbose:
                 print(f'  [dit] L{i:02d} {1000 * (time.time() - t1):.1f} ms', flush=True)
 
@@ -242,6 +303,112 @@ class Dit:
         out = eng.gemm(y, self.W['fl'])
         v = eng.moss.cast(out, F32).to_numpy()
         return np.ascontiguousarray(v.T.reshape(1, ch, h, wd))
+
+    def _rope_tables_cfg(self, height: int, width: int, sx_c: int,
+                         sx_n: int) -> tuple[Array, Array]:
+        """两支拼成一条序列之后的 RoPE 表，按 ``(高, 宽, 两支文本长度)`` 缓存。
+
+        Args:
+            height: latent 高。
+            width: latent 宽。
+            sx_c: 正向条件的文本 token 数。
+            sx_n: 负向条件的文本 token 数。
+
+        Returns:
+            ``(cos, sin)``，各 ``[height*width + sx_c + height*width + sx_n, hd]`` fp32。
+        """
+        key = (height, width, sx_c, sx_n)
+        hit = self._cfg_rope_cache.get(key)
+        if hit is None:
+            cos_c, sin_c = self._rope(height, width, sx_c)
+            cos_n, sin_n = self._rope(height, width, sx_n)
+            hit = (self.eng.to_dev(np.concatenate((cos_c, cos_n), 0), F32),
+                   self.eng.to_dev(np.concatenate((sin_c, sin_n), 0), F32))
+            self._cfg_rope_cache[key] = hit
+        return hit
+
+    def forward_cfg(self, latent: np.ndarray, sigma: float, ctx: Array, nctx: Array, *,
+                    skip_layers: tuple[int, ...] = (), verbose: bool = False
+                    ) -> tuple[np.ndarray, np.ndarray]:
+        """一个采样步里同时算 cond 与 uncond 两支。
+
+        两支的文本长度不同（负向 prompt 更短），所以做不成 batch=2。这里把它们沿行拼成
+        一条序列——``[cond 的 image+text | uncond 的 image+text]``：GEMM 与逐元素算子
+        一次算完两支（行之间本来就独立），只有联合注意力按支各发一次。于是每层的发射数
+        从 26 次降到 13 次，GEMM 的 M 从 s 抬到 2s；两支共用同一份时间调制，所以
+        ``modulate`` / ``res`` 的门也是同一份。
+
+        Args:
+            latent: ``[1, 128, H, W]`` fp32 packed latent。
+            sigma: 当前 sigma。
+            ctx: 正向条件 ``[sx_c, 4096]`` bf16。
+            nctx: 负向条件 ``[sx_n, 4096]`` bf16。
+            skip_layers: uncond 分支跳过的层号；这些层只算 cond 那几行。
+            verbose: 打每层耗时。
+
+        Returns:
+            ``(v_cond, v_uncond)``，各 ``[1, 128, H, W]`` fp32。
+        """
+        eng = self.eng
+        b, ch, h, wd = latent.shape
+        hw = h * wd
+        sx_c = int(ctx.shape[0])
+        sx_n = int(nctx.shape[0])
+        s_c = hw + sx_c
+        total = s_c + hw + sx_n
+        t0 = time.time()
+
+        video_in = np.ascontiguousarray(latent[0].reshape(ch, hw).T)  # [hw, ch] fp32
+        xv = eng.gemm(eng.to_dev(video_in, BF16), self.W['video_w'])
+        eng.bias(xv, self.W['video_b'])
+
+        cos_d, sin_d = self._rope_tables_cfg(h, wd, sx_c, sx_n)
+        cos_c, sin_c = self._rope_tables(h, wd, sx_c)
+        cos_n, sin_n = self._rope_tables(h, wd, sx_n)
+        text_c = self._text_refine(ctx, sx_c, hw, cos_c, sin_c)
+        text_n = self._text_refine(nctx, sx_n, hw, cos_n, sin_n)
+
+        x = eng.zeros((total, self.dim), BF16)
+        eng.moss.cast(xv, BF16, out=x.rows(0, hw))
+        eng.moss.cast(text_c, BF16, out=x.rows(hw, s_c))
+        eng.moss.cast(xv, BF16, out=x.rows(s_c, s_c + hw))
+        eng.moss.cast(text_n, BF16, out=x.rows(s_c + hw, total))
+        if verbose:
+            print(f'  [dit] embed {1000 * (time.time() - t0):.1f} ms', flush=True)
+
+        mod = self._modulation(sigma)
+        skip = set(skip_layers)
+        for i, L in enumerate(self.W['layers']):
+            t1 = time.time()
+            if i in skip:
+                self._block(L, x, mod, s_c, cos_d.rows(0, s_c), sin_d.rows(0, s_c),
+                            ((0, s_c),))
+            else:
+                self._block(L, x, mod, total, cos_d, sin_d, ((0, s_c), (s_c, total)))
+            if verbose:
+                print(f'  [dit] L{i:02d} {1000 * (time.time() - t1):.1f} ms', flush=True)
+
+        outs = []
+        for start in (0, s_c):
+            y = eng.rms(x.rows(start, start + hw), self.W['fn'])
+            y = eng.moss.modulate(y, self._head[1], self._head[0])
+            out = eng.gemm(y, self.W['fl'])
+            v = eng.moss.cast(out, F32).to_numpy()
+            outs.append(np.ascontiguousarray(v.T.reshape(1, ch, h, wd)))
+        return outs[0], outs[1]
+
+    def use_cfg_batch(self, hw: int, sx_c: int, sx_n: int) -> bool:
+        """这一档分辨率该不该把 cond/uncond 拼成一次前向。
+
+        Args:
+            hw: 图像 token 数（``latent`` 的 ``H*W``）。
+            sx_c: 正向条件的文本 token 数。
+            sx_n: 负向条件的文本 token 数。
+
+        Returns:
+            允许批融合且拼起来的行数不超过 :data:`CFG_BATCH_MAX_ROWS` 时为 ``True``。
+        """
+        return self.cfg_batch and 2 * hw + sx_c + sx_n <= CFG_BATCH_MAX_ROWS
 
     def _modulation(self, sigma: float) -> tuple[Array, ...]:
         """算时间嵌入与 6 组调制（batch=1，全部是 ``[1, dim]``）。
@@ -319,39 +486,52 @@ class Dit:
         eng.bias(y, tb['ffn_downb'])
         return eng.moss.res(text, y)
 
-    def _block(self, L: dict, x: Array, mod: tuple[Array, ...], s: int, cos: Array,
-               sin: Array) -> None:
+    def _block(self, L: dict, x: Array, mod: tuple[Array, ...], rows: int, cos: Array,
+               sin: Array, spans: tuple[tuple[int, int], ...]) -> None:
         """一个主块：调制 → 联合注意力 → 调制 → FFN，两处残差都带门。
 
         Args:
             L: 块权重。
-            x: ``[s, dim]`` 残差流（就地更新）。
+            x: 残差流，只动前 ``rows`` 行（就地）。
             mod: 6 组调制。
-            s: token 数。
-            cos/sin: 全序列 RoPE 表。
+            rows: 这一层要算多少行。
+            cos/sin: 前 ``rows`` 行的 RoPE 表。
+            spans: 注意力分段，每段是一次独立的联合自注意力。单支时是 ``((0, rows),)``；
+                CFG 批融合时两支各占一段，因为联合注意力不能跨支。
+
+        Raises:
+            RuntimeError: flash attention 拒绝这个形状（head dim 不是 128）。
         """
         eng, d, nh, hd = self.eng, self.dim, self.heads, self.hd
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = mod
-        y = eng.moss.modulate(eng.rms(x, L['norm1']), scale_a, shift_a)
+        xs = x.rows(0, rows)
+        y = eng.moss.modulate(eng.rms(xs, L['norm1']), scale_a, shift_a)
         q = eng.gemm(y, L['q'])
         k = eng.gemm(y, L['k'])
         v = eng.gemm(y, L['v'])
-        qn = eng.rms(q.view((s * nh, hd)), L['q_norm']).view((s, nh, hd))
-        kn = eng.rms(k.view((s * nh, hd)), L['k_norm']).view((s, nh, hd))
+        qn = eng.rms(q.view((rows * nh, hd)), L['q_norm']).view((rows, nh, hd))
+        kn = eng.rms(k.view((rows * nh, hd)), L['k_norm']).view((rows, nh, hd))
         qr, kr = eng.attn.rope_apply(qn, kn, cos, sin, rotary_dim=hd)
-        o = eng.attn.flash_attn_bf16(qr.view((1, s, nh, hd)), kr.view((1, s, nh, hd)),
-                                    v.view((1, s, nh, hd)))
-        if o is None:
-            raise RuntimeError('flash_attn_bf16 refused the shape')
-        y = eng.gemm(o.view((s, d)), L['o'])
-        eng.moss.res(x, y, gate_a)
+        wide = nh * hd
+        o = eng.empty((rows, nh, hd), BF16)
+        for start, stop in spans:
+            n = stop - start
+            part = eng.attn.flash_attn_bf16(
+                qr.view((rows, wide)).rows(start, stop).view((1, n, nh, hd)),
+                kr.view((rows, wide)).rows(start, stop).view((1, n, nh, hd)),
+                v.rows(start, stop).view((1, n, nh, hd)),
+                out=o.view((rows, wide)).rows(start, stop).view((1, n, nh, hd)))
+            if part is None:
+                raise RuntimeError('flash_attn_bf16 refused the shape')
+        y = eng.gemm(o.view((rows, d)), L['o'])
+        eng.moss.res(xs, y, gate_a)
 
-        y = eng.moss.modulate(eng.rms(x, L['norm2']), scale_f, shift_f)
+        y = eng.moss.modulate(eng.rms(xs, L['norm2']), scale_f, shift_f)
         hid = eng.gemm(y, L['ffn_hid'])
         gate = eng.gemm(y, L['ffn_gate'])
         a = eng.moss.situ(hid, gate)
         y = eng.gemm(a, L['ffn_down'])
-        eng.moss.res(x, y, gate_f)
+        eng.moss.res(xs, y, gate_f)
 
 
 def _rows(a: Array, start: int, stop: int) -> Array:
