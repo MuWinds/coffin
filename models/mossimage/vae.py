@@ -11,8 +11,10 @@ Module: ``coffin/models/mossimage``。
 
 Constraints:
     * 全程 fp32：VAE 只跑一次，稳定比快重要，而且 checkpoint 的权重本来就是 fp32。
-    * 卷积走本仓的稠密 2D 卷积内核（步长 1、对称 padding、核 1 或 3），权重按
-      ``[Cout, Cin, ks, ks]`` 原样进，不 im2col。
+    * 卷积走 im2col + cublas f32 GEMM（步长 1、对称 padding、核 1 或 3），权重按
+      ``[Cout, Cin, ks, ks]`` 摊平成 ``[Cout, Cin*ks*ks]`` 直接当 GEMM 的右操作数，
+      一次转置都不做。逐输出点的直卷积内核（``moss.conv2d``）留在算子面里，只是不再
+      是这条路径的默认。
     * AttentionBlock 是**沿通道**的单头注意力（``probs = q[C,N] @ k[C,N]^T``，
       softmax 沿 C），不是沿空间。``1/sqrt(C)`` 的缩放折进 ``to_q`` 的权重里——省掉
       一个标量乘法内核，而 q 只用来算 probs，折进去是等价的。
@@ -33,6 +35,10 @@ from models.mossimage.rt import Eng, Shards
 #: GroupNorm 的组数与 eps（``AutoencoderKLFlux2`` 的 decoder 固定值）。
 GROUPS = 32
 EPS = 1e-6
+
+#: im2col 分带的显存上限。1024 图上整幅摊开是 3.6 GiB，而三块常驻之后卡上只剩
+#: 4 GiB 出头，所以按这个上限分带。
+_COL_BYTES = 256 << 20
 
 
 class Vae:
@@ -55,7 +61,7 @@ class Vae:
         self.cfg = cfg
         self.groups = int(cfg.get('norm_num_groups', GROUPS))
         self.patch = cfg.get('patch_size', [2, 2])
-        sh = Shards(path)
+        sh = self.eng.shards(path)
         t0 = time.time()
         self.W = self._load(sh)
         if verbose:
@@ -155,6 +161,11 @@ class Vae:
     def _conv(self, x: Array, wb: tuple[Array, Array], ks: int) -> Array:
         """卷积，padding 取 ``ks // 2``。
 
+        走 im2col + cublas f32 GEMM，不再用逐输出点的直卷积：后者在这台卡上只有
+        0.09 TFLOP/s，512 图上 up3 的三个 Resnet 就吃掉 3.0 s。摊成矩阵之后同一个卷积
+        是一次 GEMM。输出按行分带算，``col`` 因此有上界（:data:`_COL_BYTES`），1024 图
+        上不必一次摊出 3.6 GiB；代价是结尾多一次转置，在 512 图上是毫秒级。
+
         Args:
             x: ``[Cin, H, W]`` fp32。
             wb: ``(weight [Cout,Cin,ks,ks], bias [Cout])``。
@@ -163,7 +174,22 @@ class Vae:
         Returns:
             ``[Cout, H, W]`` fp32。
         """
-        return self.eng.moss.conv2d(x, wb[0], wb[1], ks=ks, pad=ks // 2)
+        eng = self.eng
+        cin, h, w = x.shape
+        cout = int(wb[0].shape[0])
+        k = cin * ks * ks
+        w2d = wb[0].view((cout, k))
+        band = max(1, _COL_BYTES // (w * k * 4))
+        col = eng.empty((min(band, h) * w, k), F32)
+        outt = eng.empty((h * w, cout), F32)
+        for row0 in range(0, h, band):
+            rows = min(band, h - row0)
+            patch = col.rows(0, rows * w)
+            eng.moss.im2col(x, patch, row0=row0, rows=rows, ks=ks, pad=ks // 2)
+            dst = outt.rows(row0 * w, (row0 + rows) * w)
+            eng.gemm_f32(patch, w2d, out=dst)
+            eng.bias(dst, wb[1])
+        return eng.moss.transpose(outt).view((cout, h, w))
 
     def _gn(self, x: Array, norm: tuple[Array, Array], silu: bool) -> Array:
         """GroupNorm（可选 SiLU），原地不可用，返回新块。

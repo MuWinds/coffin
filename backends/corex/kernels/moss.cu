@@ -205,11 +205,20 @@ __global__ void moss_cast_kernel(const Tin* src, Tout* dst, int64_t total) {
     dst[i] = CxScalar<Tout>::from_float(CxScalar<Tin>::to_float(src[i]));
 }
 
+/// 转置网格单维的瓦片数上限。1024 个瓦片覆盖 32768 行/列，够任何一次调用；再大就
+/// 交给块内循环。取这个数是因为本卡 ``gridDim.y`` 的上限远小于 x（见内核注释）。
+constexpr int kTransposeGridMax = 1024;
+
 // @brief 二维转置 ``out[c, r] = in[r, c]``。
 //
 // VAE 的注意力要把 ``[C, H*W]`` 的空间序列翻成 ``[H*W, C]`` 才能用 nk GEMM 做
-// ``q k^T``（权重在 nk 布局，激活必须是行=token）。32x32 瓦片走共享内存，避免
-// 每次读都跨一行。
+// ``q k^T``（权重在 nk 布局，激活必须是行=token）；im2col 卷积的 GEMM 输出是
+// ``[H*W, Cout]``，也要翻回 ``[Cout, H*W]``。32x32 瓦片走共享内存，避免每次读都跨一行。
+//
+// 网格按瓦片铺，但**两个维度都封顶**，每个块在自己的瓦片上循环：这块卡的 ``gridDim.y``
+// 上限远小于 x——实测 2048 个行瓦片（65536 行）直接 ``invalid argument``，512 个正常。
+// 循环边界只依赖块号，同一个块里的线程走的是同一串瓦片，所以 ``__syncthreads`` 不会
+// 落在分叉上。
 //
 // @param in ``[rows, cols]`` 源，稠密。
 // @param out ``[cols, rows]`` 目的地，稠密。
@@ -218,12 +227,18 @@ __global__ void moss_cast_kernel(const Tin* src, Tout* dst, int64_t total) {
 template <typename T>
 __global__ void moss_transpose_kernel(const T* in, T* out, int rows, int cols) {
     __shared__ T tile[32][33];
-    const int r0 = blockIdx.y * 32, c0 = blockIdx.x * 32;
-    const int r = r0 + threadIdx.y, c = c0 + threadIdx.x;
-    if (r < rows && c < cols) tile[threadIdx.y][threadIdx.x] = in[(int64_t)r * cols + c];
-    __syncthreads();
-    const int r2 = r0 + threadIdx.x, c2 = c0 + threadIdx.y;
-    if (r2 < rows && c2 < cols) out[(int64_t)c2 * rows + r2] = tile[threadIdx.x][threadIdx.y];
+    const int ntx = (cols + 31) / 32, nty = (rows + 31) / 32;
+    for (int ty = blockIdx.y; ty < nty; ty += gridDim.y) {
+        for (int tx = blockIdx.x; tx < ntx; tx += gridDim.x) {
+            const int r0 = ty * 32, c0 = tx * 32;
+            const int r = r0 + threadIdx.y, c = c0 + threadIdx.x;
+            if (r < rows && c < cols) tile[threadIdx.y][threadIdx.x] = in[(int64_t)r * cols + c];
+            __syncthreads();
+            const int r2 = r0 + threadIdx.x, c2 = c0 + threadIdx.y;
+            if (r2 < rows && c2 < cols) out[(int64_t)c2 * rows + r2] = tile[threadIdx.x][threadIdx.y];
+            __syncthreads();
+        }
+    }
 }
 
 // @brief 逐行 softmax（fp32，就地）。
@@ -498,6 +513,49 @@ __global__ void moss_conv2d_kernel(const T* x, const T* w, const T* bias, T* out
             }
         }
         out[(int64_t)co * plane + (int64_t)y * W + xx] = CxScalar<T>::from_float(acc);
+    }
+}
+
+// @brief 把卷积窗口摊成行主序矩阵（im2col），fp32。
+//
+// 为什么单独写一条：VAE 的 3x3 卷积在 512 图上占解码的 97%（up3 的三个 Resnet 吃掉
+// 3.0 s / 3.1 s），而逐输出点的直卷积在这台卡上只有 0.09 TFLOP/s。摊成矩阵之后同一个
+// 卷积是一次 cublas f32 GEMM，厂商库 7.2、ixblas 18.9 TFLOP/s。
+//
+// 只摊一段输出行（``row0`` 起的 ``rows`` 行），调用方按显存预算分带：1024 图上整幅
+// 摊开是 3.6 GiB，分带之后 ``col`` 有上界。列的顺序与权重 ``[Cout, Cin, ks, ks]``
+// 摊平后的下标一致，所以 GEMM 那一侧不需要任何重排。
+//
+// @param x ``[Cin, H, W]`` 源。
+// @param col ``[rows*W, Cin*ks*ks]`` 目的地。
+// @param Cin 输入通道。
+// @param H 高。
+// @param W 宽。
+// @param row0 这一段的第一条输出行。
+// @param rows 这一段的输出行数。
+// @param ks 核大小（1 或 3）。
+// @param pad 单边 padding。
+__global__ void moss_im2col_kernel(const float* x, float* col, int Cin, int H, int W,
+                                   int row0, int rows, int ks, int pad) {
+    const int K = Cin * ks * ks;
+    const int64_t total = (int64_t)rows * W * K;
+    for (int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t)blockDim.x * gridDim.x) {
+        const int kk = (int)(idx % K);
+        const int64_t p = idx / K;
+        const int c = (int)(p % W);
+        const int r = (int)(p / W);
+        const int ci = kk / (ks * ks);
+        const int rem = kk % (ks * ks);
+        const int ky = rem / ks;
+        const int kx = rem % ks;
+        const int ih = row0 + r + ky - pad;
+        const int iw = c + kx - pad;
+        float v = 0.f;
+        if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
+            v = x[((int64_t)ci * H + ih) * W + iw];
+        }
+        col[idx] = v;
     }
 }
 
@@ -816,7 +874,9 @@ extern "C" int coffin_moss_transpose(const void* in, void* out, int rows, int co
     if (int rc = need_float_code(code, "activation", e)) return rc;
     if (rows <= 0 || cols <= 0) return cx::fail(e, "rows/cols must be positive");
     const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-    const dim3 grid((unsigned)((cols + 31) / 32), (unsigned)((rows + 31) / 32));
+    const int ntx = (cols + 31) / 32, nty = (rows + 31) / 32;
+    const dim3 grid((unsigned)(ntx < kTransposeGridMax ? ntx : kTransposeGridMax),
+                    (unsigned)(nty < kTransposeGridMax ? nty : kTransposeGridMax));
     const dim3 block(32, 32);
     if (code == cx::kBF16) {
         moss_transpose_kernel<uint16_t><<<grid, block, 0, s>>>(
@@ -1045,6 +1105,34 @@ extern "C" int coffin_moss_conv2d(const void* x, const void* w, const void* bias
             reinterpret_cast<const float*>(bias), reinterpret_cast<float*>(out), Cin, Cout, H,
             W, ks, pad);
     }
+    return cx::finish(e);
+}
+
+// @brief 卷积窗口摊成矩阵（im2col），fp32。
+// @param x [Cin, H, W]。
+// @param col [rows*W, Cin*ks*ks]。
+// @param Cin 输入通道。
+// @param H 高。
+// @param W 宽。
+// @param row0 这一段的第一条输出行。
+// @param rows 这一段的输出行数。
+// @param ks 核大小。
+// @param pad 单边 padding。
+extern "C" int coffin_moss_im2col(const void* x, void* col, int Cin, int H, int W, int row0,
+                                  int rows, int ks, int pad, void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(x, (long long)Cin * H * W, "activation", e)) return rc;
+    if (int rc = need(col, (long long)rows * W * Cin * ks * ks, "destination", e)) return rc;
+    if (Cin <= 0 || H <= 0 || W <= 0 || rows <= 0 || row0 < 0 || row0 + rows > H) {
+        return cx::fail(e, "bad geometry Cin=%d H=%d W=%d row0=%d rows=%d", Cin, H, W, row0,
+                        rows);
+    }
+    if (ks != 1 && ks != 3) return cx::fail(e, "kernel size %d is not 1 or 3", ks);
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int64_t total = (int64_t)rows * W * Cin * ks * ks;
+    moss_im2col_kernel<<<blocks_of(total), 256, 0, st>>>(
+        reinterpret_cast<const float*>(x), reinterpret_cast<float*>(col), Cin, H, W, row0,
+        rows, ks, pad);
     return cx::finish(e);
 }
 

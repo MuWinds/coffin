@@ -55,6 +55,7 @@ class MossShim:
         self.gdn_split = shim.export("coffin_moss_gdn_split")
         self.attn = shim.export("coffin_moss_attn")
         self.conv2d = shim.export("coffin_moss_conv2d")
+        self.im2col = shim.export("coffin_moss_im2col")
         self.groupnorm = shim.export("coffin_moss_groupnorm")
         self.upsample2x = shim.export("coffin_moss_upsample2x")
         self.path = shim.path
@@ -329,6 +330,29 @@ class MossOps:
         self.shim.conv2d(x.ptr, weight.ptr, None if bias is None else bias.ptr, out.ptr, cin,
                          cout, h, w, ks, pad, x.dtype.code, _s(stream))
         return out
+
+    def im2col(self, x: A.Array, col: A.Array, *, row0: int, rows: int, ks: int, pad: int,
+               stream: int | None = None) -> A.Array:
+        """把 ``x`` 的 ``rows`` 条输出行摊进 ``col``。
+
+        目的地由调用方分配：分带摊的时候同一块 ``col`` 要反复用，形状只在第一带不同。
+
+        Args:
+            x: ``[Cin, H, W]`` fp32。
+            col: ``[rows*W, Cin*ks*ks]`` fp32 目的地。
+            row0: 这一段的第一条输出行。
+            rows: 这一段的输出行数。
+            ks: 核大小（1 或 3）。
+            pad: 单边 padding。
+            stream: 流句柄。
+
+        Returns:
+            ``col``。
+        """
+        cin, h, w = x.shape
+        self.shim.im2col(x.ptr, col.ptr, cin, h, w, int(row0), int(rows), int(ks), int(pad),
+                         _s(stream))
+        return col
 
     def groupnorm(self, x: A.Array, gamma: A.Array, beta: A.Array, *,
                   groups: int, eps: float, silu: bool, out: A.Array | None = None,
