@@ -27,14 +27,21 @@ class Scheduler:
     """
 
     def __init__(self, num_train_timesteps: int = 1000, shift: float = 5.0,
-                 training_shift: float = 1.0) -> None:
+                 training_shift: float = 1.0, solver: str = 'euler') -> None:
         """建一个调度器。
 
         Args:
             num_train_timesteps: 训练步数（1000）。
             shift: 推理网格的 shift（MOSS 用 5.0）。
             training_shift: 训练网格的 shift（1.0）。
+            solver: ``euler`` 或 ``multistep2``（二阶多步，见 :meth:`step`）。
+
+        Raises:
+            ValueError: ``solver`` 不认识。
         """
+        if solver not in ('euler', 'multistep2'):
+            raise ValueError(f'unknown solver {solver!r}')
+        self.solver = solver
         self.total = num_train_timesteps
         self.shift = shift
         self.training_shift = training_shift
@@ -78,16 +85,30 @@ class Scheduler:
         self.timesteps = (self.sigmas[:-1] * np.float32(self.total)).astype(np.float32)
         return self.timesteps
 
-    def step(self, v: np.ndarray, index: int, x: np.ndarray) -> np.ndarray:
-        """Euler 一步：``x_{i+1} = x_i + (sigma_{i+1} - sigma_i) * v``。
+    def step(self, v: np.ndarray, index: int, x: np.ndarray,
+             v_prev: np.ndarray | None = None) -> np.ndarray:
+        """走一步：``x_{i+1} = x_i + ∫ v dσ``，积分按 ``solver`` 近似。
+
+        ``euler``：``x_{i+1} = x_i + (sigma_{i+1} - sigma_i) * v``。
+
+        ``multistep2``（给了 ``v_prev`` 且 ``index > 0`` 时）：把 v 在
+        ``[sigma_i, sigma_{i+1}]`` 上按前两步线性外推，
+        ``∫ v dσ ≈ h_i v_i + h_i²/(2 h_{i-1}) · (v_i - v_{i-1})``，
+        ``h_i = sigma_{i+1} - sigma_i``、``h_{i-1} = sigma_i - sigma_{i-1}``。
+        v 是 σ 的线性函数时这一项精确成立，所以它是真二阶：同样的步数误差小得多，
+        同样的误差步数少得多。第一步没有 ``v_prev``，退回 Euler。
 
         Args:
             v: 模型输出（同形状 fp32）。
             index: 当前步号。
             x: 当前 latent。
+            v_prev: 上一步的模型输出；``None`` 时走 Euler。
 
         Returns:
             新 latent（fp32）。
         """
-        ds = np.float32(self.sigmas[index + 1] - self.sigmas[index])
-        return (x + ds * v).astype(np.float32)
+        h = np.float32(self.sigmas[index + 1] - self.sigmas[index])
+        if self.solver == 'multistep2' and v_prev is not None and index > 0:
+            hp = np.float32(self.sigmas[index] - self.sigmas[index - 1])
+            return (x + h * v + (h * h / (2.0 * hp)) * (v - v_prev)).astype(np.float32)
+        return (x + h * v).astype(np.float32)

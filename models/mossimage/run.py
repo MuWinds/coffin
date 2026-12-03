@@ -70,7 +70,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--negative', default='')
     ap.add_argument('--height', type=int, default=512)
     ap.add_argument('--width', type=int, default=512)
-    ap.add_argument('--steps', type=int, default=28)
+    ap.add_argument('--steps', type=int, default=20,
+                    help='采样步数；默认 20 走二阶多步（比 Euler 28 步更准、更快，'
+                         '见 docs/COREX-NO-TORCH.md §8.9）')
+    ap.add_argument('--solver', default='multistep2', choices=('euler', 'multistep2'),
+                    help='euler=官方的一阶格式；multistep2=二阶多步（默认）')
     ap.add_argument('--guidance', type=float, default=3.0)
     ap.add_argument('--skip-layer', type=int, default=22)
     ap.add_argument('--seed', type=int, default=7)
@@ -118,7 +122,8 @@ def main(argv: list[str] | None = None) -> int:
 
     latents = pipe.sample(ctx, nctx, height=args.height, width=args.width,
                           steps=args.steps, guidance=args.guidance, seed=args.seed,
-                          latent=latent, skip_layer=args.skip_layer, on_step=step)
+                          latent=latent, skip_layer=args.skip_layer, on_step=step,
+                          solver=args.solver)
     del ctx, nctx
     if args.dump_latent:
         np.save(args.dump_latent, latents)

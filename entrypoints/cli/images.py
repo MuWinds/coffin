@@ -41,7 +41,9 @@ def main() -> None:
     ap.add_argument("--keep", default="auto", choices=("auto", "swap", "all"),
                     help="auto=先按三块常驻装、装不下自动退回逐请求装卸（默认）；"
                          "swap=逐请求装卸；all=三块常驻，装不下直接报错退出")
-    ap.add_argument("--steps", type=int, default=28, help="默认采样步数（quality=high/auto）")
+    ap.add_argument("--steps", type=int, default=20, help="默认采样步数（quality=high/auto）")
+    ap.add_argument("--solver", default="multistep2", choices=("euler", "multistep2"),
+                    help="euler=官方一阶格式；multistep2=二阶多步（默认）")
     ap.add_argument("--guidance", type=float, default=3.0, help="默认 CFG 强度")
     ap.add_argument("--skip-layer", type=int, default=22,
                     help="uncond 分支跳过的层（官方 22；-1 = 不跳）")
@@ -59,7 +61,7 @@ def main() -> None:
     keep = {"all": ("text", "dit", "vae"), "swap": (), "auto": "auto"}[args.keep]
     svc = _app.ImageService(model, device=args.device, keep=keep, steps=args.steps,
                             guidance=args.guidance, skip_layer=args.skip_layer,
-                            verbose=args.verbose)
+                            solver=args.solver, verbose=args.verbose)
     print(f"[server] loading {model} (keep={args.keep}) ...", flush=True)
     t0 = time.time()
     try:

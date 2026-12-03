@@ -212,7 +212,8 @@ class Pipeline:
     def sample(self, ctx, nctx, *, height: int, width: int, steps: int, guidance: float,
                seed: int | None = None, latent: np.ndarray | None = None,
                skip_layer: int = 22, on_step=None,
-               keep_loaded: bool = False, cfg_batch: bool | None = None) -> np.ndarray:
+               keep_loaded: bool = False, cfg_batch: bool | None = None,
+               solver: str = 'multistep2') -> np.ndarray:
         """CFG 采样循环，返回 ``[1, 128, H/16, W/16]`` 的宿主 fp32 latent。
 
         Args:
@@ -229,6 +230,8 @@ class Pipeline:
             keep_loaded: 跑完不卸 DiT。一批图连着出时置真，省掉每张 7.6 s 的装载；
                 调用方负责最后 :meth:`drop`。
             cfg_batch: cond/uncond 是否合成一次前向；``None`` 用 DiT 自己的开关。
+            solver: ``euler`` 或 ``multistep2``（二阶多步，同样的步数更准，见
+                :class:`models.mossimage.sample.Scheduler`）。
 
         Returns:
             最终 latent。
@@ -244,7 +247,7 @@ class Pipeline:
             latents = rng.standard_normal((1, 128, *lat_hw), dtype=np.float32)
         else:
             latents = np.ascontiguousarray(latent, dtype=np.float32)
-        sched = Scheduler(shift=5.0)
+        sched = Scheduler(shift=5.0, solver=solver)
         timesteps = sched.set_timesteps(steps)
         skip = (skip_layer,) if skip_layer >= 0 else ()
         if cfg_batch is None:
@@ -253,6 +256,7 @@ class Pipeline:
         else:
             batch = bool(cfg_batch)
         t_all = time.time()
+        prev = None
         for i, t in enumerate(timesteps):
             ti = time.time()
             if batch:
@@ -263,7 +267,8 @@ class Pipeline:
                 uncond = dit.forward(latents, float(t), nctx, skip_layers=skip,
                                      verbose=self.verbose)
             pred = uncond + np.float32(guidance) * (cond - uncond)
-            latents = sched.step(pred, i, latents)
+            latents = sched.step(pred, i, latents, prev)
+            prev = pred
             if on_step is not None:
                 on_step(i, len(timesteps), float(t), time.time() - ti, latents)
         _log(f'sampled {len(timesteps)} steps in {time.time() - t_all:.1f}s '
@@ -292,7 +297,8 @@ class Pipeline:
     def run(self, prompt: str, *, negative: str = '', height: int = 512,
             width: int = 512, steps: int = 28, guidance: float = 3.0,
             seed: int | None = 7, skip_layer: int = 22,
-            latent: np.ndarray | None = None, on_step=None) -> np.ndarray:
+            latent: np.ndarray | None = None, on_step=None,
+            solver: str = 'multistep2') -> np.ndarray:
         """三段一口气跑完（服务用的就是这个）。
 
         Args:
@@ -306,6 +312,7 @@ class Pipeline:
             skip_layer: uncond 跳过的层。
             latent: 指定初始噪声。
             on_step: 采样进度回调。
+            solver: 采样器（``euler`` / ``multistep2``）。
 
         Returns:
             ``[3, H, W]`` 像素。
@@ -313,7 +320,8 @@ class Pipeline:
         ctx, nctx = self.encode(prompt, negative)
         lat = self.sample(ctx, nctx, height=height, width=width, steps=steps,
                           guidance=guidance, seed=seed, latent=latent,
-                          skip_layer=skip_layer, on_step=on_step, keep_loaded=True)
+                          skip_layer=skip_layer, on_step=on_step, keep_loaded=True,
+                          solver=solver)
         img = self.decode(lat, keep_loaded=True)
         if 'dit' not in self.keep:
             self._drop('dit')

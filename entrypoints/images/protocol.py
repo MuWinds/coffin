@@ -18,12 +18,16 @@ import io
 import re
 from dataclasses import dataclass
 
-#: ``quality`` 的合法取值。``high`` / ``auto`` 都用服务端默认步数（28 是官方档），
+#: ``quality`` 的合法取值。``high`` / ``auto`` 都用服务端默认步数（20 步二阶多步），
 #: ``low`` / ``medium`` 是给"先看构图"用的快档。
 QUALITIES = ('low', 'medium', 'high', 'auto')
 
 #: 快档对应的步数，其余档位落到服务端的 ``--steps``。
-FAST_STEPS = {'low': 12, 'medium': 20}
+#:
+#: 这两个数是卡上量出来的（``docs/COREX-NO-TORCH.md`` §8.9.1，512²、参考取二阶多步
+#: 56 步）：12 步 27.55 dB、14 步 30.53 dB、16 步 28.83 dB、20 步 32.71 dB。**16 步比
+#: 14 步差**——步数变了，吸附到训练网格上的 sigma 序列也跟着变，quality 不随步数单调。
+FAST_STEPS = {'low': 12, 'medium': 14}
 
 #: 能编出来的格式，PIL 的格式名。
 FORMATS = {'png': 'PNG', 'jpeg': 'JPEG', 'webp': 'WEBP'}
