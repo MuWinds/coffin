@@ -429,6 +429,47 @@ def slice_experts(tensor: torch.Tensor, local_experts: Sequence[int] | None,
     return tensor.index_select(0, index)
 
 
+def slice_expert_span(tensor: torch.Tensor, span: tuple[int, int],
+                      total_intermediate: int) -> torch.Tensor:
+    """沿专家栈的 intermediate 轴切出本 rank 那一段（TP 分片）。
+
+    与 :func:`slice_experts` 的 EP 分片是**正交**的两件事：EP 沿第 0 维切专家号，
+    这里沿中间维度切每个专家的宽度，四个 rank 加起来才是完整的专家。
+
+    ``gate_up`` 是 ``[E, 2*I, H]``，前 ``I`` 行是 gate、后 ``I`` 行是 up；切片必须
+    在两半里**同位置**各切一段再拼回来（``[gate_span | up_span]``），否则
+    ``up_gate.chunk(2, dim=-1)`` 会把 gate 的后半当成 up 的前半——形状全对，结果全错。
+    ``down`` 是 ``[E, H, I]``，中间维度就是 K，直接切第 2 维。
+
+    Args:
+        tensor: 融合专家栈，``[E, 2*I, H]`` 或 ``[E, H, I]``。
+        span: ``(lo, hi)``，本 rank 负责的 intermediate 行区间，左闭右开。
+        total_intermediate: ``config.moe_intermediate_size``，用来分辨两种形状。
+
+    Returns:
+        切好并 ``contiguous`` 的栈；``gate_up`` 的宽度是 ``2*(hi-lo)``。
+
+    Raises:
+        ValueError: 不是三维、两种形状都不匹配，或 ``span`` 越界 / 为空。
+    """
+    if tensor.dim() != 3:
+        raise ValueError(f"专家栈必须是三维，收到 {tuple(tensor.shape)}")
+    lo, hi = int(span[0]), int(span[1])
+    if lo < 0 or hi <= lo or hi > total_intermediate:
+        raise ValueError(
+            f"expert span {span} 越界：intermediate 是 {total_intermediate}")
+    n, k = int(tensor.shape[1]), int(tensor.shape[2])
+    if n == 2 * total_intermediate:
+        gate = tensor[:, lo:hi, :]
+        up = tensor[:, total_intermediate + lo:total_intermediate + hi, :]
+        return torch.cat([gate, up], dim=1).contiguous()
+    if k == total_intermediate:
+        return tensor[:, :, lo:hi].contiguous()
+    raise ValueError(
+        f"专家栈 {tuple(tensor.shape)} 既不是 gate_up（N={2 * total_intermediate}）"
+        f"也不是 down（K={total_intermediate}）")
+
+
 def load_into(model: torch.nn.Module, source: TensorSource, config: TextConfig,
               local_experts: Sequence[int] | None = None,
               prepare: callable | None = None,
@@ -521,6 +562,152 @@ def load_into(model: torch.nn.Module, source: TensorSource, config: TextConfig,
     return {"loaded": loaded, "skipped": len(plan_result.skipped),
             "ngram": len(plan_result.ngram), "experts": local_experts,
             "quantized": len(provided)}
+
+
+def _quantize_moe_stack(w: torch.Tensor, scale: torch.Tensor | None = None) -> "QWeightMoE":
+    """把 ``[E, N, K]`` 的专家栈量化成 int8 加逐行 scale。
+
+    逐专家做而不是一次做整栈：整栈的 fp32 中量是 ``E * N * K * 4``（256 专家、1024
+    输出行、2048 深度是 8 GiB），一张 32 GiB 卡装完权重之后已经没有这块地方；逐专家
+    的临时量只是 ``N * K * 4``（8 MiB）。
+
+    Args:
+        w: 融合的专家栈，``[E, N, K]``，任意浮点 dtype，必须在目标设备上。
+        scale: 逐行量化因子的外部版本 ``[E, N]``，已除过 127。``None`` 表示按
+            ``w`` 自己的每行 absmax 算。TP 切 K 轴时必须由调用方给 —— 切片后的
+            行变窄，逐行 absmax 跟着变，量化值就不再与单卡那份一致了。
+
+    Returns:
+        :class:`~int8_weights.QWeightMoE`；布局就是盘上那份 ``nk``，不再转置。
+
+    Raises:
+        ValueError: 不是三维张量。二维专家栈会被当成「每个专家只有一行」量化掉，
+            形状照样合法、每个专家都用错权重。
+    """
+    from int8_weights import QWeightMoE
+
+    if w.dim() != 3:
+        raise ValueError(f"专家栈必须是 [E, N, K]，收到 {tuple(w.shape)}")
+    experts, n, k = w.shape
+    wq = torch.empty(w.shape, dtype=torch.int8, device=w.device)
+    scale_out = torch.empty((experts, n), dtype=torch.float32, device=w.device)
+    for e in range(experts):
+        wf = w[e].float()
+        s = (wf.abs().amax(-1).clamp_min(1e-8) / 127.0
+             if scale is None else scale[e].to(w.device))
+        wq[e] = (wf / s[:, None]).round().clamp_(-127, 127).to(torch.int8)
+        scale_out[e] = s
+    return QWeightMoE(wq, scale_out, k=int(k))
+
+
+def attach_quantized(model: torch.nn.Module, source: TensorSource, config: TextConfig,
+                     local_experts: Sequence[int] | None = None,
+                     max_layers: int | None = None,
+                     with_lm_head: bool = True,
+                     with_mtp: bool = False,
+                     expert_span: tuple[int, int] | None = None) -> dict:
+    """把源里的 bf16 权重量化成 int8 并挂到已经释放占位的模块上。
+
+    这是 ``quant=True`` 那条路的第二步：第一步是 :func:`load_into`，它按
+    :func:`quantized_param_keys` 把「由量化权重供货」的键从计划里摘掉、装完其余参数；
+    这里再按同一份计划把这些键的源张量量化后交给 ``set_quantized``。两步用**同一个**
+    :func:`plan`，所以「装 bf16 的参数」与「量化挂载的参数」不会出现两套口径。
+
+    Args:
+        model: 用 ``quantized=True`` 建出来的模型（``CausalLM`` 或带前缀的单层）。
+        source: 张量源；bf16 checkpoint 与 int8 产物都行，量化在这里现做。
+        config: 文本配置，专家数与层数从它取。
+        local_experts: EP 分片时本 rank 持有的全局专家号；专家栈按它切。
+        max_layers: 只挂前 N 层；裁层跑通时与 :func:`load_into` 保持一致。
+        with_lm_head: 是否挂 ``lm_head``；与 :func:`load_into` 保持一致。
+        with_mtp: 是否挂 ``mtp.*``；与 :func:`load_into` 保持一致。
+        expert_span: TP 分片时本 rank 的 intermediate 区间，见
+            :func:`slice_expert_span`；``None`` 表示每个专家全量持有。量化发生在切片
+            **之后**，所以每张卡只量化自己那 ``I/world`` 列，盘上也不需要另一份产物。
+
+    Returns:
+        ``{"dense_int8": n, "moe_int8": n}``，挂上的稠密投影数与专家栈数，供启动日志
+        核对「该量的都量了」。
+
+    Raises:
+        ValueError: 模型不是量化建的（没有模块声明 ``owns_quantized_weight``），
+            或者专家栈不是三维。
+        KeyError: 某个量化模块在计划里找不到源张量——说明规划口径与建模型时的口径
+            不一致，此时静默跳过会让那个投影在前向里报「没有权重」。
+    """
+    from int8_weights import QWeight
+
+    provided = quantized_param_keys(model)
+    if not provided:
+        raise ValueError(
+            "attach_quantized 只用于 quantized=True 建出来的模型：没有任何模块声明 "
+            "owns_quantized_weight，说明 bf16 占位还在，再挂一份 int8 权重等于让显存"
+            "里同时留两份。")
+    plan_result = plan(source, config, local_experts, with_lm_head=with_lm_head,
+                       max_layers=max_layers, with_mtp=with_mtp)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    mparams = list(model.parameters())
+    if mparams:
+        device = mparams[0].device
+
+    dense = 0
+    for name in provided:
+        checkpoint_key = plan_result.assignments.get(name)
+        if checkpoint_key is None:
+            raise KeyError(
+                f"{name} 在源里没有对应张量；量化路径下每一个已释放的占位都必须有"
+                f"供货，缺一个就会在第一次前向时变成「没有权重」。")
+        module = model.get_submodule(name[:-len(".weight")])
+        w = source.get(checkpoint_key).to(device=device, dtype=torch.bfloat16)
+        module.set_quantized(QWeight.quantize(w))
+        del w
+        dense += 1
+
+    stacks: dict[str, dict[str, str]] = {}
+    for target, checkpoint_key in plan_result.assignments.items():
+        if target.endswith(EXPERT_TENSORS[0]):
+            stem = "gate_up_proj"
+        elif target.endswith(EXPERT_TENSORS[1]):
+            stem = "down_proj"
+        else:
+            continue
+        stacks.setdefault(target.rsplit(".", 1)[0], {})[stem] = checkpoint_key
+
+    moe = 0
+    for prefix, keys in stacks.items():
+        experts = model.get_submodule(prefix)
+        quantized_stacks = {}
+        for stem in ("gate_up_proj", "down_proj"):
+            key = keys.get(stem)
+            if key is None:
+                raise KeyError(f"{prefix} 缺 {stem} 的源张量，专家栈只能成对挂载")
+            w = source.get(key)
+            w = slice_experts(w, plan_result.experts.get(f"{prefix}.{stem}"),
+                              config.num_experts)
+            pre_scale = None
+            if expert_span is not None:
+                if int(w.shape[2]) == config.moe_intermediate_size:
+                    # down 沿 K 切：逐行 absmax 会随行变窄而变，先按完整行算好再切，
+                    # 这样落盘的 int8 值与单卡逐位相同，TP 只改变求和顺序。逐专家
+                    # 循环是为了不把整栈 fp32（1 GiB）摊在显存/内存上。
+                    pre_scale = torch.empty((w.shape[0], w.shape[1]),
+                                            dtype=torch.float32)
+                    for e in range(w.shape[0]):
+                        pre_scale[e] = (w[e].float().abs().amax(-1).clamp_min(1e-8)
+                                        / 127.0)
+                # 先切再上卡：一张卡只需要自己那 I/world 列的 bf16，别的 rank 的
+                # 那几列连读都不读。反过来的话 8 层的 bf16 专家栈是 6.4 GiB，
+                # 四卡各搬一份完整的，等于白花三份带宽。
+                w = slice_expert_span(w, expert_span, config.moe_intermediate_size)
+            w = w.to(device=device, dtype=torch.bfloat16)
+            quantized_stacks[stem] = _quantize_moe_stack(w, pre_scale)
+            del w
+        experts.set_quantized(quantized_stacks["gate_up_proj"],
+                              quantized_stacks["down_proj"])
+        moe += 1
+
+    return {"dense_int8": dense, "moe_int8": moe}
+
 
 
 def _gather_ngram(source: TensorSource,

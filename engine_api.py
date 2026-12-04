@@ -511,3 +511,10 @@ from models.qwen4exp import Qwen4Engine, load_weights as _qwen4exp_load_weights 
 
 register(("qwen3_5", "qwen35"), Qwen35, _qwen35_load_weights)
 register(("qwen4_exp", "qwen4exp"), Qwen4Engine, _qwen4exp_load_weights)
+# Qwen4-35B-A3B（2026-12-04 开源）的 ``model_type`` 是 ``qwen4_moe``、文本塔是
+# ``qwen4_moe_text``，与 Qwen3.8-Flash-Next 的 ``qwen4_exp`` 不是同一串字面量，但装的
+# 是同一族几何（PLE + n-gram、hyper-connections、QSA/GDN 混合、256 专家融合栈）。
+# 实测 1466 个 checkpoint 张量逐个落位：974 个文本张量全数命中，跳过的 364 个恰好是
+# 视觉塔 333 加 MTP 31。所以这里登记别名，而不是让兜底规则把它当成 qwen3_5——那条
+# 路径不会报警，只会拿一套形状压根不同的实现去服务。
+register(("qwen4_moe", "qwen4moe"), Qwen4Engine, _qwen4exp_load_weights)
