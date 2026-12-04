@@ -82,60 +82,111 @@ class TextTower:
 
         sh = Shards(path)
         t0 = time.time()
-        self.embed = eng.to_dev(sh.raw('language_model.embed_tokens.weight'), BF16)
-        self.final_gain = eng.to_dev(gain_of(sh.raw('language_model.norm.weight')), BF16)
-        self.layers = [self._load_layer(sh, i) for i in range(len(self.kinds))]
+        # 词表 248320×4096 bf16 占 1.9 GiB 显存，每次仅查几十个 token；留宿主 memmap
+        # 按 id 切片后上传几百 KB，省掉约 2 GiB 显存和 ~1.5 s 装载时间。
+        self._embed_sh = sh
+        self._embed_host = sh.raw('language_model.embed_tokens.weight')
+        self.final_gain = eng.to_dev(gain_of(sh.raw('language_model.norm.weight')), BF16,
+                                     exact=True)
+        self.layers = self._load_all_layers(sh)
+        sh.close_files()
         if verbose:
             n = sum(a.numel for L in self.layers for a in L.values() if isinstance(a, Array))
             print(f'[text] {len(self.layers)} layers, {n / 1e9:.2f}B 权重, '
                   f'{time.time() - t0:.1f}s', flush=True)
 
-    def _load_layer(self, sh: Shards, i: int) -> dict[str, Any]:
-        """把一层（含 MLP）的全部权重搬上设备。
+    def _load_all_layers(self, sh: Shards) -> list[dict[str, Any]]:
+        """双缓冲流式把全部 32 层权重装进精确分配的设备显存。"""
+        tasks = []
+        layers: list[dict[str, Any]] = []
+        q_splits: list[tuple[int, str]] = []
+        for i in range(len(self.kinds)):
+            p = f'language_model.layers.{i}.'
+            kind = 'linear' if self.kinds[i].startswith('linear') else 'full'
+            w: dict[str, Any] = {'kind': kind}
+            layers.append(w)
 
-        Args:
-            sh: 权重索引。
-            i: 层号。
+            def add_raw(layer_idx: int, tag: str, name: str, dtype=BF16) -> None:
+                path_f, off, shape, _, _ = sh.meta(name)
+                tasks.append(((layer_idx, tag), shape, dtype,
+                              lambda dst, _n=name: sh.pread_bytes(_n, dst),
+                              (str(path_f), off, 0), None))
 
-        Returns:
-            ``name -> Array`` 的字典；``kind`` 键带 mixer 类型。
-        """
-        eng = self.eng
-        p = f'language_model.layers.{i}.'
-        kind = 'linear' if self.kinds[i].startswith('linear') else 'full'
-        w: dict[str, Any] = {'kind': kind}
-        w['ln1'] = eng.to_dev(gain_of(sh.raw(p + 'input_layernorm.weight')), BF16)
-        w['ln2'] = eng.to_dev(gain_of(sh.raw(p + 'post_attention_layernorm.weight')), BF16)
-        if kind == 'linear':
-            q = 'linear_attn.'
-            w['qkv'] = eng.to_dev(sh.raw(p + q + 'in_proj_qkv.weight'), BF16)
-            w['z'] = eng.to_dev(sh.raw(p + q + 'in_proj_z.weight'), BF16)
-            w['b'] = eng.to_dev(sh.raw(p + q + 'in_proj_b.weight'), BF16)
-            w['a'] = eng.to_dev(sh.raw(p + q + 'in_proj_a.weight'), BF16)
-            taps = sh.raw(p + q + 'conv1d.weight')
-            conv_dim = 2 * self.nk * self.dk + self.nv * self.dv
-            w['taps'] = eng.to_dev(bf16_to_f32(taps).reshape(conv_dim, 4), F32)
-            w['A_log'] = eng.to_dev(bf16_to_f32(sh.raw(p + q + 'A_log')), F32)
-            w['dt_bias'] = eng.to_dev(bf16_to_f32(sh.raw(p + q + 'dt_bias')), F32)
-            w['gnorm'] = eng.to_dev(sh.raw(p + q + 'norm.weight'), BF16)
-            w['o'] = eng.to_dev(sh.raw(p + q + 'out_proj.weight'), BF16)
-        else:
-            a = 'self_attn.'
-            raw = sh.raw(p + a + 'q_proj.weight')
-            wide = bf16_to_f32(raw).reshape(self.nh, 2 * self.hd, self.hidden)
-            w['q'] = eng.to_dev(to_bf16(wide[:, :self.hd].reshape(self.nh * self.hd, -1)), BF16)
-            w['gate'] = eng.to_dev(to_bf16(wide[:, self.hd:].reshape(self.nh * self.hd, -1)),
-                                   BF16)
-            w['k'] = eng.to_dev(sh.raw(p + a + 'k_proj.weight'), BF16)
-            w['v'] = eng.to_dev(sh.raw(p + a + 'v_proj.weight'), BF16)
-            w['o'] = eng.to_dev(sh.raw(p + a + 'o_proj.weight'), BF16)
-            w['qnorm'] = eng.to_dev(gain_of(sh.raw(p + a + 'q_norm.weight')), BF16)
-            w['knorm'] = eng.to_dev(gain_of(sh.raw(p + a + 'k_norm.weight')), BF16)
-        m = 'mlp.'
-        w['mg'] = eng.to_dev(sh.raw(p + m + 'gate_proj.weight'), BF16)
-        w['mu'] = eng.to_dev(sh.raw(p + m + 'up_proj.weight'), BF16)
-        w['md'] = eng.to_dev(sh.raw(p + m + 'down_proj.weight'), BF16)
-        return w
+            def add_gain(layer_idx: int, tag: str, name: str) -> None:
+                path_f, off, shape, _, _ = sh.meta(name)
+
+                def _fn(dst: np.ndarray, _n=name) -> None:
+                    raw = sh.pread_array(_n)
+                    g = gain_of(raw)
+                    dst[:] = g.view(np.uint8).reshape(-1)
+
+                tasks.append(((layer_idx, tag), shape, BF16, _fn, (str(path_f), off, 0), None))
+
+            add_gain(i, 'ln1', p + 'input_layernorm.weight')
+            add_gain(i, 'ln2', p + 'post_attention_layernorm.weight')
+            if kind == 'linear':
+                q = 'linear_attn.'
+                add_raw(i, 'qkv', p + q + 'in_proj_qkv.weight')
+                add_raw(i, 'z', p + q + 'in_proj_z.weight')
+                add_raw(i, 'b', p + q + 'in_proj_b.weight')
+                add_raw(i, 'a', p + q + 'in_proj_a.weight')
+                conv_dim = 2 * self.nk * self.dk + self.nv * self.dv
+
+                tname = p + q + 'conv1d.weight'
+                pf_t, off_t, _, _, _ = sh.meta(tname)
+
+                def _taps_fn(dst: np.ndarray, _n=tname, _cd=conv_dim) -> None:
+                    arr = bf16_to_f32(sh.pread_array(_n)).reshape(_cd, 4)
+                    dst[:] = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint8).reshape(-1)
+
+                tasks.append(((i, 'taps'), (conv_dim, 4), F32, _taps_fn, (str(pf_t), off_t, 0), None))
+                for tag, key in (('A_log', 'A_log'), ('dt_bias', 'dt_bias')):
+                    pf_k, off_k, shape, _, _ = sh.meta(p + q + key)
+
+                    def _f32_fn(dst: np.ndarray, _n=p + q + key) -> None:
+                        arr = bf16_to_f32(sh.pread_array(_n))
+                        dst[:] = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint8).reshape(-1)
+
+                    tasks.append(((i, tag), shape, F32, _f32_fn, (str(pf_k), off_k, 0), None))
+                add_raw(i, 'gnorm', p + q + 'norm.weight')
+                add_raw(i, 'o', p + q + 'out_proj.weight')
+            else:
+                a = 'self_attn.'
+                qname = p + a + 'q_proj.weight'
+                q_splits.append((i, qname))
+                add_raw(i, 'k', p + a + 'k_proj.weight')
+                add_raw(i, 'v', p + a + 'v_proj.weight')
+                add_raw(i, 'o', p + a + 'o_proj.weight')
+                add_gain(i, 'qnorm', p + a + 'q_norm.weight')
+                add_gain(i, 'knorm', p + a + 'k_norm.weight')
+            m = 'mlp.'
+            add_raw(i, 'mg', p + m + 'gate_proj.weight')
+            add_raw(i, 'mu', p + m + 'up_proj.weight')
+            add_raw(i, 'md', p + m + 'down_proj.weight')
+
+        # q_proj 按头在 uint16 位级直接拆成 q 与 gate，不做 bf16->fp32->bf16 往返。
+        nh, hd, hid = self.nh, self.hd, self.hidden
+        q_cache: dict[int, np.ndarray] = {}
+        for i, qname in q_splits:
+            pf_q, off_q, _, _, _ = sh.meta(qname)
+
+            def _q_fn(dst: np.ndarray, _i=i, _n=qname) -> None:
+                raw = sh.pread_array(_n).reshape(nh, 2 * hd, hid)
+                q_part = np.ascontiguousarray(raw[:, :hd, :]).reshape(nh * hd, hid)
+                q_cache[_i] = np.ascontiguousarray(raw[:, hd:, :]).reshape(nh * hd, hid)
+                dst[:] = q_part.view(np.uint8).reshape(-1)
+
+            def _g_fn(dst: np.ndarray, _i=i) -> None:
+                g_part = q_cache.pop(_i)
+                dst[:] = g_part.view(np.uint8).reshape(-1)
+
+            tasks.append(((i, 'q'), (nh * hd, hid), BF16, _q_fn, (str(pf_q), off_q, 0), None))
+            tasks.append(((i, 'gate'), (nh * hd, hid), BF16, _g_fn, (str(pf_q), off_q, 1), None))
+
+        loaded = self.eng.stream_weights(tasks)
+        for (layer_idx, tag), arr in loaded.items():
+            layers[layer_idx][tag] = arr
+        return layers
 
     def rope_tables(self, count: int) -> tuple[np.ndarray, np.ndarray]:
         """``[count, rot]`` 的 cos/sin 表（fp32，后半与前半相同）。
@@ -170,8 +221,8 @@ class TextTower:
         cos, sin = self.rope_tables(s)
         cos_d = eng.to_dev(cos, F32)
         sin_d = eng.to_dev(sin, F32)
-        id_d = eng.to_dev(np.ascontiguousarray(ids, dtype=np.int32), I32)
-        x = eng.moss.embed(id_d, self.embed)
+        emb_host = np.ascontiguousarray(self._embed_host[ids])
+        x = eng.to_dev(emb_host, BF16)
         for i, L in enumerate(self.layers):
             t0 = time.time()
             n = eng.rms(x, L['ln1'], eps=self.eps)

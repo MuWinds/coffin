@@ -33,7 +33,7 @@ from models.qwen4exp.checkpoint import StreamingSource
 from models.qwen4exp.config import TextConfig
 from models.qwen4exp.model import (CausalLM, ModelStates, causal_mask,
                                    paged_layer_states)
-from models.qwen4exp.weights import load_into, read_config
+from models.qwen4exp.weights import attach_quantized, load_into, read_config
 
 
 def load_weights(model_dir, quant: bool = False, weight_dtype=None,
@@ -48,9 +48,11 @@ def load_weights(model_dir, quant: bool = False, weight_dtype=None,
 
     Args:
         model_dir: checkpoint 目录。
-        quant: 是否期望 int8 量化产物。本 lane 不接量化装载，所以 ``True`` 直接抛
-            ``NotImplementedError``——静默按 bf16 读会先花几十分钟，然后在
-            ``Tried to allocate`` 上失败，而那个错看不出根因是「量化没接上」。
+        quant: 是否走 int8 权重路径。``True`` 时模型按 ``quantized=True`` 建（稠密投影
+            与 ``lm_head`` / ``embed_tokens`` 的 bf16 占位在构造时释放），权重由
+            :func:`models.qwen4exp.weights.attach_quantized` 从 bf16 checkpoint 现量化
+            后挂上；``False`` 走原来的 bf16 流式装载。两条路读的是同一份 checkpoint，
+            所以不需要在盘上另存一份 nk 产物。
         weight_dtype: 稠密张量的计算 dtype。本族的装载器按目标参数自己的 dtype
             落盘，所以这里只接受 ``None``。
         vision: 是否加载视觉塔。本 lane 只做文本，``True`` 抛
@@ -58,21 +60,15 @@ def load_weights(model_dir, quant: bool = False, weight_dtype=None,
         vision_quant: 视觉塔的 int8 开关，本 lane 不加载视觉塔，忽略。
 
     Returns:
-        ``{"source": StreamingSource, "config": dict, "model_dir": str}``。
-        ``source`` 只持有分片 header 索引，一个张量都没读。
+        ``{"source": StreamingSource, "config": dict, "model_dir": str,
+        "quant": bool}``。``source`` 只持有分片 header 索引，一个张量都没读。
 
     Raises:
-        NotImplementedError: 要求量化权重、要求视觉塔，或者要求了一个非 ``None``
-            的 ``weight_dtype``。
+        NotImplementedError: 要求视觉塔，或者要求了一个非 ``None`` 的 ``weight_dtype``。
         ImportError: 环境里没有 ``safetensors``（本机开发机就是这样），由
             ``checkpoint.build_index`` 抛出。
         FileNotFoundError: 目录里一个 safetensors 分片都没有。
     """
-    if quant:
-        raise NotImplementedError(
-            "qwen4exp 的 int8 装载还没接：量化产物由 proj.set_quantized 供货，"
-            "走的是量化那条路（M0/M2），本 lane 只有 bf16 流式装载。"
-            "真机部署请先用 --no-quant 跑通，再等量化产物接上。")
     if vision:
         raise NotImplementedError(
             "本 lane 只接文本塔：视觉塔要 enable_vision + image_embeds，"
@@ -82,7 +78,7 @@ def load_weights(model_dir, quant: bool = False, weight_dtype=None,
             "本族的流式装载按目标参数自己的 dtype 落盘，不提供全局 dtype 覆盖；"
             f"收到 weight_dtype={weight_dtype!r}。")
     return {"source": StreamingSource(model_dir), "config": read_config(model_dir),
-            "model_dir": str(model_dir)}
+            "model_dir": str(model_dir), "quant": bool(quant)}
 
 
 def _slice_rows(states: ModelStates, index: int) -> ModelStates:
@@ -185,7 +181,10 @@ class Qwen4Engine:
     def __init__(self, model_dir_or_model, max_seq: int = 4096, bench: bool = True,
                  weights: dict | None = None, paged: bool = False,
                  quant: bool = False, stream_ngram: bool | None = None,
-                 ple_tables: dict[int, object] | None = None) -> None:
+                 ple_tables: dict[int, object] | None = None,
+                 expert_span: tuple[int, int] | None = None,
+                 combine: callable | None = None,
+                 max_layers: int | None = None) -> None:
         """接上一个已经建好的 ``CausalLM``，或者从一个 checkpoint 目录建一个。
 
         Args:
@@ -208,7 +207,7 @@ class Qwen4Engine:
 
         Raises:
             NotImplementedError: ``paged`` 为真、checkpoint 绑定了词表嵌入、PLE 需要
-                流式表但没给 ``ple_tables``，或者请求的量化/视觉装载还没接。
+                流式表但没给 ``ple_tables``，或者请求了视觉装载（本 lane 不做）。
             ValueError: ``max_seq`` 非正，或者注入的模型没有参数（拿不到设备）。
         """
         if int(max_seq) <= 0:
@@ -228,6 +227,10 @@ class Qwen4Engine:
         self.vision = None
         self.vision_sd: dict = {}
         self._ple_tables = ple_tables
+        self._expert_span = None if expert_span is None else (int(expert_span[0]),
+                                                             int(expert_span[1]))
+        self._combine = combine
+        self._max_layers = None if max_layers is None else int(max_layers)
         self.load_report: dict | None = None
 
         if isinstance(model_dir_or_model, torch.nn.Module):
@@ -263,7 +266,9 @@ class Qwen4Engine:
         Args:
             model_dir: checkpoint 目录。
             weights: :func:`load_weights` 的返回值；``None`` 时自己调一次。
-            quant: 透传给 :func:`load_weights`；给了 ``weights`` 时不起作用。
+            quant: 透传给 :func:`load_weights`；给了 ``weights`` 时不起作用。为真时模型
+                按 ``quantized=True`` 建，专家栈由 ``skip_experts`` 交给
+                :func:`~models.qwen4exp.weights.attach_quantized`。
             stream_ngram: 见构造器。
 
         Returns:
@@ -279,6 +284,14 @@ class Qwen4Engine:
             weights = load_weights(model_dir, quant=quant)
         raw = weights.get("config") or read_config(model_dir)
         cfg = TextConfig.from_dict(raw.get("text_config", raw))
+        if self._max_layers is not None:
+            # 裁层跑通：只在探针里有，生产一律 None。层数、层型表与 MTP 必须一起改——
+            # 只改层数会让 ``layer_types`` 长度对不上，而 MTP 的层号比任何 max_layers
+            # 都大，留着它规划会把一堆无处安放的张量算进来。
+            n = max(1, min(self._max_layers, cfg.num_hidden_layers))
+            cfg.num_hidden_layers = n
+            cfg.layer_types = list(cfg.layer_types)[:n]
+            cfg.mtp_num_hidden_layers = 0
         if cfg.tie_word_embeddings:
             # ``CausalLM`` 永远建一个独立的 lm_head，没有绑定分支；装作支持会让
             # 1.27 GB 的 lm_head 停在 ``normal_(0.02)`` 的随机值上，logits 看着
@@ -294,9 +307,26 @@ class Qwen4Engine:
                 "本 lane 不提供。要么传 ple_tables={层号: HostNGramTable}"
                 "（表本身由 weights.load_host_ngram_table 建），"
                 "要么用一个 ple_layer_ids 为空的配置。")
-        model = CausalLM(cfg, stream_ngram=stream)
+        model = CausalLM(cfg, stream_ngram=stream, quantized=bool(quant),
+                         combine=self._combine)
         model.to(_device)
-        self.load_report = dict(load_into(model, weights["source"], cfg))
+        report = dict(load_into(model, weights["source"], cfg,
+                                skip_experts=bool(quant),
+                                max_layers=self._max_layers))
+        if quant:
+            # 稠密投影与 lm_head / embed_tokens 的占位已在构造时释放，bf16 那一半参数
+            # 由 load_into 装完；这里补上它们的 int8 版本，也就是 w8a8/w8a16 共用的
+            # 那份权重。专家栈走 QWeightMoE，同样在这一步挂上（TP 分片时只挂本 rank
+            # 的 intermediate 段，见 weights.slice_expert_span）。
+            report.update(attach_quantized(model, weights["source"], cfg,
+                                           expert_span=self._expert_span,
+                                           max_layers=self._max_layers))
+        elif self._expert_span is not None:
+            raise NotImplementedError(
+                "expert_span 只在 int8 路径上成立：bf16 的专家栈是 nn.Parameter，"
+                "形状在建模型时就定成了完整的 [E, 2*I, H]，装载阶段切一半会对不上。"
+                "要跑 TP 请同时开 quant=True。")
+        self.load_report = report
         return model.eval()
 
     def _live(self) -> CausalLM:

@@ -23,7 +23,7 @@ from dataclasses import dataclass
 QUALITIES = ('low', 'medium', 'high', 'auto')
 
 #: 快档对应的步数，其余档位落到服务端的 ``--steps``。
-FAST_STEPS = {'low': 12, 'medium': 20}
+FAST_STEPS = {'low': 12, 'medium': 16}
 
 #: 能编出来的格式，PIL 的格式名。
 FORMATS = {'png': 'PNG', 'jpeg': 'JPEG', 'webp': 'WEBP'}

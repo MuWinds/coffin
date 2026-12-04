@@ -61,14 +61,16 @@ class Buffer:
         requested: 调用方请求的字节数，诊断用。
     """
 
-    __slots__ = ("ptr", "nbytes", "requested", "_allocator", "_closed")
+    __slots__ = ("ptr", "nbytes", "requested", "_allocator", "_closed", "_exact")
 
-    def __init__(self, ptr: int, nbytes: int, requested: int, allocator: "Allocator") -> None:
+    def __init__(self, ptr: int, nbytes: int, requested: int, allocator: "Allocator",
+                 exact: bool = False) -> None:
         self.ptr = ptr
         self.nbytes = nbytes
         self.requested = requested
         self._allocator = allocator
         self._closed = False
+        self._exact = exact
 
     def close(self) -> None:
         """把这块内存还给分配器。幂等。
@@ -181,6 +183,29 @@ class Allocator:
         self.peak = max(self.peak, self.live + self.retained)
         return Buffer(ptr, size, nbytes, self)
 
+    def malloc_exact(self, nbytes: int) -> Buffer:
+        """按 256 字节对齐精确分配一块长寿命设备内存，不进 2 的幂池。
+
+        权重张量尺寸（如 48 MiB、96 MiB）走 2 的幂池会多占 33%~78% 显存，
+        导致 32 GiB 卡装不下多块模型。此接口直接向驱动精确分配并在释放时归还驱动。
+
+        Args:
+            nbytes: 请求字节数，必须为正。
+
+        Returns:
+            精确尺寸的所有权凭证。
+
+        Raises:
+            RtError: 尺寸非法或显存不足。
+        """
+        if nbytes <= 0:
+            raise RtError(f"Allocator.malloc_exact({nbytes}): size must be positive")
+        size = (nbytes + _MIN_BUCKET - 1) & ~(_MIN_BUCKET - 1)
+        ptr = self._rt.malloc(size)
+        self.live += size
+        self.peak = max(self.peak, self.live + self.retained)
+        return Buffer(ptr, size, nbytes, self, exact=True)
+
     def free(self, buffer: Buffer) -> None:
         """回收一块由本池发出的内存。
 
@@ -193,7 +218,7 @@ class Allocator:
         size = buffer.nbytes
         buffer._allocator = None                  # noqa: SLF001 - 防止再次回收
         self.live -= size
-        if self.retained + size > self._retain:
+        if buffer._exact or self.retained + size > self._retain:  # noqa: SLF001 - 精确块直接归还驱动
             self._rt.free(buffer.ptr)
             return
         self._free.setdefault(size, []).append(buffer.ptr)
@@ -206,7 +231,6 @@ class Allocator:
                 self._rt.free(ptr)
         self._free.clear()
         self.retained = 0
-        self.live = 0
 
     def stats(self) -> str:
         """返回一行诊断：档位分布、在用与保留量、峰值、外来释放次数。"""

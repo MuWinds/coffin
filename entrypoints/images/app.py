@@ -42,18 +42,18 @@ class ImageService:
     """
 
     def __init__(self, model_dir: str, device: int = 0, keep: tuple[str, ...] = (),
-                 steps: int = 28, guidance: float = 3.0, skip_layer: int = 22,
-                 verbose: bool = False) -> None:
+                 steps: int = 20, guidance: float = 3.0, skip_layer: int = 22,
+                 cfg_reuse: bool = True, verbose: bool = False) -> None:
         """只记参数，不碰设备。
 
         Args:
             model_dir: ``MOSS-Image-SFT`` 目录。
             device: 卡号。
-            keep: 常驻哪几块。默认空：这张卡文本塔单独就 18.0 GiB，装不下第二块，
-                所以逐请求装卸；一批多张时靠 ``keep_loaded`` 在请求内复用。
+            keep: 常驻哪几块。精确显存分配后三块共占 ~23 GiB，32 GiB 卡可全常驻。
             steps: 默认步数。
             guidance: 默认 CFG。
             skip_layer: uncond 分支跳过的层。
+            cfg_reuse: 是否开启后段 CFG 增量复用。
             verbose: 让模型逐层打印耗时。
         """
         self.model_dir = model_dir
@@ -62,6 +62,7 @@ class ImageService:
         self.steps = steps
         self.guidance = guidance
         self.skip_layer = skip_layer
+        self.cfg_reuse = bool(cfg_reuse)
         self.verbose = verbose
         self.lock = threading.Lock()
         self.eng = None
@@ -150,7 +151,8 @@ class ImageService:
                     lat = self.pipe.sample(ctx, nctx, height=req.height, width=req.width,
                                            steps=req.steps, guidance=req.guidance,
                                            seed=seed, skip_layer=self.skip_layer,
-                                           on_step=step, keep_loaded=True)
+                                           on_step=step, keep_loaded=True,
+                                           cfg_reuse=self.cfg_reuse)
                     img = self.pipe.decode(lat, keep_loaded=True)
                     images.append(img)
                     seconds.append(round(time.time() - t0, 2))
@@ -378,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def build_server(host: str, port: int, service: ImageService, *,
-                 served_name: str = 'moss-image-sft', steps: int = 28,
+                 served_name: str = 'moss-image-sft', steps: int = 20,
                  guidance: float = 3.0, max_n: int = 10,
                  files_dir: str | None = None, base_url: str = ''):
     """装配好 HTTP 服务（不 ``serve_forever``，测试自己起线程）。

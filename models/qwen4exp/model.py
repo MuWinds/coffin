@@ -297,6 +297,17 @@ class TextModel(nn.Module):
         self._paged_max_seq: int | None = None
         if quantized:
             self.release_quantized_placeholders()
+            # 专家栈的占位是 **meta** 张量（``moe.Experts`` 在量化路径下用
+            # ``torch.device("meta")`` 建，为的是不在构造时就索要 8 层的显存）。它不能
+            # 留到 ``model.to(device)``：``Module._apply`` 会去拷它，报
+            # ``NotImplementedError: Cannot copy out of meta tensor; no data!``——而那时
+            # 还没轮到 ``attach_quantized`` 供货。所以在这里摘成 ``None``，让真正的
+            # int8 栈只能由 ``Experts.set_quantized`` 挂上。
+            for module in self.modules():
+                for name in ("gate_up_proj", "down_proj"):
+                    param = getattr(module, name, None)
+                    if isinstance(param, torch.nn.Parameter) and param.device.type == "meta":
+                        setattr(module, name, None)
 
     def enable_paged_kv(self, max_seq: int) -> None:
         """把 QSA 的 KV / 索引 key 换成分页池，必须在第一次前向之前调用。

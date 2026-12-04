@@ -294,18 +294,18 @@ class GemmOps:
         Raises:
             ShapeError: 维度、dtype、连续性不符。
         """
-        m, k, n = self._operands(xq, wtn, T.I8, "i8")
+        m, k, n, ldb, lda = self._operands_strided(xq, wtn, T.I8, "i8")
         if acc is None:
             acc = T.new_empty(xq, (m, n), T.I32C)
-        self._check_out(acc, (m, n), T.I32C, "acc")
+        ldc = self._check_out_strided(acc, (m, n), T.I32C, "acc")
         if m == 0 or n == 0:
             return acc
         self.cublas.set_stream(stream)
         self.cublas.gemm_ex(m=n, n=m, k=k,
                             alpha=ctypes.byref(self._one_i), beta=ctypes.byref(self._zero_i),
-                            a=T.ptr_of(wtn), a_type=CUDA_R_8I, lda=k,
-                            b=T.ptr_of(xq), b_type=CUDA_R_8I, ldb=k,
-                            c=T.ptr_of(acc), c_type=CUDA_R_32I, ldc=n,
+                            a=T.ptr_of(wtn), a_type=CUDA_R_8I, lda=lda,
+                            b=T.ptr_of(xq), b_type=CUDA_R_8I, ldb=ldb,
+                            c=T.ptr_of(acc), c_type=CUDA_R_32I, ldc=ldc,
                             compute=_compute_code("32i"), transa=OP_T, transb=OP_N)
         return acc
 
@@ -330,27 +330,27 @@ class GemmOps:
         Raises:
             ShapeError: 维度、dtype、连续性不符。
         """
-        m, k, n = self._operands(x, wtn, T.BF16C, "bf16")
+        m, k, n, ldb, lda = self._operands_strided(x, wtn, T.BF16C, "bf16")
         if out is None:
             out = T.new_empty(x, (m, n), out_code)
         code = T.code_of(out)
         if code not in (T.BF16C, T.F32):
             raise ShapeError(f"out must be bf16 or fp32, got {BY_CODE[code].name}")
-        self._check_out(out, (m, n), code, "out")
+        ldc = self._check_out_strided(out, (m, n), code, "out")
         if m == 0 or n == 0:
             return out
         self.cublas.set_stream(stream)
         self.cublas.gemm_ex(m=n, n=m, k=k,
                             alpha=ctypes.byref(self._one_f), beta=ctypes.byref(self._zero_f),
-                            a=T.ptr_of(wtn), a_type=CUDA_R_16BF, lda=k,
-                            b=T.ptr_of(x), b_type=CUDA_R_16BF, ldb=k,
+                            a=T.ptr_of(wtn), a_type=CUDA_R_16BF, lda=lda,
+                            b=T.ptr_of(x), b_type=CUDA_R_16BF, ldb=ldb,
                             c=T.ptr_of(out), c_type=CUDA_R_16BF if code == T.BF16C else CUDA_R_32F,
-                            ldc=n, compute=_compute_code("32f"), transa=OP_T, transb=OP_N)
+                            ldc=ldc, compute=_compute_code("32f"), transa=OP_T, transb=OP_N)
         return out
 
     def f32_nk(self, x: T.TensorLike, wtn: T.TensorLike, out: T.TensorLike | None = None,
                stream: int | None = None) -> T.TensorLike:
-        """``out[m, n] = sum_k x[m, k] * wtn[n, k]``，fp32 入出。
+        """``out[m, n] = sum_k x[m, k] * wtn[n, k]``，fp32 入出（支持行间距 >= K）。
 
         参考实现与对拍用：ixblas 的 f32 TN 在 ``ld + 16`` 后 18.9 TFLOP/s，远高于厂商
         那条 7.2，所以「慢」不是拒绝它的理由。
@@ -367,19 +367,51 @@ class GemmOps:
         Raises:
             ShapeError: 维度、dtype、连续性不符。
         """
-        m, k, n = self._operands(x, wtn, T.F32, "f32")
+        m, k, n, ldb, lda = self._operands_strided(x, wtn, T.F32, "f32")
         if out is None:
             out = T.new_empty(x, (m, n), T.F32)
-        self._check_out(out, (m, n), T.F32, "out")
+        ldc = self._check_out_strided(out, (m, n), T.F32, "out")
         if m == 0 or n == 0:
             return out
         self.cublas.set_stream(stream)
         self.cublas.gemm_ex(m=n, n=m, k=k,
                             alpha=ctypes.byref(self._one_f), beta=ctypes.byref(self._zero_f),
-                            a=T.ptr_of(wtn), a_type=CUDA_R_32F, lda=k,
-                            b=T.ptr_of(x), b_type=CUDA_R_32F, ldb=k,
-                            c=T.ptr_of(out), c_type=CUDA_R_32F, ldc=n,
+                            a=T.ptr_of(wtn), a_type=CUDA_R_32F, lda=lda,
+                            b=T.ptr_of(x), b_type=CUDA_R_32F, ldb=ldb,
+                            c=T.ptr_of(out), c_type=CUDA_R_32F, ldc=ldc,
                             compute=_compute_code("32f"), transa=OP_T, transb=OP_N)
+        return out
+
+    def f32_nn(self, w: T.TensorLike, x: T.TensorLike, out: T.TensorLike | None = None,
+               stream: int | None = None) -> T.TensorLike:
+        """``out[cout, hw] = sum_k w[cout, k] * x[k, hw]``，fp32（1x1 卷积直走 GEMM）。
+
+        Args:
+            w: ``[Cout, Cin]`` 稠密行主序 fp32。
+            x: ``[Cin, HW]`` 稠密行主序 fp32。
+            out: ``[Cout, HW]`` fp32；``None`` 时分配。
+            stream: 流句柄。
+
+        Returns:
+            ``out``。
+        """
+        sw, sx = T.shape_of(w), T.shape_of(x)
+        if len(sw) != 2 or len(sx) != 2 or sw[1] != sx[0]:
+            raise ShapeError(f"f32_nn shape mismatch: w={sw} x={sx}")
+        cout, cin, hw = int(sw[0]), int(sw[1]), int(sx[1])
+        if out is None:
+            out = T.new_empty(x, (cout, hw), T.F32)
+        self._check_out(out, (cout, hw), T.F32, "out")
+        if cout == 0 or hw == 0:
+            return out
+        self.cublas.set_stream(stream)
+        # 列主序等价：Out_col[HW, Cout] = X_col[HW, Cin] @ W_col[Cin, Cout]
+        self.cublas.gemm_ex(m=hw, n=cout, k=cin,
+                            alpha=ctypes.byref(self._one_f), beta=ctypes.byref(self._zero_f),
+                            a=T.ptr_of(x), a_type=CUDA_R_32F, lda=hw,
+                            b=T.ptr_of(w), b_type=CUDA_R_32F, ldb=cin,
+                            c=T.ptr_of(out), c_type=CUDA_R_32F, ldc=hw,
+                            compute=_compute_code("32f"), transa=OP_N, transb=OP_N)
         return out
 
     # 校验
@@ -416,6 +448,40 @@ class GemmOps:
                 raise ShapeError(f"{tag} must be dense row-major, got strides "
                                  f"{T.strides_of(tensor)} for {shape}")
         return m, k, n
+
+    def _operands_strided(self, x: T.TensorLike, wtn: T.TensorLike, code: int,
+                          name: str) -> tuple[int, int, int, int, int]:
+        """检查支持行间距 >= K 的二维行主序操作数，返回 ``(M, K, N, ldx, ldw)``。"""
+        sx, sw = T.shape_of(x), T.shape_of(wtn)
+        if len(sx) != 2 or len(sw) != 2:
+            raise ShapeError(f"{name} gemm needs 2-D operands, got {sx} / {sw}")
+        if T.code_of(x) != code or T.code_of(wtn) != code:
+            raise ShapeError(
+                f"{name} gemm needs {BY_CODE[code].name} on both sides, got "
+                f"{BY_CODE[T.code_of(x)].name} / {BY_CODE[T.code_of(wtn)].name}")
+        m, k = int(sx[0]), int(sx[1])
+        n, kw = int(sw[0]), int(sw[1])
+        if k != kw:
+            raise ShapeError(f"K mismatch: activation {sx} vs weight {sw}")
+        stx, stw = T.strides_of(x), T.strides_of(wtn)
+        if stx[1] != 1 or stx[0] < k:
+            raise ShapeError(f"activation must be row-major with ld >= {k}, got strides {stx}")
+        if stw[1] != 1 or stw[0] < k:
+            raise ShapeError(f"weight must be row-major with ld >= {k}, got strides {stw}")
+        return m, k, n, int(stx[0]), int(stw[0])
+
+    def _check_out_strided(self, out: T.TensorLike, shape: tuple[int, int], code: int,
+                           tag: str) -> int:
+        """检查目的地（允许行间距 >= N），返回 ``ldc``。"""
+        if T.shape_of(out) != shape:
+            raise ShapeError(f"{tag} must be {shape}, got {T.shape_of(out)}")
+        if T.code_of(out) != code:
+            raise ShapeError(f"{tag} must be {BY_CODE[code].name}, got "
+                             f"{BY_CODE[T.code_of(out)].name}")
+        sto = T.strides_of(out)
+        if sto[1] != 1 or sto[0] < shape[1]:
+            raise ShapeError(f"{tag} must be row-major with ld >= {shape[1]}, got strides {sto}")
+        return int(sto[0])
 
     def _check_out(self, out: T.TensorLike, shape: tuple[int, int], code: int,
                    tag: str) -> None:

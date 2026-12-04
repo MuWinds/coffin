@@ -57,6 +57,22 @@ class MossShim:
         self.conv2d = shim.export("coffin_moss_conv2d")
         self.groupnorm = shim.export("coffin_moss_groupnorm")
         self.upsample2x = shim.export("coffin_moss_upsample2x")
+        self.im2col9 = shim.export("coffin_moss_im2col9")
+        self.w9 = shim.export("coffin_moss_w9")
+        self.blit_cols = shim.export("coffin_moss_blit_cols")
+        self.add_bias_ch = shim.export("coffin_moss_add_bias_ch")
+        self.groupnorm_fast = shim.export("coffin_moss_groupnorm_fast")
+        self.rms_modulate = shim.export("coffin_moss_rms_modulate")
+        self.res_rms_modulate = shim.export("coffin_moss_res_rms_modulate")
+        self.qkv_norm_rope = shim.export("coffin_moss_qkv_norm_rope")
+        self.situ_fused = shim.export("coffin_moss_situ_fused")
+        self.cfg_combine = shim.export("coffin_moss_cfg_combine")
+        self.lat_step2 = shim.export("coffin_moss_lat_step2")
+        self.copy_pad2d = shim.export("coffin_moss_copy_pad2d")
+        self.quant_weight_i8_pad = shim.export("coffin_moss_quant_weight_i8_pad")
+        self.situ_quant_i8 = shim.export("coffin_moss_situ_quant_i8")
+        self.i32_res_rms_modulate = shim.export("coffin_moss_i32_res_rms_modulate")
+        self.i32_res = shim.export("coffin_moss_i32_res")
         self.path = shim.path
 
 
@@ -363,6 +379,143 @@ class MossOps:
             out = A.Array.empty(self.cudart, self.alloc, (c, 2 * h, 2 * w), x.dtype)
         self.shim.upsample2x(x.ptr, out.ptr, c, h, w, x.dtype.code, _s(stream))
         return out
+
+    # VAE 加速算子
+
+    def im2col9(self, x: A.Array, a: A.Array, off: int, rows: int, *,
+                stream: int | None = None) -> A.Array:
+        """把 fp32 ``x [Cin, H, W]`` 的 3x3 邻域摊进 ``a [rows, ld]``（fp32 或 bf16）。"""
+        cin, h, w = (int(v) for v in x.shape)
+        ld = int(a.strides[0])
+        self.shim.im2col9(x.ptr, a.ptr, cin, h, w, int(off), int(rows), ld, a.dtype.code,
+                          _s(stream))
+        return a
+
+    def w9(self, w: A.Array, out: A.Array, *, stream: int | None = None) -> A.Array:
+        """3x3 卷积权重重排：``[Cout, Cin, 3, 3]`` fp32 → ``[Cout, ld]``（fp32 或 bf16）。"""
+        cout, cin = int(w.shape[0]), int(w.shape[1])
+        ld = int(out.strides[0])
+        self.shim.w9(w.ptr, out.ptr, cin, cout, ld, out.dtype.code, _s(stream))
+        return out
+
+    def blit_cols(self, src: A.Array, bias: A.Array | None, dst: A.Array, off: int, hw: int, *,
+                  rows: int, stream: int | None = None) -> A.Array:
+        """把 ``src [Cout, ld]`` 的前 ``rows`` 列加 bias 写回 ``dst [Cout, HW]`` 第 ``off`` 列。"""
+        cout = int(dst.shape[0])
+        ld = int(src.strides[0])
+        self.shim.blit_cols(src.ptr, None if bias is None else bias.ptr, dst.ptr, cout, ld,
+                            int(rows), int(off), int(hw), src.dtype.code, _s(stream))
+        return dst
+
+    def add_bias_ch(self, out: A.Array, bias: A.Array, *, stream: int | None = None) -> A.Array:
+        """按通道加偏置：``out[co, p] += bias[co]``（fp32）。"""
+        cout, hw = int(out.shape[0]), int(out.shape[1])
+        self.shim.add_bias_ch(out.ptr, bias.ptr, cout, hw, _s(stream))
+        return out
+
+    def groupnorm_fast(self, x: A.Array, gamma: A.Array, beta: A.Array, stats: A.Array, *,
+                       groups: int, eps: float, silu: bool, out: A.Array | None = None,
+                       stream: int | None = None) -> A.Array:
+        """两趟并行 fp32 GroupNorm（可选 SiLU）。"""
+        c, h, w = (int(v) for v in x.shape)
+        if out is None:
+            out = A.Array.empty(self.cudart, self.alloc, x.shape, x.dtype)
+        self.shim.groupnorm_fast(x.ptr, gamma.ptr, beta.ptr, out.ptr, stats.ptr, c, h, w,
+                                 int(groups), float(eps), 1 if silu else 0, _s(stream))
+        return out
+
+    # DiT 融合算子
+
+    def rms_modulate(self, x: A.Array, w: A.Array, scale: A.Array, shift: A.Array,
+                     out: A.Array, *, eps: float = 1e-6, stream: int | None = None) -> A.Array:
+        """融合 RMSNorm + 逐通道调制，结果按 ``out`` 的行间距写出（bf16）。"""
+        rows, cols = int(x.shape[0]), int(x.shape[1])
+        out_ld = int(out.strides[0])
+        self.shim.rms_modulate(x.ptr, w.ptr, scale.ptr, shift.ptr, out.ptr, rows, cols, out_ld,
+                               float(eps), _s(stream))
+        return out
+
+    def res_rms_modulate(self, x: A.Array, add: A.Array, gate: A.Array, w: A.Array,
+                         scale: A.Array, shift: A.Array, out: A.Array, *, eps: float = 1e-6,
+                         stream: int | None = None) -> A.Array:
+        """融合残差门控累加 + RMSNorm + 调制（就地更新 ``x``，输出按 ``out`` 行间距写）。"""
+        rows, cols = int(x.shape[0]), int(x.shape[1])
+        out_ld = int(out.strides[0])
+        self.shim.res_rms_modulate(x.ptr, add.ptr, gate.ptr, w.ptr, scale.ptr, shift.ptr, out.ptr,
+                                   rows, cols, out_ld, float(eps), _s(stream))
+        return out
+
+    def qkv_norm_rope(self, qkv: A.Array, qw: A.Array, kw: A.Array, cos: A.Array, sin: A.Array, *,
+                      nh: int, eps: float = 1e-6, stream: int | None = None) -> A.Array:
+        """就地对打包 QKV ``[rows, qkv_ld]`` 的 Q/K 做 per-head RMSNorm + RoPE（hd=128）。"""
+        rows = int(qkv.shape[0])
+        qkv_ld = int(qkv.strides[0])
+        self.shim.qkv_norm_rope(qkv.ptr, qw.ptr, kw.ptr, cos.ptr, sin.ptr, rows, int(nh), qkv_ld,
+                                float(eps), _s(stream))
+        return qkv
+
+    def situ_fused(self, ug: A.Array, out: A.Array, *, stream: int | None = None) -> A.Array:
+        """融合读取 ``[rows, 2*ffn]``，算 MOSS SwiGLU 变体并按 ``out`` 行间距写出。"""
+        rows = int(ug.shape[0])
+        ffn = int(ug.shape[1]) // 2
+        out_ld = int(out.strides[0])
+        self.shim.situ_fused(ug.ptr, out.ptr, rows, ffn, out_ld, _s(stream))
+        return out
+
+    def cfg_combine(self, cond: A.Array, uncond: A.Array, v_out: A.Array | None,
+                    lat_inout: A.Array | None, guidance: float, ds: float, *,
+                    stream: int | None = None) -> None:
+        """设备侧 CFG 速度场合并（可选同步推一步 Euler）。"""
+        self.shim.cfg_combine(cond.ptr, uncond.ptr, None if v_out is None else v_out.ptr,
+                              None if lat_inout is None else lat_inout.ptr, float(guidance),
+                              float(ds), cond.numel, _s(stream))
+
+    def lat_step2(self, lat: A.Array, v1: A.Array, v2: A.Array | None, c1: float, c2: float, *,
+                  stream: int | None = None) -> None:
+        """设备侧二阶步进：``lat += c1 * v1 + c2 * v2``。"""
+        self.shim.lat_step2(lat.ptr, v1.ptr, None if v2 is None else v2.ptr, float(c1), float(c2),
+                            lat.numel, _s(stream))
+
+    def copy_pad2d(self, src: A.Array, dst: A.Array, *, stream: int | None = None) -> A.Array:
+        """设备侧二维行间距拷贝 ``[rows, cols] -> [rows, dst_ld]``（bf16）。"""
+        rows, cols = int(src.shape[0]), int(src.shape[1])
+        dst_ld = int(dst.strides[0])
+        self.shim.copy_pad2d(src.ptr, dst.ptr, rows, cols, dst_ld, _s(stream))
+        return dst
+
+    def quant_weight_i8_pad(self, w: A.Array, wq: A.Array, ws: A.Array, *,
+                            stream: int | None = None) -> None:
+        """设备侧把 bf16 权重 ``[N, K]`` 按行量化为 int8 ``[N, dst_ld]`` + ``ws [N]``。"""
+        n, k = int(w.shape[0]), int(w.shape[1])
+        dst_ld = int(wq.strides[0])
+        self.shim.quant_weight_i8_pad(w.ptr, wq.ptr, ws.ptr, n, k, dst_ld, _s(stream))
+
+    def situ_quant_i8(self, ug: A.Array, out_q: A.Array, out_s: A.Array, *,
+                      stream: int | None = None) -> None:
+        """融合 ``situ`` + 逐行对称 int8 量化，写出 ``[rows, out_ld]`` int8 与 ``[rows]`` scale。"""
+        rows = int(ug.shape[0])
+        ffn = int(ug.shape[1]) // 2
+        out_ld = int(out_q.strides[0])
+        self.shim.situ_quant_i8(ug.ptr, out_q.ptr, out_s.ptr, rows, ffn, out_ld, _s(stream))
+
+    def i32_res_rms_modulate(self, x: A.Array, acc: A.Array, xs: A.Array, ws: A.Array,
+                             gate: A.Array, w: A.Array, scale: A.Array, shift: A.Array,
+                             out: A.Array, *, eps: float = 1e-6,
+                             stream: int | None = None) -> A.Array:
+        """融合 W8A8 epilogue + 门控残差 + 下一层 RMSNorm+调制。"""
+        rows, cols = int(x.shape[0]), int(x.shape[1])
+        out_ld = int(out.strides[0])
+        self.shim.i32_res_rms_modulate(x.ptr, acc.ptr, xs.ptr, ws.ptr, gate.ptr, w.ptr, scale.ptr,
+                                       shift.ptr, out.ptr, rows, cols, out_ld, float(eps),
+                                       _s(stream))
+        return out
+
+    def i32_res(self, x: A.Array, acc: A.Array, xs: A.Array, ws: A.Array, gate: A.Array, *,
+                stream: int | None = None) -> A.Array:
+        """融合 W8A8 epilogue + 门控残差。"""
+        rows, cols = int(x.shape[0]), int(x.shape[1])
+        self.shim.i32_res(x.ptr, acc.ptr, xs.ptr, ws.ptr, gate.ptr, rows, cols, _s(stream))
+        return x
 
 
 def _s(stream: int | None) -> Any:

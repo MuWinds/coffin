@@ -21,18 +21,26 @@ Constraints:
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from cxrt import Array, F32
+from cxrt import Array, BF16, F32
 from models.mossimage.rt import Eng, Shards
 
 #: GroupNorm 的组数与 eps（``AutoencoderKLFlux2`` 的 decoder 固定值）。
 GROUPS = 32
 EPS = 1e-6
+
+#: 3x3 卷积 GEMM 精度：``bf16``（张量核心，默认）或 ``f32``（精确对拍）。
+_VAE_PREC = os.environ.get('MOSS_VAE_PREC', 'bf16').strip().lower()
+
+#: im2col9 分段行数：96 通道下 16384 行仅占 28 MiB（bf16），大幅减少分段循环次数。
+_SEG_LARGE = 16384
+_SEG_SMALL = 8192
 
 
 class Vae:
@@ -55,9 +63,15 @@ class Vae:
         self.cfg = cfg
         self.groups = int(cfg.get('norm_num_groups', GROUPS))
         self.patch = cfg.get('patch_size', [2, 2])
+        self._w9c: dict[tuple[int, int, int, str], Array] = {}
+        self._bufs: dict[Any, Array] = {}
+        self._gn_stats = eng.empty((self.groups * 2,), F32, exact=True)
         sh = Shards(path)
         t0 = time.time()
-        self.W = self._load(sh)
+        try:
+            self.W = self._load(sh)
+        finally:
+            sh.close()
         if verbose:
             print(f'[vae] {len(list(sh.keys()))} 张量, {time.time() - t0:.1f}s', flush=True)
 
@@ -101,7 +115,7 @@ class Vae:
         Returns:
             设备数组。
         """
-        return self.eng.to_dev(np.ascontiguousarray(raw, dtype=np.float32), dtype)
+        return self.eng.to_dev(np.ascontiguousarray(raw, dtype=np.float32), dtype, exact=True)
 
     def _lin(self, sh: Shards, prefix: str) -> tuple[Array, Array]:
         """一个 ``Conv2d`` 的权重与偏置。
@@ -152,21 +166,90 @@ class Vae:
 
     # 前向
 
-    def _conv(self, x: Array, wb: tuple[Array, Array], ks: int) -> Array:
+    def _packed_w9(self, w: Array, cout: int, cin: int, use_bf16: bool) -> tuple[Array, int, int]:
+        """把 ``[Cout, Cin, 3, 3]`` 重排成 ``[cout_pad, ld]``（按指针缓存，只做一次）。
+
+        ``cout`` 为奇数（如 ``conv_out`` 的 3 通道）时向上补到 8 的倍数，避开 cublas
+        奇数 M 慢路径；``9*Cin % 128 == 0`` 时行间距 +32 避开 128 相位塌陷。
+        """
+        tag = 'bf16' if use_bf16 else 'f32'
+        key = (w.ptr, cout, cin, tag)
+        k = 9 * cin
+        ld = k + (32 if (k % 128) == 0 else 0)
+        cout_pad = ((cout + 7) // 8) * 8 if cout % 8 else cout
+        got = self._w9c.get(key)
+        if got is None:
+            dt = BF16 if use_bf16 else F32
+            buf = self.eng.zeros((cout_pad, ld), dt, exact=True)
+            self.eng.moss.w9(w, buf.rows(0, cout))
+            got = buf.narrow(k)
+            self._w9c[key] = got
+        return got, ld, cout_pad
+
+    def _conv3x3_gemm(self, x: Array, wb: tuple[Array, Array], use_bf16: bool) -> Array:
+        """3x3 卷积走 im2col9 + GEMM（``W9 @ A^T``），残差与 bias 保持 fp32。"""
+        eng = self.eng
+        cin, h, wd = (int(v) for v in x.shape)
+        cout = int(wb[0].shape[0])
+        hw = h * wd
+        out = eng.empty((cout, h, wd), F32)
+        flat = out.view((cout, hw))
+        w9, ld, cout_pad = self._packed_w9(wb[0], cout, cin, use_bf16)
+        k = 9 * cin
+        dt = BF16 if use_bf16 else F32
+        seg = min(hw, _SEG_LARGE if cin <= 192 else _SEG_SMALL)
+        # 保证 GEMM 的 N 维度（seg）是 8 的倍数，避开 cublas 奇数维度退化。
+        seg_pad = ((seg + 7) // 8) * 8
+        a_key = ('a', cin, seg_pad, dt.name)
+        a_buf = self._bufs.get(a_key)
+        if a_buf is None:
+            a_buf = eng.empty((seg_pad, ld), dt)
+            self._bufs[a_key] = a_buf
+        a_view = a_buf.narrow(k)
+        t_key = ('t', cout_pad, seg_pad, dt.name)
+        tmp = self._bufs.get(t_key)
+        if tmp is None:
+            tmp = eng.empty((cout_pad, seg_pad), dt)
+            self._bufs[t_key] = tmp
+        for off in range(0, hw, seg):
+            cur = min(seg, hw - off)
+            cur_pad = ((cur + 7) // 8) * 8
+            a_sub = a_buf.rows(0, cur_pad)
+            eng.moss.im2col9(x, a_sub, off, cur)
+            if use_bf16:
+                eng.gemm_ops.bf16_nk(w9, a_view.rows(0, cur_pad), tmp.narrow(cur_pad))
+            else:
+                eng.gemm_ops.f32_nk(w9, a_view.rows(0, cur_pad), tmp.narrow(cur_pad))
+            eng.moss.blit_cols(tmp.rows(0, cout), wb[1], flat, off, hw, rows=cur)
+        return out
+
+    def _conv(self, x: Array, wb: tuple[Array, Array], ks: int, *,
+              force_f32: bool = False) -> Array:
         """卷积，padding 取 ``ks // 2``。
 
         Args:
             x: ``[Cin, H, W]`` fp32。
             wb: ``(weight [Cout,Cin,ks,ks], bias [Cout])``。
             ks: 核大小（1 或 3）。
+            force_f32: 为真时强制 fp32 GEMM（末层 ``conv_out`` 用）。
 
         Returns:
             ``[Cout, H, W]`` fp32。
         """
-        return self.eng.moss.conv2d(x, wb[0], wb[1], ks=ks, pad=ks // 2)
+        if ks == 1:
+            cin, h, wd = (int(v) for v in x.shape)
+            cout = int(wb[0].shape[0])
+            hw = h * wd
+            w2 = wb[0].view((cout, cin))
+            out = self.eng.empty((cout, hw), F32)
+            self.eng.gemm_ops.f32_nn(w2, x.view((cin, hw)), out)
+            self.eng.moss.add_bias_ch(out, wb[1])
+            return out.view((cout, h, wd))
+        use_bf16 = (_VAE_PREC == 'bf16') and not force_f32
+        return self._conv3x3_gemm(x, wb, use_bf16)
 
     def _gn(self, x: Array, norm: tuple[Array, Array], silu: bool) -> Array:
-        """GroupNorm（可选 SiLU），原地不可用，返回新块。
+        """两趟并行 GroupNorm（可选 SiLU），返回新块。
 
         Args:
             x: ``[C, H, W]`` fp32。
@@ -176,8 +259,8 @@ class Vae:
         Returns:
             ``[C, H, W]`` fp32。
         """
-        return self.eng.moss.groupnorm(x, norm[0], norm[1], groups=self.groups, eps=EPS,
-                                       silu=silu)
+        return self.eng.moss.groupnorm_fast(x, norm[0], norm[1], self._gn_stats,
+                                            groups=self.groups, eps=EPS, silu=silu)
 
     def _resnet_block(self, x: Array, d: dict[str, Any]) -> Array:
         """norm→silu→conv1；norm→silu→conv2；残差（必要时 1x1 投影）。**就地**改 ``x``。
@@ -250,8 +333,8 @@ class Vae:
             if verbose:
                 print(f'  [vae] up{i} {1000 * (time.time() - t0):.0f} ms', flush=True)
         x = self._gn(x, self.W['no'], True)
-        x = self._conv(x, self.W['out'], 3)
-        out = x.to_numpy()
+        x = self._conv(x, self.W['out'], 3, force_f32=True)
+        out = x.to_numpy(staging=eng._get_stage(x.nbytes))  # noqa: SLF001 - 复用 pinned 暂存
         if verbose:
             print(f'  [vae] done {time.time() - t0:.1f}s', flush=True)
         return out[None]

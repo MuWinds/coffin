@@ -69,9 +69,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--negative', default='')
     ap.add_argument('--height', type=int, default=512)
     ap.add_argument('--width', type=int, default=512)
-    ap.add_argument('--steps', type=int, default=28)
+    ap.add_argument('--steps', type=int, default=20)
     ap.add_argument('--guidance', type=float, default=3.0)
     ap.add_argument('--skip-layer', type=int, default=22)
+    ap.add_argument('--no-cfg-cache', action='store_true', help='关闭后段 CFG 增量复用（每步全跑双支）')
     ap.add_argument('--seed', type=int, default=7)
     ap.add_argument('--out', default='out.png')
     ap.add_argument('--model', default=DEFAULT_MODEL)
@@ -117,7 +118,8 @@ def main(argv: list[str] | None = None) -> int:
 
     latents = pipe.sample(ctx, nctx, height=args.height, width=args.width,
                           steps=args.steps, guidance=args.guidance, seed=args.seed,
-                          latent=latent, skip_layer=args.skip_layer, on_step=step)
+                          latent=latent, skip_layer=args.skip_layer, on_step=step,
+                          cfg_reuse=not args.no_cfg_cache)
     del ctx, nctx
     if args.dump_latent:
         np.save(args.dump_latent, latents)
