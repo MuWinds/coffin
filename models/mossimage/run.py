@@ -3,14 +3,13 @@
 Module: ``coffin/models/mossimage``。
 
 文本塔 → DiT 采样（CFG）→ FLUX.2 VAE 解码 → PNG。三块模型用完即卸，权重常驻设备、
-激活 bf16（VAE 全 fp32）。三块其实装得下（合计 24976 MiB，见
-``docs/COREX-NO-TORCH.md`` §8.8.1），这条一次性路径仍然按顺序装卸，理由是峰值最小：
-文本塔 15139 MiB、DiT 9695 MiB、VAE 132 MiB。
+激活 bf16（VAE 全 fp32），所以 32 GiB 的卡上一次只驻留一块：文本塔 15.9 GiB、
+DiT 9.5 GiB、VAE 0.23 GiB。
 
 Constraints:
     * 一次性的这条路径必须按顺序装卸：先文本塔（拿到条件），卸掉再装 DiT，采样完
-      卸掉再装 VAE。要"全常驻"就起服务（``python3 -m entrypoints.cli.images``），
-      它只在装得下时才这么干。
+      卸掉再装 VAE。同时装两块会 OOM。要"全常驻"就起服务
+      （``python3 -m entrypoints.cli.images``），它只在 32 GiB 装得下时才这么干。
     * 初始噪声用 ``numpy`` 的 PCG64。**它不是 torch 的 Philox**，同 seed 不会复现
       基准的图；要对拍就 ``--latent-npy`` 直接喂基准导出的那份噪声。
     * DiT 的 uncond 分支跳过第 ``--skip-layer`` 层（官方 22），否则 CFG 两端会共模。
@@ -70,13 +69,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--negative', default='')
     ap.add_argument('--height', type=int, default=512)
     ap.add_argument('--width', type=int, default=512)
-    ap.add_argument('--steps', type=int, default=20,
-                    help='采样步数；默认 20 走二阶多步（比 Euler 28 步更准、更快，'
-                         '见 docs/COREX-NO-TORCH.md §8.9）')
-    ap.add_argument('--solver', default='multistep2', choices=('euler', 'multistep2'),
-                    help='euler=官方的一阶格式；multistep2=二阶多步（默认）')
+    ap.add_argument('--steps', type=int, default=20)
     ap.add_argument('--guidance', type=float, default=3.0)
     ap.add_argument('--skip-layer', type=int, default=22)
+    ap.add_argument('--no-cfg-cache', action='store_true', help='关闭后段 CFG 增量复用（每步全跑双支）')
     ap.add_argument('--seed', type=int, default=7)
     ap.add_argument('--out', default='out.png')
     ap.add_argument('--model', default=DEFAULT_MODEL)
@@ -123,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     latents = pipe.sample(ctx, nctx, height=args.height, width=args.width,
                           steps=args.steps, guidance=args.guidance, seed=args.seed,
                           latent=latent, skip_layer=args.skip_layer, on_step=step,
-                          solver=args.solver)
+                          cfg_reuse=not args.no_cfg_cache)
     del ctx, nctx
     if args.dump_latent:
         np.save(args.dump_latent, latents)

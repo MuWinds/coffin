@@ -43,6 +43,30 @@
 
 #include <cstdint>
 
+// 快速超越函数：本机 expf/tanhf 走软件模拟（~1000 周期），改用硬件 exp2f。
+__device__ __forceinline__ float moss_fast_sigmoid(float x) {
+    return 1.f / (1.f + exp2f(-x * 1.4426950408889634f));
+}
+
+__device__ __forceinline__ float moss_fast_tanh(float x) {
+    const float ax = fabsf(x);
+    const float e = exp2f(-2.f * ax * 1.4426950408889634f);
+    const float t = (1.f - e) / (1.f + e);
+    return x >= 0.f ? t : -t;
+}
+
+// 打包 / 解包一对 bf16（32-bit 合并访存，64-lane warp 下 256 B/事务跑满 HBM 带宽）。
+__device__ __forceinline__ void unpack_bf16x2(uint32_t p, float& a, float& b) {
+    a = __uint_as_float((p & 0xFFFFu) << 16);
+    b = __uint_as_float(p & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
+    const uint32_t lo = CxScalar<uint16_t>::from_float(a);
+    const uint32_t hi = CxScalar<uint16_t>::from_float(b);
+    return lo | (hi << 16);
+}
+
 // 归约
 
 // @brief 块内求和。
@@ -608,7 +632,42 @@ __global__ void moss_groupnorm_kernel(const T* x, const T* gamma, const T* beta,
     }
 }
 
-// @brief 最近邻 2 倍上采样。
+// @brief 无门控残差累加的 32-bit 合并快路径（``inout += add``，省掉 64 位取模）。
+__global__ void moss_res_nogate_f32_kernel(float* __restrict__ inout, const float* __restrict__ add,
+                                           int64_t total) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        inout[i] += add[i];
+    }
+}
+
+__global__ void moss_res_nogate_bf16x2_kernel(uint32_t* __restrict__ inout,
+                                              const uint32_t* __restrict__ add, int64_t pairs) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < pairs;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        float x0, x1, a0, a1;
+        unpack_bf16x2(inout[i], x0, x1);
+        unpack_bf16x2(add[i], a0, a1);
+        inout[i] = pack_bf16x2(x0 + a0, x1 + a1);
+    }
+}
+
+__global__ void moss_res_gate1_bf16x2_kernel(uint32_t* __restrict__ inout,
+                                             const uint32_t* __restrict__ add,
+                                             const uint32_t* __restrict__ gate, int rows,
+                                             int cols2) {
+    const int r = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || c >= cols2) return;
+    const int64_t idx = (int64_t)r * cols2 + c;
+    float x0, x1, a0, a1, g0, g1;
+    unpack_bf16x2(inout[idx], x0, x1);
+    unpack_bf16x2(add[idx], a0, a1);
+    unpack_bf16x2(gate[c], g0, g1);
+    inout[idx] = pack_bf16x2(x0 + a0 * g0, x1 + a1 * g1);
+}
+
+// @brief 最近邻 2 倍上采样（三维网格，消除逐像素 64 位整除与取模）。
 //
 // @param in ``[C, H, W]`` 源。
 // @param out ``[C, 2H, 2W]`` 目的地。
@@ -616,16 +675,467 @@ __global__ void moss_groupnorm_kernel(const T* x, const T* gamma, const T* beta,
 // @param H 高。
 // @param W 宽。
 template <typename T>
-__global__ void moss_upsample2x_kernel(const T* in, T* out, int C, int H, int W) {
-    const int64_t total = (int64_t)C * 4 * H * W;
-    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
+__global__ void moss_upsample2x_kernel(const T* __restrict__ in, T* __restrict__ out, int C, int H,
+                                       int W) {
+    const int x2 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y2 = blockIdx.y;
+    const int c = blockIdx.z;
+    const int W2 = W << 1;
+    if (x2 >= W2 || y2 >= (H << 1) || c >= C) return;
     const int64_t plane_in = (int64_t)H * W;
-    const int64_t c = i / (4 * plane_in);
-    const int64_t rest = i - c * 4 * plane_in;
-    const int y = (int)(rest / (2 * W));
-    const int x2 = (int)(rest % (2 * W));
-    out[i] = in[c * plane_in + (int64_t)(y >> 1) * W + (x2 >> 1)];
+    const int64_t plane_out = plane_in << 2;
+    out[(int64_t)c * plane_out + (int64_t)y2 * W2 + x2] =
+        in[(int64_t)c * plane_in + (int64_t)(y2 >> 1) * W + (x2 >> 1)];
+}
+
+// VAE 加速内核：im2col9 / w9 / blit_cols / add_bias_ch / 两趟并行 GroupNorm
+
+template <typename Tout>
+__global__ void moss_im2col9_f32_kernel(const float* __restrict__ x, Tout* __restrict__ a,
+                                        int Cin, int H, int W, int off, int rows, int ld) {
+    __shared__ float st[32][33];
+    const int k = blockIdx.z;
+    const int ky = k / 3;
+    const int kx = k - ky * 3;
+    const int t0 = blockIdx.x * 32;
+    const int c0 = blockIdx.y * 32;
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t plane = (int64_t)H * W;
+    for (int j = 0; j < 4; ++j) {
+        const int ci = c0 + ty + j * 8;
+        const int t = t0 + tx;
+        float v = 0.f;
+        if (ci < Cin && t < rows) {
+            const int idx = off + t;
+            const int yy = idx / W;
+            const int xx = idx - yy * W;
+            const int sy = yy + ky - 1;
+            const int sx = xx + kx - 1;
+            if (idx < H * W && sy >= 0 && sy < H && sx >= 0 && sx < W) {
+                v = x[(int64_t)ci * plane + (int64_t)sy * W + sx];
+            }
+        }
+        st[ty + j * 8][tx] = v;
+    }
+    __syncthreads();
+    for (int j = 0; j < 4; ++j) {
+        const int ci = c0 + tx;
+        const int t = t0 + ty + j * 8;
+        if (ci < Cin && t < rows) {
+            a[(int64_t)t * ld + (int64_t)k * Cin + ci] =
+                CxScalar<Tout>::from_float(st[tx][ty + j * 8]);
+        }
+    }
+}
+
+template <typename Tout>
+__global__ void moss_w9_f32_kernel(const float* __restrict__ w, Tout* __restrict__ w9, int Cin,
+                                   int Cout, int ld) {
+    const int64_t n = (int64_t)Cout * Cin * 9;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const int k = (int)(i % 9);
+        const int64_t r = i / 9;
+        const int ci = (int)(r % Cin);
+        const int co = (int)(r / Cin);
+        w9[(int64_t)co * ld + (int64_t)k * Cin + ci] = CxScalar<Tout>::from_float(w[i]);
+    }
+}
+
+template <typename Tsrc>
+__global__ void moss_blit_cols_f32_kernel(const Tsrc* __restrict__ src,
+                                          const float* __restrict__ bias, float* __restrict__ dst,
+                                          int Cout, int ld, int rows, int off, int HW) {
+    const int co = blockIdx.y;
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (co >= Cout || t >= rows) return;
+    float v = CxScalar<Tsrc>::to_float(src[(int64_t)co * ld + t]);
+    if (bias) v += bias[co];
+    dst[(int64_t)co * HW + off + t] = v;
+}
+
+__global__ void moss_add_bias_ch_f32_kernel(float* __restrict__ out, const float* __restrict__ bias,
+                                            int Cout, int HW) {
+    const int co = blockIdx.y;
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (co >= Cout || p >= HW) return;
+    out[(int64_t)co * HW + p] += bias[co];
+}
+
+// 两趟并行 GroupNorm：第一趟按块归约并原子累加每组 (sum, sumsq)，第二趟按 (ch, pixel) 写回。
+__global__ void moss_gn_stats_f32_kernel(const float* __restrict__ x, float* __restrict__ stats,
+                                         int C, int64_t plane, int groups, int64_t count) {
+    __shared__ float sh1[256];
+    __shared__ float sh2[256];
+    const int g = blockIdx.y;
+    const int64_t base = (int64_t)g * count;
+    const int64_t chunk = (count + gridDim.x - 1) / gridDim.x;
+    const int64_t start = (int64_t)blockIdx.x * chunk;
+    const int64_t end = start + chunk < count ? start + chunk : count;
+    float s1 = 0.f, s2 = 0.f;
+    for (int64_t i = start + threadIdx.x; i < end; i += blockDim.x) {
+        const float v = x[base + i];
+        s1 += v;
+        s2 += v * v;
+    }
+    sh1[threadIdx.x] = s1;
+    sh2[threadIdx.x] = s2;
+    __syncthreads();
+    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+        if (threadIdx.x < off) {
+            sh1[threadIdx.x] += sh1[threadIdx.x + off];
+            sh2[threadIdx.x] += sh2[threadIdx.x + off];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        atomicAdd(&stats[g * 2], sh1[0]);
+        atomicAdd(&stats[g * 2 + 1], sh2[0]);
+    }
+}
+
+__global__ void moss_gn_apply_f32_kernel(const float* __restrict__ x,
+                                         const float* __restrict__ gamma,
+                                         const float* __restrict__ beta,
+                                         const float* __restrict__ stats, float* __restrict__ out,
+                                         int C, int64_t plane, int per, float inv_count, float eps,
+                                         int silu) {
+    const int c = blockIdx.y;
+    const int g = c / per;
+    const float mean = stats[g * 2] * inv_count;
+    const float var = stats[g * 2 + 1] * inv_count - mean * mean;
+    const float inv = rsqrtf(fmaxf(var, 0.f) + eps);
+    const float sc = inv * gamma[c];
+    const float bi = beta[c] - mean * sc;
+    const int64_t row = (int64_t)c * plane;
+    for (int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; p < plane;
+         p += (int64_t)gridDim.x * blockDim.x) {
+        float v = x[row + p] * sc + bi;
+        if (silu) v = v * moss_fast_sigmoid(v);
+        out[row + p] = v;
+    }
+}
+
+// DiT 融合算子（全走 32-bit bf16x2 合并访存，输出直接按 GEMM 的 ld+32 间距落盘）
+
+// @brief ``out[r, c] = rms(x[r, :], w, eps) * (1 + scale[c]) + shift[c]``，bf16，写行间距 ``out_ld``。
+__global__ void moss_rms_modulate_bf16_kernel(const uint32_t* __restrict__ x,
+                                              const uint32_t* __restrict__ w,
+                                              const uint32_t* __restrict__ scale,
+                                              const uint32_t* __restrict__ shift,
+                                              uint32_t* __restrict__ out, int cols2, int out_ld2,
+                                              float eps) {
+    __shared__ float sh[256];
+    const int r = blockIdx.x;
+    const int t = threadIdx.x;
+    const uint32_t* xr = x + (int64_t)r * cols2;
+    uint32_t* yr = out + (int64_t)r * out_ld2;
+    float ss = 0.f;
+    // 3072 列 = 1536 对，256 线程每线程 6 对，寄存器驻留省掉二次读 HBM。
+    uint32_t reg[8];
+    int k = 0;
+    for (int c = t; c < cols2; c += 256) {
+        const uint32_t p = xr[c];
+        if (k < 8) reg[k] = p;
+        ++k;
+        float a, b;
+        unpack_bf16x2(p, a, b);
+        ss += a * a + b * b;
+    }
+    const float tot = moss_block_sum(ss, sh, 256);
+    __syncthreads();
+    const float inv = rsqrtf(tot / (float)(cols2 * 2) + eps);
+    k = 0;
+    for (int c = t; c < cols2; c += 256) {
+        const uint32_t p = (k < 8) ? reg[k] : xr[c];
+        ++k;
+        float x0, x1, w0, w1, s0, s1, b0, b1;
+        unpack_bf16x2(p, x0, x1);
+        unpack_bf16x2(w[c], w0, w1);
+        unpack_bf16x2(scale[c], s0, s1);
+        unpack_bf16x2(shift[c], b0, b1);
+        const float y0 = (x0 * inv * w0) * (1.f + s0) + b0;
+        const float y1 = (x1 * inv * w1) * (1.f + s1) + b1;
+        yr[c] = pack_bf16x2(y0, y1);
+    }
+}
+
+// @brief 融合残差累加与下一子层 RMS+调制：``x += add * gate``，随后写 ``out = mod(rms(x))``。
+__global__ void moss_res_rms_modulate_bf16_kernel(uint32_t* __restrict__ x,
+                                                  const uint32_t* __restrict__ add,
+                                                  const uint32_t* __restrict__ gate,
+                                                  const uint32_t* __restrict__ w,
+                                                  const uint32_t* __restrict__ scale,
+                                                  const uint32_t* __restrict__ shift,
+                                                  uint32_t* __restrict__ out, int cols2,
+                                                  int out_ld2, float eps) {
+    __shared__ float sh[256];
+    const int r = blockIdx.x;
+    const int t = threadIdx.x;
+    uint32_t* xr = x + (int64_t)r * cols2;
+    const uint32_t* ar = add + (int64_t)r * cols2;
+    uint32_t* yr = out + (int64_t)r * out_ld2;
+    float ss = 0.f;
+    uint32_t reg[8];
+    int k = 0;
+    for (int c = t; c < cols2; c += 256) {
+        float x0, x1, a0, a1, g0, g1;
+        unpack_bf16x2(xr[c], x0, x1);
+        unpack_bf16x2(ar[c], a0, a1);
+        unpack_bf16x2(gate[c], g0, g1);
+        const uint32_t np = pack_bf16x2(x0 + a0 * g0, x1 + a1 * g1);
+        xr[c] = np;
+        if (k < 8) reg[k] = np;
+        ++k;
+        float nx0, nx1;
+        unpack_bf16x2(np, nx0, nx1);
+        ss += nx0 * nx0 + nx1 * nx1;
+    }
+    const float tot = moss_block_sum(ss, sh, 256);
+    __syncthreads();
+    const float inv = rsqrtf(tot / (float)(cols2 * 2) + eps);
+    k = 0;
+    for (int c = t; c < cols2; c += 256) {
+        const uint32_t p = (k < 8) ? reg[k] : xr[c];
+        ++k;
+        float x0, x1, w0, w1, s0, s1, b0, b1;
+        unpack_bf16x2(p, x0, x1);
+        unpack_bf16x2(w[c], w0, w1);
+        unpack_bf16x2(scale[c], s0, s1);
+        unpack_bf16x2(shift[c], b0, b1);
+        const float y0 = (x0 * inv * w0) * (1.f + s0) + b0;
+        const float y1 = (x1 * inv * w1) * (1.f + s1) + b1;
+        yr[c] = pack_bf16x2(y0, y1);
+    }
+}
+
+// @brief 就地对打包 QKV ``[rows, qkv_ld]`` 的 Q/K 头做 RMSNorm + rotate_half RoPE（hd=128）。
+//
+// 每块 64 线程处理一个 (row, head)，前 nh 块做 Q、后 nh 块做 K；线程 t 持有 (t, t+64)
+// 这一对旋转分量，归一化与旋转全在寄存器内一次完成，V 段不动。
+__global__ void moss_qkv_norm_rope_bf16_kernel(uint16_t* __restrict__ qkv,
+                                               const uint16_t* __restrict__ qw,
+                                               const uint16_t* __restrict__ kw,
+                                               const float* __restrict__ cos_t,
+                                               const float* __restrict__ sin_t, int rows, int nh,
+                                               int qkv_ld, float eps) {
+    __shared__ float sh[64];
+    const int r = blockIdx.y;
+    const int bh = blockIdx.x;
+    const int is_k = bh >= nh;
+    const int h = is_k ? (bh - nh) : bh;
+    const int t = threadIdx.x;  // 0..63
+    const int dim = nh * 128;
+    const uint16_t* w = is_k ? kw : qw;
+    uint16_t* head = qkv + (int64_t)r * qkv_ld + (is_k ? dim : 0) + h * 128;
+    const float v0 = CxScalar<uint16_t>::to_float(head[t]);
+    const float v1 = CxScalar<uint16_t>::to_float(head[t + 64]);
+    sh[t] = v0 * v0 + v1 * v1;
+    __syncthreads();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (t < off) sh[t] += sh[t + off];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sh[0] * (1.f / 128.f) + eps);
+    const float n0 = v0 * inv * CxScalar<uint16_t>::to_float(w[t]);
+    const float n1 = v1 * inv * CxScalar<uint16_t>::to_float(w[t + 64]);
+    const float* cr = cos_t + (int64_t)r * 128;
+    const float* sr = sin_t + (int64_t)r * 128;
+    const float c0 = cr[t], s0 = sr[t];
+    const float c1 = cr[t + 64], s1 = sr[t + 64];
+    head[t] = CxScalar<uint16_t>::from_float(n0 * c0 - n1 * s0);
+    head[t + 64] = CxScalar<uint16_t>::from_float(n1 * c1 + n0 * s1);
+}
+
+// @brief 融合读取 ``ffn_up_gate`` 输出 ``[rows, 2*ffn]``，算 MOSS SwiGLU 变体并按 ``out_ld`` 写出。
+__global__ void moss_situ_fused_bf16_kernel(const uint32_t* __restrict__ ug,
+                                            uint32_t* __restrict__ out, int rows, int ffn2,
+                                            int out_ld2) {
+    const int r = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || c >= ffn2) return;
+    const uint32_t* row = ug + (int64_t)r * (ffn2 * 2);
+    float h0, h1, g0, g1;
+    unpack_bf16x2(row[c], h0, h1);
+    unpack_bf16x2(row[ffn2 + c], g0, g1);
+    const float a0 = 4.f * moss_fast_tanh(g0 * 0.25f) * moss_fast_sigmoid(g0);
+    const float b0 = 25.f * moss_fast_tanh(h0 * 0.04f);
+    const float a1 = 4.f * moss_fast_tanh(g1 * 0.25f) * moss_fast_sigmoid(g1);
+    const float b1 = 25.f * moss_fast_tanh(h1 * 0.04f);
+    out[(int64_t)r * out_ld2 + c] = pack_bf16x2(a0 * b0, a1 * b1);
+}
+
+// @brief 设备侧 CFG 合并（可同时推一步 Euler，``ds == 0`` 表示只写合并速度场）。
+__global__ void moss_cfg_combine_kernel(const uint16_t* __restrict__ cond,
+                                        const uint16_t* __restrict__ uncond,
+                                        float* __restrict__ v_out, float* __restrict__ lat_inout,
+                                        float guidance, float ds, int64_t total) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        const float c = CxScalar<uint16_t>::to_float(cond[i]);
+        const float u = CxScalar<uint16_t>::to_float(uncond[i]);
+        const float v = u + guidance * (c - u);
+        if (v_out) v_out[i] = v;
+        if (lat_inout && ds != 0.f) lat_inout[i] += ds * v;
+    }
+}
+
+// @brief 线性组合两个速度场并推进一步（供二阶采样器在设备侧完成步进，零 D2H）。
+__global__ void moss_lat_step2_kernel(float* __restrict__ lat, const float* __restrict__ v1,
+                                      const float* __restrict__ v2, float c1, float c2,
+                                      int64_t total) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        lat[i] += c1 * v1[i] + (v2 ? c2 * v2[i] : 0.f);
+    }
+}
+
+// @brief 设备侧二维行间距拷贝（``[rows, cols] -> [rows, dst_ld]``，32-bit 合并访存，零宿主拷贝）。
+__global__ void moss_copy_pad2d_u32_kernel(const uint32_t* __restrict__ src,
+                                           uint32_t* __restrict__ dst, int rows, int cols2,
+                                           int dst_ld2) {
+    const int r = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || c >= cols2) return;
+    dst[(int64_t)r * dst_ld2 + c] = src[(int64_t)r * cols2 + c];
+}
+
+// @brief 设备侧把 bf16 权重 ``[N, K]`` 按行对称量化为 int8 ``[N, dst_ld]`` + fp32 ``ws [N]``。
+__global__ void moss_quant_weight_i8_pad_kernel(const uint32_t* __restrict__ w,
+                                                int8_t* __restrict__ wq, float* __restrict__ ws,
+                                                int K2, int dst_ld) {
+    __shared__ float sh[256];
+    const int r = blockIdx.x;
+    const int t = threadIdx.x;
+    const uint32_t* wr = w + (int64_t)r * K2;
+    float mx = 0.f;
+    for (int c = t; c < K2; c += 256) {
+        float a, b;
+        unpack_bf16x2(wr[c], a, b);
+        mx = fmaxf(mx, fmaxf(fabsf(a), fabsf(b)));
+    }
+    const float amax = moss_block_max(mx, sh, 256);
+    __syncthreads();
+    const float scale = fmaxf(amax, 1e-5f) * (1.f / 127.f);
+    const float inv = 1.f / scale;
+    if (t == 0) ws[r] = scale;
+    int8_t* qr = wq + (int64_t)r * dst_ld;
+    for (int c = t; c < K2; c += 256) {
+        float a, b;
+        unpack_bf16x2(wr[c], a, b);
+        const int qa = max(-127, min(127, __float2int_rn(a * inv)));
+        const int qb = max(-127, min(127, __float2int_rn(b * inv)));
+        qr[c * 2] = (int8_t)qa;
+        qr[c * 2 + 1] = (int8_t)qb;
+    }
+}
+
+// @brief 融合 ``ffn_up_gate`` 的 MOSS SwiGLU 变体 + 逐行对称 int8 量化，直写 ``[rows, out_ld]``。
+//
+// 每块负责一行（256 线程），先把 8192 维的 ``situ`` 结果算进 32 KB 共享内存（或两趟），
+// 仅用 16 KB bf16 共享内存存一行 8192 元素（4096 对 uint32），免去第二次超越函数计算！
+__global__ void moss_situ_quant_i8_kernel(const uint32_t* __restrict__ ug,
+                                          int8_t* __restrict__ out_q, float* __restrict__ out_s,
+                                          int ffn2, int out_ld) {
+    __shared__ uint32_t sm_val[4096];  // ffn=8192 -> 4096 对 bf16 = 16 KB
+    __shared__ float sh[256];
+    const int r = blockIdx.x;
+    const int t = threadIdx.x;
+    const uint32_t* row = ug + (int64_t)r * (ffn2 * 2);
+    float mx = 0.f;
+    for (int c = t; c < ffn2; c += 256) {
+        float h0, h1, g0, g1;
+        unpack_bf16x2(row[c], h0, h1);
+        unpack_bf16x2(row[ffn2 + c], g0, g1);
+        const float v0 = (4.f * moss_fast_tanh(g0 * 0.25f) * moss_fast_sigmoid(g0))
+                         * (25.f * moss_fast_tanh(h0 * 0.04f));
+        const float v1 = (4.f * moss_fast_tanh(g1 * 0.25f) * moss_fast_sigmoid(g1))
+                         * (25.f * moss_fast_tanh(h1 * 0.04f));
+        mx = fmaxf(mx, fmaxf(fabsf(v0), fabsf(v1)));
+        sm_val[c] = pack_bf16x2(v0, v1);
+    }
+    const float amax = moss_block_max(mx, sh, 256);
+    __syncthreads();
+    const float scale = fmaxf(amax, 1e-5f) * (1.f / 127.f);
+    const float inv = 1.f / scale;
+    if (t == 0) out_s[r] = scale;
+    int8_t* qr = out_q + (int64_t)r * out_ld;
+    for (int c = t; c < ffn2; c += 256) {
+        float v0, v1;
+        unpack_bf16x2(sm_val[c], v0, v1);
+        qr[c * 2] = (int8_t)max(-127, min(127, __float2int_rn(v0 * inv)));
+        qr[c * 2 + 1] = (int8_t)max(-127, min(127, __float2int_rn(v1 * inv)));
+    }
+}
+
+// @brief 融合 W8A8 epilogue + 门控残差 + 下一层 RMSNorm+调制（零 ``ffn_out`` 中间落地）。
+__global__ void moss_i32_res_rms_modulate_kernel(uint32_t* __restrict__ x,
+                                                 const int32_t* __restrict__ acc,
+                                                 const float* __restrict__ xs,
+                                                 const float* __restrict__ ws,
+                                                 const uint32_t* __restrict__ gate,
+                                                 const uint32_t* __restrict__ w,
+                                                 const uint32_t* __restrict__ scale,
+                                                 const uint32_t* __restrict__ shift,
+                                                 uint32_t* __restrict__ out, int cols2, int out_ld2,
+                                                 float eps) {
+    __shared__ float sh[256];
+    const int r = blockIdx.x;
+    const int t = threadIdx.x;
+    uint32_t* xr = x + (int64_t)r * cols2;
+    const int32_t* ar = acc + (int64_t)r * (cols2 * 2);
+    uint32_t* yr = out + (int64_t)r * out_ld2;
+    const float xsc = xs[r];
+    float ss = 0.f;
+    uint32_t reg[8];
+    int k = 0;
+    for (int c = t; c < cols2; c += 256) {
+        float x0, x1, g0, g1;
+        unpack_bf16x2(xr[c], x0, x1);
+        unpack_bf16x2(gate[c], g0, g1);
+        const float a0 = (float)ar[c * 2] * xsc * ws[c * 2];
+        const float a1 = (float)ar[c * 2 + 1] * xsc * ws[c * 2 + 1];
+        const uint32_t np = pack_bf16x2(x0 + a0 * g0, x1 + a1 * g1);
+        xr[c] = np;
+        if (k < 8) reg[k] = np;
+        ++k;
+        float nx0, nx1;
+        unpack_bf16x2(np, nx0, nx1);
+        ss += nx0 * nx0 + nx1 * nx1;
+    }
+    const float tot = moss_block_sum(ss, sh, 256);
+    __syncthreads();
+    const float inv = rsqrtf(tot / (float)(cols2 * 2) + eps);
+    k = 0;
+    for (int c = t; c < cols2; c += 256) {
+        const uint32_t p = (k < 8) ? reg[k] : xr[c];
+        ++k;
+        float x0, x1, w0, w1, s0, s1, b0, b1;
+        unpack_bf16x2(p, x0, x1);
+        unpack_bf16x2(w[c], w0, w1);
+        unpack_bf16x2(scale[c], s0, s1);
+        unpack_bf16x2(shift[c], b0, b1);
+        yr[c] = pack_bf16x2((x0 * inv * w0) * (1.f + s0) + b0,
+                            (x1 * inv * w1) * (1.f + s1) + b1);
+    }
+}
+
+// @brief 融合 W8A8 epilogue + 门控残差（末层或跳过层前使用）。
+__global__ void moss_i32_res_kernel(uint32_t* __restrict__ x, const int32_t* __restrict__ acc,
+                                    const float* __restrict__ xs, const float* __restrict__ ws,
+                                    const uint32_t* __restrict__ gate, int rows, int cols2) {
+    const int r = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || c >= cols2) return;
+    const int64_t idx = (int64_t)r * cols2 + c;
+    float x0, x1, g0, g1;
+    unpack_bf16x2(x[idx], x0, x1);
+    unpack_bf16x2(gate[c], g0, g1);
+    const float xsc = xs[r];
+    const float a0 = (float)acc[idx * 2] * xsc * ws[c * 2];
+    const float a1 = (float)acc[idx * 2 + 1] * xsc * ws[c * 2 + 1];
+    x[idx] = pack_bf16x2(x0 + a0 * g0, x1 + a1 * g1);
 }
 
 namespace {
@@ -707,6 +1217,29 @@ extern "C" int coffin_moss_res(void* inout, const void* add, const void* gate, i
     if (cols <= 0) return cx::fail(e, "cols must be positive");
     if (grows <= 0) return cx::fail(e, "grows must be positive, got %d", grows);
     const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    if (gate == nullptr) {
+        if (code == cx::kF32) {
+            const int grid = blocks_of(total);
+            moss_res_nogate_f32_kernel<<<grid > 4096 ? 4096 : grid, 256, 0, s>>>(
+                reinterpret_cast<float*>(inout), reinterpret_cast<const float*>(add), total);
+            return cx::finish(e);
+        }
+        if ((total & 1) == 0) {
+            const int64_t pairs = total >> 1;
+            const int grid = blocks_of(pairs);
+            moss_res_nogate_bf16x2_kernel<<<grid > 4096 ? 4096 : grid, 256, 0, s>>>(
+                reinterpret_cast<uint32_t*>(inout), reinterpret_cast<const uint32_t*>(add), pairs);
+            return cx::finish(e);
+        }
+    } else if (code == cx::kBF16 && grows == 1 && (cols & 1) == 0 && (total % cols) == 0) {
+        const int rows = (int)(total / cols);
+        const int cols2 = cols >> 1;
+        const dim3 grid((unsigned)((cols2 + 255) / 256), (unsigned)rows);
+        moss_res_gate1_bf16x2_kernel<<<grid, 256, 0, s>>>(
+            reinterpret_cast<uint32_t*>(inout), reinterpret_cast<const uint32_t*>(add),
+            reinterpret_cast<const uint32_t*>(gate), rows, cols2);
+        return cx::finish(e);
+    }
     if (code == cx::kBF16) {
         moss_res_kernel<uint16_t><<<blocks_of(total), 256, 0, s>>>(
             reinterpret_cast<uint16_t*>(inout), reinterpret_cast<const uint16_t*>(add),
@@ -1192,12 +1725,349 @@ extern "C" int coffin_moss_upsample2x(const void* in, void* out, int C, int H, i
     if (int rc = need_float_code(code, "activation", e)) return rc;
     if (C <= 0 || H <= 0 || W <= 0) return cx::fail(e, "bad geometry");
     const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const dim3 grid((unsigned)((2 * W + 255) / 256), (unsigned)(2 * H), (unsigned)C);
     if (code == cx::kBF16) {
-        moss_upsample2x_kernel<uint16_t><<<blocks_of(total), 256, 0, st>>>(
+        moss_upsample2x_kernel<uint16_t><<<grid, 256, 0, st>>>(
             reinterpret_cast<const uint16_t*>(in), reinterpret_cast<uint16_t*>(out), C, H, W);
     } else {
-        moss_upsample2x_kernel<float><<<blocks_of(total), 256, 0, st>>>(
+        moss_upsample2x_kernel<float><<<grid, 256, 0, st>>>(
             reinterpret_cast<const float*>(in), reinterpret_cast<float*>(out), C, H, W);
     }
+    return cx::finish(e);
+}
+
+// @brief VAE 3x3 im2col：把 fp32 ``x [Cin, H, W]`` 摊成 ``[rows, ld]``（fp32 或 bf16）。
+extern "C" int coffin_moss_im2col9(const void* x, void* a, int Cin, int H, int W, int off,
+                                   int rows, int ld, int out_code, void* stream, char* err,
+                                   int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(x, (int64_t)Cin * H * W, "x", e)) return rc;
+    if (int rc = need(a, (int64_t)rows * ld, "a", e)) return rc;
+    if (int rc = need_float_code(out_code, "out", e)) return rc;
+    if (Cin <= 0 || H <= 0 || W <= 0 || rows <= 0 || ld < 9 * Cin) {
+        return cx::fail(e, "im2col9 bad shape Cin=%d H=%d W=%d rows=%d ld=%d", Cin, H, W, rows, ld);
+    }
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const dim3 grid((unsigned)((rows + 31) / 32), (unsigned)((Cin + 31) / 32), 9u);
+    const dim3 blk(32u, 8u);
+    if (out_code == cx::kBF16) {
+        moss_im2col9_f32_kernel<uint16_t><<<grid, blk, 0, st>>>(
+            reinterpret_cast<const float*>(x), reinterpret_cast<uint16_t*>(a), Cin, H, W, off,
+            rows, ld);
+    } else {
+        moss_im2col9_f32_kernel<float><<<grid, blk, 0, st>>>(
+            reinterpret_cast<const float*>(x), reinterpret_cast<float*>(a), Cin, H, W, off, rows,
+            ld);
+    }
+    return cx::finish(e);
+}
+
+// @brief VAE 3x3 权重重排：``[Cout, Cin, 3, 3]`` fp32 → ``[Cout, ld]``（fp32 或 bf16）。
+extern "C" int coffin_moss_w9(const void* w, void* w9, int Cin, int Cout, int ld, int out_code,
+                              void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(w, (int64_t)Cout * Cin * 9, "w", e)) return rc;
+    if (int rc = need(w9, (int64_t)Cout * ld, "w9", e)) return rc;
+    if (int rc = need_float_code(out_code, "out", e)) return rc;
+    if (Cin <= 0 || Cout <= 0 || ld < 9 * Cin) return cx::fail(e, "w9 bad shape");
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int64_t n = (int64_t)Cout * Cin * 9;
+    const int grid = (int)((n + 255) / 256);
+    if (out_code == cx::kBF16) {
+        moss_w9_f32_kernel<uint16_t><<<grid > 4096 ? 4096 : grid, 256, 0, st>>>(
+            reinterpret_cast<const float*>(w), reinterpret_cast<uint16_t*>(w9), Cin, Cout, ld);
+    } else {
+        moss_w9_f32_kernel<float><<<grid > 4096 ? 4096 : grid, 256, 0, st>>>(
+            reinterpret_cast<const float*>(w), reinterpret_cast<float*>(w9), Cin, Cout, ld);
+    }
+    return cx::finish(e);
+}
+
+// @brief 把 GEMM 块输出 ``[Cout, rows]``（间距 ``ld``）加 bias 写回 ``[Cout, HW]``。
+extern "C" int coffin_moss_blit_cols(const void* src, const void* bias, void* dst, int Cout, int ld,
+                                     int rows, int off, int HW, int src_code, void* stream,
+                                     char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(src, (int64_t)Cout * ld, "src", e)) return rc;
+    if (int rc = need(dst, (int64_t)Cout * HW, "dst", e)) return rc;
+    if (int rc = need_float_code(src_code, "src", e)) return rc;
+    if (Cout <= 0 || rows <= 0 || ld < rows || off < 0 || off + rows > HW) {
+        return cx::fail(e, "blit_cols bad shape");
+    }
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const dim3 grid((unsigned)((rows + 255) / 256), (unsigned)Cout);
+    if (src_code == cx::kBF16) {
+        moss_blit_cols_f32_kernel<uint16_t><<<grid, 256, 0, st>>>(
+            reinterpret_cast<const uint16_t*>(src), reinterpret_cast<const float*>(bias),
+            reinterpret_cast<float*>(dst), Cout, ld, rows, off, HW);
+    } else {
+        moss_blit_cols_f32_kernel<float><<<grid, 256, 0, st>>>(
+            reinterpret_cast<const float*>(src), reinterpret_cast<const float*>(bias),
+            reinterpret_cast<float*>(dst), Cout, ld, rows, off, HW);
+    }
+    return cx::finish(e);
+}
+
+// @brief 按通道加偏置：``out[co, p] += bias[co]``（fp32，用于 1x1 卷积 GEMM 之后）。
+extern "C" int coffin_moss_add_bias_ch(void* out, const void* bias, int Cout, int HW, void* stream,
+                                       char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(out, (int64_t)Cout * HW, "out", e)) return rc;
+    if (int rc = need(bias, Cout, "bias", e)) return rc;
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const dim3 grid((unsigned)((HW + 255) / 256), (unsigned)Cout);
+    moss_add_bias_ch_f32_kernel<<<grid, 256, 0, st>>>(
+        reinterpret_cast<float*>(out), reinterpret_cast<const float*>(bias), Cout, HW);
+    return cx::finish(e);
+}
+
+// @brief 两趟并行 fp32 GroupNorm（可选 SiLU）；``stats`` 是 ``2*groups`` 个 fp32 暂存。
+extern "C" int coffin_moss_groupnorm_fast(const void* x, const void* gamma, const void* beta,
+                                          void* out, void* stats, int C, int H, int W, int groups,
+                                          double eps, int silu, void* stream, char* err,
+                                          int errlen) {
+    const cx::Err e{err, errlen};
+    const int64_t plane = (int64_t)H * W;
+    const int64_t total = (int64_t)C * plane;
+    if (int rc = need(x, total, "x", e)) return rc;
+    if (int rc = need(gamma, C, "gamma", e)) return rc;
+    if (int rc = need(beta, C, "beta", e)) return rc;
+    if (int rc = need(out, total, "out", e)) return rc;
+    if (int rc = need(stats, groups * 2, "stats", e)) return rc;
+    if (C <= 0 || H <= 0 || W <= 0 || groups <= 0 || C % groups) {
+        return cx::fail(e, "groupnorm_fast bad shape");
+    }
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int per = C / groups;
+    const int64_t count = (int64_t)per * plane;
+    cudaMemsetAsync(stats, 0, (size_t)groups * 2 * sizeof(float), st);
+    int nchunks = (int)((count + 16383) / 16384);
+    if (nchunks < 1) nchunks = 1;
+    if (nchunks > 64) nchunks = 64;
+    moss_gn_stats_f32_kernel<<<dim3((unsigned)nchunks, (unsigned)groups), 256, 0, st>>>(
+        reinterpret_cast<const float*>(x), reinterpret_cast<float*>(stats), C, plane, groups,
+        count);
+    int pblk = (int)((plane + 255) / 256);
+    if (pblk > 512) pblk = 512;
+    moss_gn_apply_f32_kernel<<<dim3((unsigned)pblk, (unsigned)C), 256, 0, st>>>(
+        reinterpret_cast<const float*>(x), reinterpret_cast<const float*>(gamma),
+        reinterpret_cast<const float*>(beta), reinterpret_cast<const float*>(stats),
+        reinterpret_cast<float*>(out), C, plane, per, 1.f / (float)count, (float)eps, silu);
+    return cx::finish(e);
+}
+
+// @brief 融合 RMSNorm + 逐通道调制，结果按 ``out_ld`` 行间距落盘（bf16，cols 须为偶数）。
+extern "C" int coffin_moss_rms_modulate(const void* x, const void* w, const void* scale,
+                                        const void* shift, void* out, int rows, int cols,
+                                        int out_ld, double eps, void* stream, char* err,
+                                        int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(x, (int64_t)rows * cols, "x", e)) return rc;
+    if (int rc = need(w, cols, "w", e)) return rc;
+    if (int rc = need(scale, cols, "scale", e)) return rc;
+    if (int rc = need(shift, cols, "shift", e)) return rc;
+    if (int rc = need(out, (int64_t)rows * out_ld, "out", e)) return rc;
+    if ((cols & 1) || (out_ld & 1) || out_ld < cols) {
+        return cx::fail(e, "rms_modulate needs even cols=%d out_ld=%d", cols, out_ld);
+    }
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    moss_rms_modulate_bf16_kernel<<<(unsigned)rows, 256, 0, st>>>(
+        reinterpret_cast<const uint32_t*>(x), reinterpret_cast<const uint32_t*>(w),
+        reinterpret_cast<const uint32_t*>(scale), reinterpret_cast<const uint32_t*>(shift),
+        reinterpret_cast<uint32_t*>(out), cols >> 1, out_ld >> 1, (float)eps);
+    return cx::finish(e);
+}
+
+// @brief 融合残差门控累加 + RMSNorm + 调制（bf16，cols 须为偶数）。
+extern "C" int coffin_moss_res_rms_modulate(void* x, const void* add, const void* gate,
+                                            const void* w, const void* scale, const void* shift,
+                                            void* out, int rows, int cols, int out_ld, double eps,
+                                            void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(x, (int64_t)rows * cols, "x", e)) return rc;
+    if (int rc = need(add, (int64_t)rows * cols, "add", e)) return rc;
+    if (int rc = need(gate, cols, "gate", e)) return rc;
+    if (int rc = need(w, cols, "w", e)) return rc;
+    if (int rc = need(scale, cols, "scale", e)) return rc;
+    if (int rc = need(shift, cols, "shift", e)) return rc;
+    if (int rc = need(out, (int64_t)rows * out_ld, "out", e)) return rc;
+    if ((cols & 1) || (out_ld & 1) || out_ld < cols) {
+        return cx::fail(e, "res_rms_modulate needs even cols=%d out_ld=%d", cols, out_ld);
+    }
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    moss_res_rms_modulate_bf16_kernel<<<(unsigned)rows, 256, 0, st>>>(
+        reinterpret_cast<uint32_t*>(x), reinterpret_cast<const uint32_t*>(add),
+        reinterpret_cast<const uint32_t*>(gate), reinterpret_cast<const uint32_t*>(w),
+        reinterpret_cast<const uint32_t*>(scale), reinterpret_cast<const uint32_t*>(shift),
+        reinterpret_cast<uint32_t*>(out), cols >> 1, out_ld >> 1, (float)eps);
+    return cx::finish(e);
+}
+
+// @brief 融合 Q/K 每头 RMSNorm + rotate_half RoPE，就地改写打包 QKV ``[rows, qkv_ld]``（hd=128）。
+extern "C" int coffin_moss_qkv_norm_rope(void* qkv, const void* qw, const void* kw,
+                                         const void* cos_t, const void* sin_t, int rows, int nh,
+                                         int qkv_ld, double eps, void* stream, char* err,
+                                         int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(qkv, (int64_t)rows * qkv_ld, "qkv", e)) return rc;
+    if (int rc = need(qw, 128, "qw", e)) return rc;
+    if (int rc = need(kw, 128, "kw", e)) return rc;
+    if (int rc = need(cos_t, (int64_t)rows * 128, "cos", e)) return rc;
+    if (int rc = need(sin_t, (int64_t)rows * 128, "sin", e)) return rc;
+    if (nh <= 0 || qkv_ld < 3 * nh * 128) return cx::fail(e, "qkv_norm_rope bad shape");
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    moss_qkv_norm_rope_bf16_kernel<<<dim3((unsigned)(2 * nh), (unsigned)rows), 64, 0, st>>>(
+        reinterpret_cast<uint16_t*>(qkv), reinterpret_cast<const uint16_t*>(qw),
+        reinterpret_cast<const uint16_t*>(kw), reinterpret_cast<const float*>(cos_t),
+        reinterpret_cast<const float*>(sin_t), rows, nh, qkv_ld, (float)eps);
+    return cx::finish(e);
+}
+
+// @brief 融合 ``ffn_up_gate`` 的 MOSS SwiGLU 变体，结果按 ``out_ld`` 写出（bf16）。
+extern "C" int coffin_moss_situ_fused(const void* ug, void* out, int rows, int ffn, int out_ld,
+                                      void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(ug, (int64_t)rows * 2 * ffn, "ug", e)) return rc;
+    if (int rc = need(out, (int64_t)rows * out_ld, "out", e)) return rc;
+    if ((ffn & 1) || (out_ld & 1) || out_ld < ffn) {
+        return cx::fail(e, "situ_fused needs even ffn=%d out_ld=%d", ffn, out_ld);
+    }
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int ffn2 = ffn >> 1;
+    const dim3 grid((unsigned)((ffn2 + 255) / 256), (unsigned)rows);
+    moss_situ_fused_bf16_kernel<<<grid, 256, 0, st>>>(
+        reinterpret_cast<const uint32_t*>(ug), reinterpret_cast<uint32_t*>(out), rows, ffn2,
+        out_ld >> 1);
+    return cx::finish(e);
+}
+
+// @brief 设备侧 CFG 速度场合并与可选 Euler 步进（bf16 进、fp32 出）。
+extern "C" int coffin_moss_cfg_combine(const void* cond, const void* uncond, void* v_out,
+                                       void* lat_inout, double guidance, double ds,
+                                       long long total, void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(cond, total, "cond", e)) return rc;
+    if (int rc = need(uncond, total, "uncond", e)) return rc;
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int grid = blocks_of(total);
+    moss_cfg_combine_kernel<<<grid > 4096 ? 4096 : grid, 256, 0, st>>>(
+        reinterpret_cast<const uint16_t*>(cond), reinterpret_cast<const uint16_t*>(uncond),
+        reinterpret_cast<float*>(v_out), reinterpret_cast<float*>(lat_inout), (float)guidance,
+        (float)ds, total);
+    return cx::finish(e);
+}
+
+// @brief 设备侧二阶多步更新：``lat += c1 * v1 + c2 * v2``（fp32）。
+extern "C" int coffin_moss_lat_step2(void* lat, const void* v1, const void* v2, double c1,
+                                     double c2, long long total, void* stream, char* err,
+                                     int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(lat, total, "lat", e)) return rc;
+    if (int rc = need(v1, total, "v1", e)) return rc;
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int grid = blocks_of(total);
+    moss_lat_step2_kernel<<<grid > 4096 ? 4096 : grid, 256, 0, st>>>(
+        reinterpret_cast<float*>(lat), reinterpret_cast<const float*>(v1),
+        reinterpret_cast<const float*>(v2), (float)c1, (float)c2, total);
+    return cx::finish(e);
+}
+
+// @brief 设备侧行间距拷贝 ``[rows, cols] -> [rows, dst_ld]``（bf16，cols/dst_ld 须偶数）。
+extern "C" int coffin_moss_copy_pad2d(const void* src, void* dst, int rows, int cols, int dst_ld,
+                                      void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(src, (int64_t)rows * cols, "src", e)) return rc;
+    if (int rc = need(dst, (int64_t)rows * dst_ld, "dst", e)) return rc;
+    if ((cols & 1) || (dst_ld & 1) || dst_ld < cols) {
+        return cx::fail(e, "copy_pad2d needs even cols=%d dst_ld=%d", cols, dst_ld);
+    }
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int cols2 = cols >> 1;
+    const dim3 grid((unsigned)((cols2 + 255) / 256), (unsigned)rows);
+    moss_copy_pad2d_u32_kernel<<<grid, 256, 0, st>>>(
+        reinterpret_cast<const uint32_t*>(src), reinterpret_cast<uint32_t*>(dst), rows, cols2,
+        dst_ld >> 1);
+    return cx::finish(e);
+}
+
+// @brief 设备侧把 bf16 权重 ``[N, K]`` 按行量化到 int8 ``[N, dst_ld]`` + fp32 ``ws [N]``。
+extern "C" int coffin_moss_quant_weight_i8_pad(const void* w, void* wq, void* ws, int N, int K,
+                                               int dst_ld, void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(w, (int64_t)N * K, "w", e)) return rc;
+    if (int rc = need(wq, (int64_t)N * dst_ld, "wq", e)) return rc;
+    if (int rc = need(ws, N, "ws", e)) return rc;
+    if ((K & 1) || dst_ld < K) return cx::fail(e, "quant_weight_i8_pad bad K=%d dst_ld=%d", K, dst_ld);
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    moss_quant_weight_i8_pad_kernel<<<(unsigned)N, 256, 0, st>>>(
+        reinterpret_cast<const uint32_t*>(w), reinterpret_cast<int8_t*>(wq),
+        reinterpret_cast<float*>(ws), K >> 1, dst_ld);
+    return cx::finish(e);
+}
+
+// @brief 融合 ``situ`` + 逐行对称 int8 量化（``ffn <= 8192`` 且偶数）。
+extern "C" int coffin_moss_situ_quant_i8(const void* ug, void* out_q, void* out_s, int rows,
+                                         int ffn, int out_ld, void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(ug, (int64_t)rows * 2 * ffn, "ug", e)) return rc;
+    if (int rc = need(out_q, (int64_t)rows * out_ld, "out_q", e)) return rc;
+    if (int rc = need(out_s, rows, "out_s", e)) return rc;
+    if ((ffn & 1) || ffn > 8192 || out_ld < ffn) {
+        return cx::fail(e, "situ_quant_i8 bad ffn=%d out_ld=%d", ffn, out_ld);
+    }
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    moss_situ_quant_i8_kernel<<<(unsigned)rows, 256, 0, st>>>(
+        reinterpret_cast<const uint32_t*>(ug), reinterpret_cast<int8_t*>(out_q),
+        reinterpret_cast<float*>(out_s), ffn >> 1, out_ld);
+    return cx::finish(e);
+}
+
+// @brief 融合 W8A8 epilogue + 门控残差 + 下一层 RMSNorm+调制。
+extern "C" int coffin_moss_i32_res_rms_modulate(void* x, const void* acc, const void* xs,
+                                                const void* ws, const void* gate, const void* w,
+                                                const void* scale, const void* shift, void* out,
+                                                int rows, int cols, int out_ld, double eps,
+                                                void* stream, char* err, int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(x, (int64_t)rows * cols, "x", e)) return rc;
+    if (int rc = need(acc, (int64_t)rows * cols, "acc", e)) return rc;
+    if (int rc = need(xs, rows, "xs", e)) return rc;
+    if (int rc = need(ws, cols, "ws", e)) return rc;
+    if (int rc = need(gate, cols, "gate", e)) return rc;
+    if (int rc = need(w, cols, "w", e)) return rc;
+    if (int rc = need(scale, cols, "scale", e)) return rc;
+    if (int rc = need(shift, cols, "shift", e)) return rc;
+    if (int rc = need(out, (int64_t)rows * out_ld, "out", e)) return rc;
+    if ((cols & 1) || (out_ld & 1) || out_ld < cols) {
+        return cx::fail(e, "i32_res_rms_modulate bad cols=%d out_ld=%d", cols, out_ld);
+    }
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    moss_i32_res_rms_modulate_kernel<<<(unsigned)rows, 256, 0, st>>>(
+        reinterpret_cast<uint32_t*>(x), reinterpret_cast<const int32_t*>(acc),
+        reinterpret_cast<const float*>(xs), reinterpret_cast<const float*>(ws),
+        reinterpret_cast<const uint32_t*>(gate), reinterpret_cast<const uint32_t*>(w),
+        reinterpret_cast<const uint32_t*>(scale), reinterpret_cast<const uint32_t*>(shift),
+        reinterpret_cast<uint32_t*>(out), cols >> 1, out_ld >> 1, (float)eps);
+    return cx::finish(e);
+}
+
+// @brief 融合 W8A8 epilogue + 门控残差。
+extern "C" int coffin_moss_i32_res(void* x, const void* acc, const void* xs, const void* ws,
+                                   const void* gate, int rows, int cols, void* stream, char* err,
+                                   int errlen) {
+    const cx::Err e{err, errlen};
+    if (int rc = need(x, (int64_t)rows * cols, "x", e)) return rc;
+    if (int rc = need(acc, (int64_t)rows * cols, "acc", e)) return rc;
+    if (int rc = need(xs, rows, "xs", e)) return rc;
+    if (int rc = need(ws, cols, "ws", e)) return rc;
+    if (int rc = need(gate, cols, "gate", e)) return rc;
+    if (cols & 1) return cx::fail(e, "i32_res needs even cols=%d", cols);
+    const cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int cols2 = cols >> 1;
+    const dim3 grid((unsigned)((cols2 + 255) / 256), (unsigned)rows);
+    moss_i32_res_kernel<<<grid, 256, 0, st>>>(
+        reinterpret_cast<uint32_t*>(x), reinterpret_cast<const int32_t*>(acc),
+        reinterpret_cast<const float*>(xs), reinterpret_cast<const float*>(ws),
+        reinterpret_cast<const uint32_t*>(gate), rows, cols2);
     return cx::finish(e);
 }

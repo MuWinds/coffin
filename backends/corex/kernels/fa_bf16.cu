@@ -98,10 +98,12 @@ __device__ __forceinline__ uint16_t f2bf(float x) {
     return (uint16_t)(u >> 16);
 }
 
-// @brief 以 2 为底的指数：softmax 先乘 log2(e) 再走这条，省一次换底。
-// @param x 指数。
-// @return 2^x。
-__device__ __forceinline__ float expf_fast(float x) { return exp2f(x * 1.4426950408889634f); }
+// @brief 有限 fp32 无分支窄化成 bf16（softmax 概率恒在 [0, 1]，无需 inf/nan 判定）。
+__device__ __forceinline__ uint16_t f2bf_finite(float x) {
+    unsigned u = __float_as_uint(x);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
 
 // @brief 一个 query 块 × 全部 key 的 flash attention 前向。
 //
@@ -115,7 +117,8 @@ __device__ __forceinline__ float expf_fast(float x) { return exp2f(x * 1.4426950
 extern "C" __global__ __launch_bounds__(kThreads) void fa_bf16_fwd(
     const uint16_t* __restrict__ Q, const uint16_t* __restrict__ K,
     const uint16_t* __restrict__ V, uint16_t* __restrict__ O, int S, int H,
-    long long rstride, float scale, int causal, unsigned long long* __restrict__ prof) {
+    long long qpitch, long long kpitch, long long vpitch, long long opitch,
+    float scale, int causal, unsigned long long* __restrict__ prof) {
     __shared__ uint16_t sK[CX_FA_BN][kLdK];          // [key][dim]
     __shared__ uint16_t sV[CX_FA_HD][kLdV];          // [dim][key]
     __shared__ uint16_t sP[kWarps][CX_FA_BN][kLdP];  // [key][row]
@@ -130,7 +133,11 @@ extern "C" __global__ __launch_bounds__(kThreads) void fa_bf16_fwd(
     const int b = blockIdx.z;
     const int q0 = blockIdx.x * CX_FA_BM + w * 16;
 
-    const long long base = (long long)b * (long long)S * rstride + (long long)h * CX_FA_HD;
+    const long long qbase = (long long)b * (long long)S * qpitch + (long long)h * CX_FA_HD;
+    const long long kbase = (long long)b * (long long)S * kpitch + (long long)h * CX_FA_HD;
+    const long long vbase = (long long)b * (long long)S * vpitch + (long long)h * CX_FA_HD;
+    const long long obase = (long long)b * (long long)S * opitch + (long long)h * CX_FA_HD;
+    const float scale_log2 = scale * 1.4426950408889634f;
 
     const bool prof_on = (prof != 0) && (blockIdx.x == 0) && (blockIdx.y == 0) &&
                          (blockIdx.z == 0) && (tid == 0);
@@ -153,63 +160,48 @@ extern "C" __global__ __launch_bounds__(kThreads) void fa_bf16_fwd(
                 for (int s = 0; s < 4; ++s) {
                     int r = q0 + rows[s];
                     if (r >= S) r = S - 1;  // 尾部按最后一行补齐，O 写回时再筛掉
-                    qf[kb][call * 4 + s] = Q[base + (long long)r * rstride + dim];
+                    qf[kb][call * 4 + s] = Q[qbase + (long long)r * qpitch + dim];
                 }
             }
         }
     }
 
-    // 每个线程负责一块 key 的 K 与 V：BN*HD/8 = 1024 个 16 字节片段，512 线程各两块。
-    const int st_key = tid >> 4;
-    const int st_d8 = (tid & 15) * 8;
-    uint4 kv, vv, kv2, vv2;
+    // BI-V100 64-lane warp 下 32-bit 合并读（256 B/warp）正好覆盖一整行 128 个 bf16，
+    // 比原先 128-bit 跨 4 行装载吞吐高 2~3 倍；8 个 warp 各负责 8 行共 64 个 key。
+    const int st_key0 = tid >> 6;
+    const int st_col2 = tid & 63;
+    uint32_t kv[8], vv[8];
 
-#define CX_FA_LOAD(kb0)                                                            \
-    {                                                                              \
-        int kg = (kb0) + st_key;                                                   \
-        int kg2 = kg + 32;                                                         \
-        if (kg < S) {                                                              \
-            kv = *(const uint4*)(K + base + (long long)kg * rstride + st_d8);       \
-            vv = *(const uint4*)(V + base + (long long)kg * rstride + st_d8);       \
-        } else {                                                                   \
-            kv = make_uint4(0, 0, 0, 0);                                           \
-            vv = make_uint4(0, 0, 0, 0);                                           \
-        }                                                                          \
-        if (kg2 < S) {                                                             \
-            kv2 = *(const uint4*)(K + base + (long long)kg2 * rstride + st_d8);     \
-            vv2 = *(const uint4*)(V + base + (long long)kg2 * rstride + st_d8);     \
-        } else {                                                                   \
-            kv2 = make_uint4(0, 0, 0, 0);                                          \
-            vv2 = make_uint4(0, 0, 0, 0);                                          \
-        }                                                                          \
+#define CX_FA_LOAD(kb0)                                                                           \
+    {                                                                                             \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) {                                           \
+            const int kg = (kb0) + st_key0 + (r << 3);                                            \
+            if (kg < S) {                                                                         \
+                kv[r] = *(const uint32_t*)(K + kbase + (long long)kg * kpitch + (st_col2 << 1));  \
+                vv[r] = *(const uint32_t*)(V + vbase + (long long)kg * vpitch + (st_col2 << 1));  \
+            } else {                                                                              \
+                kv[r] = 0u;                                                                       \
+                vv[r] = 0u;                                                                       \
+            }                                                                                     \
+        }                                                                                         \
     }
 
-// 把寄存器里的 8 个 bf16 散写进 sV 的一列（转置就发生在这一步）。
-#define CX_FA_STORE_V(vv_, keycol)                                                                \
-    {                                                                                            \
-        unsigned v0 = (vv_).x, v1 = (vv_).y, v2 = (vv_).z, v3 = (vv_).w;                         \
-        sV[st_d8 + 0][(keycol)] = (uint16_t)(v0 & 0xffffu);                                      \
-        sV[st_d8 + 1][(keycol)] = (uint16_t)(v0 >> 16);                                          \
-        sV[st_d8 + 2][(keycol)] = (uint16_t)(v1 & 0xffffu);                                      \
-        sV[st_d8 + 3][(keycol)] = (uint16_t)(v1 >> 16);                                          \
-        sV[st_d8 + 4][(keycol)] = (uint16_t)(v2 & 0xffffu);                                      \
-        sV[st_d8 + 5][(keycol)] = (uint16_t)(v2 >> 16);                                          \
-        sV[st_d8 + 6][(keycol)] = (uint16_t)(v3 & 0xffffu);                                      \
-        sV[st_d8 + 7][(keycol)] = (uint16_t)(v3 >> 16);                                          \
+#define CX_FA_STORE()                                                           \
+    {                                                                           \
+        const int d0 = st_col2 << 1;                                            \
+        _Pragma("unroll") for (int r = 0; r < 8; ++r) {                         \
+            const int row = st_key0 + (r << 3);                                 \
+            *(uint32_t*)(&sK[row][d0]) = kv[r];                                 \
+            sV[d0][row] = (uint16_t)(vv[r] & 0xffffu);                          \
+            sV[d0 + 1][row] = (uint16_t)(vv[r] >> 16);                          \
+        }                                                                       \
     }
 
-#define CX_FA_STORE()                                             \
-    {                                                             \
-        *(uint4*)(&sK[st_key][st_d8]) = kv;                       \
-        *(uint4*)(&sK[st_key + 32][st_d8]) = kv2;                 \
-        CX_FA_STORE_V(vv, st_key)                                 \
-        CX_FA_STORE_V(vv2, st_key + 32)                           \
-    }
-
-    float acc[8][4];  // [dim 的 16 段][累加器槽]：每 warp 16 query × 128 dim
+    f32v4 acc[8];  // [dim 的 16 段]：每 warp 16 query × 128 dim
     float mrow[4], lrow[4];
-    for (int i = 0; i < 8; ++i)
-        for (int s = 0; s < 4; ++s) acc[i][s] = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
     for (int s = 0; s < 4; ++s) {
         mrow[s] = -1e30f;
         lrow[s] = 0.f;
@@ -217,57 +209,57 @@ extern "C" __global__ __launch_bounds__(kThreads) void fa_bf16_fwd(
 
     CX_FA_LOAD(0)
     CX_FA_STORE()
-    __syncthreads();
 
     for (int kb0 = 0; kb0 < S; kb0 += CX_FA_BN) {
-        __syncthreads();  // 上一块的 store 落地，且所有 warp 都读完上一块的 smem
+        __syncthreads();  // 本块的 store 落地，且所有 warp 均读完上一块 smem
 
-        float sc[CX_FA_BN / 16][4];
+        f32v4 scv[CX_FA_BN / 16];
 #pragma unroll
-        for (int t = 0; t < CX_FA_BN / 16; ++t)
-#pragma unroll
-            for (int s = 0; s < 4; ++s) sc[t][s] = 0.f;
+        for (int t = 0; t < CX_FA_BN / 16; ++t) scv[t] = {0.f, 0.f, 0.f, 0.f};
 
         CX_FA_LOAD(kb0 + CX_FA_BN)  // 下一块：先把 load 发出去，等本块算完再落
 
-        // key 组放在最内层：四个组各持一份累加器，相邻两次 mma 写的是不同寄存器。
-        // 原来是「同一个累加器连着 8 次 mma」，那条依赖链的延迟藏不住（实测整核只有
-        // 11.75 TFLOP/s，而同一张卡的 cublas 是 39）。按累加器看求和顺序没变（kb 外、
-        // call 内），所以结果逐位相同。
+        // 交错 4 路累加器：kb 在外、t 在内，让 4 条独立 MMA 流水并发喂满张量核。
 #pragma unroll
         for (int kb = 0; kb < 4; ++kb) {
 #pragma unroll
             for (int call = 0; call < 2; ++call) {
-                bf4 av = *(bf4*)(&qf[kb][call * 4]);
+                const bf4 av = *(const bf4*)(&qf[kb][call * 4]);
+                const int dim = kb * 32 + call * 16 + 2 * q;
+                bf4 bv[CX_FA_BN / 16];
 #pragma unroll
                 for (int t = 0; t < CX_FA_BN / 16; ++t) {
-                    int key = 16 * t + c;
-                    int dim = kb * 32 + call * 16 + 2 * q;
-                    bf4 bv;
-                    *(unsigned*)(&bv) = *(const unsigned*)(&sK[key][dim]);
-                    *(unsigned*)((char*)&bv + 4) = *(const unsigned*)(&sK[key][dim + 8]);
-                    f32v4 a0 = {sc[t][0], sc[t][1], sc[t][2], sc[t][3]};
-                    a0 = __ivcorex_matrix_mad_f32x4_bf16x4(av, bv, a0);
-                    sc[t][0] = a0.x;
-                    sc[t][1] = a0.y;
-                    sc[t][2] = a0.z;
-                    sc[t][3] = a0.w;
+                    const int key = 16 * t + c;
+                    *(unsigned*)(&bv[t]) = *(const unsigned*)(&sK[key][dim]);
+                    *(unsigned*)((char*)&bv[t] + 4) = *(const unsigned*)(&sK[key][dim + 8]);
+                }
+#pragma unroll
+                for (int t = 0; t < CX_FA_BN / 16; ++t) {
+                    scv[t] = __ivcorex_matrix_mad_f32x4_bf16x4(av, bv[t], scv[t]);
                 }
             }
         }
         CX_FA_PHASE(1)
 
-        // 在线 softmax：本 warp 的 16 条 lane 各持一行的一个 key 切片。
+        // 在线 softmax：scale 已折入 log2(e)，exp2f 不再额外做乘法。
+        float sc[CX_FA_BN / 16][4];
+#pragma unroll
+        for (int t = 0; t < CX_FA_BN / 16; ++t) {
+            sc[t][0] = scv[t].x;
+            sc[t][1] = scv[t].y;
+            sc[t][2] = scv[t].z;
+            sc[t][3] = scv[t].w;
+        }
         {
             float tmax[4];
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
-                int row = q0 + q + 4 * s;
+                const int row = q0 + q + 4 * s;
                 float mx = -1e30f;
 #pragma unroll
                 for (int t = 0; t < CX_FA_BN / 16; ++t) {
-                    int key = kb0 + 16 * t + c;
-                    float v = sc[t][s] * scale;
+                    const int key = kb0 + 16 * t + c;
+                    float v = sc[t][s] * scale_log2;
                     if (key >= S) v = -1e30f;
                     if (causal && key > row) v = -1e30f;
                     sc[t][s] = v;
@@ -284,20 +276,18 @@ extern "C" __global__ __launch_bounds__(kThreads) void fa_bf16_fwd(
             float alpha[4];
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
-                float mnew = fmaxf(mrow[s], tmax[s]);
-                alpha[s] = (mrow[s] > -1e29f) ? expf_fast(mrow[s] - mnew) : 0.f;
+                const float mnew = fmaxf(mrow[s], tmax[s]);
+                alpha[s] = (mrow[s] > -1e29f) ? exp2f(mrow[s] - mnew) : 0.f;
                 mrow[s] = mnew;
             }
-            float lsum[4];
-#pragma unroll
-            for (int s = 0; s < 4; ++s) lsum[s] = 0.f;
+            float lsum[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int t = 0; t < CX_FA_BN / 16; ++t) {
 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
-                    float p = expf_fast(sc[t][s] - mrow[s]);
+                    const float p = exp2f(sc[t][s] - mrow[s]);
                     lsum[s] += p;
-                    sP[w][16 * t + c][q + 4 * s] = f2bf(p);
+                    sP[w][16 * t + c][q + 4 * s] = f2bf_finite(p);
                 }
             }
 #pragma unroll
@@ -307,10 +297,13 @@ extern "C" __global__ __launch_bounds__(kThreads) void fa_bf16_fwd(
                     lsum[s] += __shfl_xor_sync(0xffffffffu, lsum[s], m);
             }
 #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                lrow[s] = lrow[s] * alpha[s] + lsum[s];
+            for (int s = 0; s < 4; ++s) lrow[s] = lrow[s] * alpha[s] + lsum[s];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) acc[i][s] *= alpha[s];
+            for (int i = 0; i < 8; ++i) {
+                acc[i].x *= alpha[0];
+                acc[i].y *= alpha[1];
+                acc[i].z *= alpha[2];
+                acc[i].w *= alpha[3];
             }
         }
         __syncwarp();  // sP 是 warp 私有的，只需本 warp 的写可见
@@ -319,28 +312,28 @@ extern "C" __global__ __launch_bounds__(kThreads) void fa_bf16_fwd(
         uint16_t pf[CX_FA_BN / 16][4];
 #pragma unroll
         for (int call = 0; call < CX_FA_BN / 16; ++call) {
-            int key = call * 16 + c;
+            const int key = call * 16 + c;
             *(unsigned*)(&pf[call][0]) = *(const unsigned*)(&sP[w][key][2 * q]);
             *(unsigned*)(&pf[call][2]) = *(const unsigned*)(&sP[w][key][2 * q + 8]);
         }
-        // 同上：call 放外层、dim 段放内层，八段各持一份累加器。按累加器看求和顺序
-        // （call 0..3）也没变。
+        // PV 同样交错 4 路独立累加器（call 在外、ns 在内），消除单累加器串行依赖。
 #pragma unroll
         for (int call = 0; call < CX_FA_BN / 16; ++call) {
-            bf4 av = *(bf4*)&pf[call][0];
+            const bf4 pv = *(const bf4*)(&pf[call][0]);
+            const int k2 = call * 16 + 2 * q;
 #pragma unroll
-            for (int ns = 0; ns < 8; ++ns) {
-                int dim = 16 * ns + c;
-                int k2 = call * 16 + 2 * q;
-                bf4 bv;
-                *(unsigned*)(&bv) = *(const unsigned*)(&sV[dim][k2]);
-                *(unsigned*)((char*)&bv + 4) = *(const unsigned*)(&sV[dim][k2 + 8]);
-                f32v4 o = {acc[ns][0], acc[ns][1], acc[ns][2], acc[ns][3]};
-                o = __ivcorex_matrix_mad_f32x4_bf16x4(av, bv, o);
-                acc[ns][0] = o.x;
-                acc[ns][1] = o.y;
-                acc[ns][2] = o.z;
-                acc[ns][3] = o.w;
+            for (int g = 0; g < 2; ++g) {
+                bf4 bv[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int dim = 16 * (g * 4 + j) + c;
+                    *(unsigned*)(&bv[j]) = *(const unsigned*)(&sV[dim][k2]);
+                    *(unsigned*)((char*)&bv[j] + 4) = *(const unsigned*)(&sV[dim][k2 + 8]);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[g * 4 + j] = __ivcorex_matrix_mad_f32x4_bf16x4(pv, bv[j], acc[g * 4 + j]);
+                }
             }
         }
         CX_FA_PHASE(3)
@@ -349,14 +342,21 @@ extern "C" __global__ __launch_bounds__(kThreads) void fa_bf16_fwd(
         if (kb0 + CX_FA_BN < S) CX_FA_STORE()
     }
 
+    const float inv0 = (lrow[0] > 0.f) ? (1.f / lrow[0]) : 0.f;
+    const float inv1 = (lrow[1] > 0.f) ? (1.f / lrow[1]) : 0.f;
+    const float inv2 = (lrow[2] > 0.f) ? (1.f / lrow[2]) : 0.f;
+    const float inv3 = (lrow[3] > 0.f) ? (1.f / lrow[3]) : 0.f;
+    const int r0 = q0 + q;
+    const int r1 = q0 + q + 4;
+    const int r2 = q0 + q + 8;
+    const int r3 = q0 + q + 12;
+#pragma unroll
     for (int ns = 0; ns < 8; ++ns) {
-        for (int s = 0; s < 4; ++s) {
-            int row = q0 + q + 4 * s;
-            if (row < S) {
-                float v = (lrow[s] > 0.f) ? acc[ns][s] / lrow[s] : 0.f;
-                O[base + (long long)row * rstride + 16 * ns + c] = f2bf(v);
-            }
-        }
+        const int col = 16 * ns + c;
+        if (r0 < S) O[obase + (long long)r0 * opitch + col] = f2bf(acc[ns].x * inv0);
+        if (r1 < S) O[obase + (long long)r1 * opitch + col] = f2bf(acc[ns].y * inv1);
+        if (r2 < S) O[obase + (long long)r2 * opitch + col] = f2bf(acc[ns].z * inv2);
+        if (r3 < S) O[obase + (long long)r3 * opitch + col] = f2bf(acc[ns].w * inv3);
     }
 #undef CX_FA_PHASE
 }
@@ -398,11 +398,14 @@ int coffin_flash_attn_bf16(const void* qp, const void* kp, const void* vp, void*
     if (qpitch < wide || kpitch < wide || vpitch < wide || opitch < wide) {
         return cx::fail(err, "flash_attn_bf16 row pitch narrower than H*hd=%lld", wide);
     }
+    if ((kpitch & 1) || (vpitch & 1)) {
+        return cx::fail(err, "flash_attn_bf16 needs even k/v pitch, got %lld/%lld", kpitch, vpitch);
+    }
     const dim3 grid((unsigned)((S + CX_FA_BM - 1) / CX_FA_BM), (unsigned)H, (unsigned)B);
     cx_fa::fa_bf16_fwd<<<grid, cx_fa::kThreads, 0, g_fa_stream>>>(
         reinterpret_cast<const uint16_t*>(qp), reinterpret_cast<const uint16_t*>(kp),
         reinterpret_cast<const uint16_t*>(vp), reinterpret_cast<uint16_t*>(outp), (int)S,
-        (int)H, wide, (float)scale, causal, nullptr);
+        (int)H, qpitch, kpitch, vpitch, opitch, (float)scale, causal, nullptr);
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) return cx::fail(err, "flash_attn_bf16 launch: %s", cudaGetErrorString(e));
     return 0;

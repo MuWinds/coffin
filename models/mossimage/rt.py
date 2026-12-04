@@ -20,15 +20,17 @@ Constraints:
 from __future__ import annotations
 
 import json
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 
 import cxrt
-from cxrt import Array, BF16, F32, I32
-from cxrt.dtypes import from_numpy as _dev_dtype
-from cxrt.memory import HostBuffer, Staging
+from cxrt import Array, BF16, F32, I8, I32
+from cxrt.memory import HostBuffer
 
 #: safetensors 的 dtype 名到 numpy 位容器。bf16 没有 numpy 类型，用 ``uint16`` 承载。
 _PACK = {
@@ -42,32 +44,22 @@ _PACK = {
 
 
 class Shards:
-    """一个目录下所有 ``.safetensors`` 的索引（不预读数据）。
+    """一个目录下所有 ``.safetensors`` 的索引（按需缓存句柄与 memmap）。
 
     Attributes:
         entries: ``name -> (文件, 数据起点, 形状, dtype 名)``。
-        cache: 宿主缓存模式，``off`` / ``pageable`` / ``pinned``。
     """
 
-    def __init__(self, folder: str | Path, prefix: str = '', *,
-                 rt: Any | None = None, cache: str = 'off') -> None:
+    def __init__(self, folder: str | Path, prefix: str = '') -> None:
         """扫描目录，解析每个分片的 JSON 头。
 
         Args:
             folder: 权重目录。
             prefix: 只登记这个前缀下的键，并按前缀裁掉（模型只吃文本塔时用）。
-            rt: 运行时句柄；``cache='pinned'`` 时必须给。
-            cache: 宿主缓存模式。``off`` 每次都从盘上读；``pageable`` 首次读进普通宿主
-                内存；``pinned`` 首次读进 pinned 内存，之后重装只剩 H2D。
-
-        Raises:
-            ValueError: ``cache`` 不认识，或 ``pinned`` 没给 ``rt``。
         """
-        if cache not in ('off', 'pageable', 'pinned'):
-            raise ValueError(f'cache must be off/pageable/pinned, got {cache!r}')
-        if cache == 'pinned' and rt is None:
-            raise ValueError("cache='pinned' needs the runtime handle")
         self.entries: dict[str, tuple[Path, int, tuple[int, ...], str]] = {}
+        self._mmaps: dict[Path, np.memmap] = {}
+        self._files: dict[Path, tuple[Any, threading.Lock]] = {}
         for path in sorted(Path(folder).glob('*.safetensors')):
             with open(path, 'rb') as f:
                 n = int(np.frombuffer(f.read(8), dtype='<u8')[0])
@@ -81,10 +73,6 @@ class Shards:
                 key = name[len(prefix):] if prefix else name
                 self.entries[key] = (path, base + meta['data_offsets'][0],
                                      tuple(meta['shape']), meta['dtype'])
-        self.cache = cache
-        self._rt = rt
-        self._mm: dict[Path, np.memmap] = {}
-        self._host: dict[str, tuple[Any, np.ndarray]] = {}
 
     def __contains__(self, name: str) -> bool:
         """名字在不在索引里。"""
@@ -94,11 +82,53 @@ class Shards:
         """全部键名。"""
         return self.entries.keys()
 
-    def raw(self, name: str) -> np.ndarray:
-        """返回一块宿主视图；开了缓存时第二次起返回缓存里那一份。
+    def meta(self, name: str) -> tuple[Path, int, tuple[int, ...], str, int]:
+        """返回张量元信息 ``(path, offset, shape, dtype_name, nbytes)``。"""
+        path, off, shape, dt = self.entries[name]
+        count = int(np.prod(shape)) if shape else 1
+        nbytes = count * np.dtype(_PACK[dt]).itemsize
+        return path, off, shape, dt, nbytes
 
-        同一个文件的 ``np.memmap`` 只建一次：原来每个张量各建一个映射，装一次 DiT
-        就是五百个映射对象，而映射本身不是零成本。
+    def _file(self, path: Path) -> tuple[Any, threading.Lock]:
+        """返回该分片的无缓冲只读文件句柄与锁，``readinto`` 直写目标内存、零额外拷贝。"""
+        pair = self._files.get(path)
+        if pair is None:
+            pair = (open(path, 'rb', buffering=0), threading.Lock())
+            self._files[path] = pair
+        return pair
+
+    def pread_bytes(self, name: str, dst: memoryview | np.ndarray) -> int:
+        """把张量原始字节直接读进目标缓冲（零中间拷贝、零 memmap 页错误）。
+
+        Args:
+            name: 张量名。
+            dst: 可写的一维字节视图（如 pinned ``HostBuffer`` 的切片）。
+
+        Returns:
+            读取的字节数。
+        """
+        path, off, _, _, nbytes = self.meta(name)
+        mv = memoryview(dst).cast('B')[:nbytes]
+        f, lock = self._file(path)
+        with lock:
+            f.seek(off)
+            done = 0
+            while done < nbytes:
+                got = f.readinto(mv[done:])
+                if not got:
+                    raise EOFError(f'{path}: short read on {name} at {done}/{nbytes}')
+                done += got
+        return nbytes
+
+    def pread_array(self, name: str) -> np.ndarray:
+        """用 ``os.pread`` 读出完整宿主数组（比逐页缺页中断的 memmap 更适合顺序全读）。"""
+        _, _, shape, dt, nbytes = self.meta(name)
+        buf = np.empty(nbytes, dtype=np.uint8)
+        self.pread_bytes(name, buf)
+        return buf.view(_PACK[dt]).reshape(shape)
+
+    def raw(self, name: str) -> np.ndarray:
+        """返回一块宿主视图（缓存的 ``np.memmap`` 切片，不拷数据）。
 
         Args:
             name: 张量名（已裁掉前缀）。
@@ -109,41 +139,28 @@ class Shards:
         Raises:
             KeyError: 名字不在索引里。
         """
-        hit = self._host.get(name)
-        if hit is not None:
-            return hit[1]
         path, off, shape, dt = self.entries[name]
-        mm = self._mm.get(path)
-        if mm is None:
-            mm = np.memmap(path, dtype=np.uint8, mode='r')
-            self._mm[path] = mm
+        view = self._mmaps.get(path)
+        if view is None:
+            view = np.memmap(path, dtype=np.uint8, mode='r')
+            self._mmaps[path] = view
         count = int(np.prod(shape)) if shape else 1
-        nbytes = count * np.dtype(_PACK[dt]).itemsize
-        disk = mm[off:off + nbytes].view(_PACK[dt]).reshape(shape)
-        if self.cache == 'off':
-            return disk
-        if self.cache == 'pinned':
-            host = HostBuffer(self._rt, nbytes)
-            view = host.view(_dev_dtype(np.dtype(_PACK[dt])), count).reshape(shape)
-            view[...] = disk
-            self._host[name] = (host, view)
-            return view
-        keep = np.empty(count, dtype=_PACK[dt]).reshape(shape)
-        keep[...] = disk
-        self._host[name] = (None, keep)
-        return keep
+        payload = view[off:off + count * np.dtype(_PACK[dt]).itemsize]
+        return payload.view(_PACK[dt]).reshape(shape)
 
-    def release(self) -> None:
-        """丢掉宿主缓存（pinned 那部分会还给驱动）。幂等。"""
-        for owner, _ in self._host.values():
-            if owner is not None:
-                owner.close()
-        self._host.clear()
+    def close_files(self) -> None:
+        """关闭已缓存的文件句柄，保留 memmap 视图。"""
+        for f, _ in self._files.values():
+            try:
+                f.close()
+            except OSError:
+                pass
+        self._files.clear()
 
-    @property
-    def cached_bytes(self) -> int:
-        """已经读进宿主缓存的字节数。"""
-        return sum(int(arr.nbytes) for _, arr in self._host.values())
+    def close(self) -> None:
+        """关闭已缓存的文件句柄与 memmap 引用。"""
+        self.close_files()
+        self._mmaps.clear()
 
 
 class Eng:
@@ -159,15 +176,11 @@ class Eng:
         moss: :class:`cxrt.MossOps`。
     """
 
-    def __init__(self, index: int = 0, *, stage_bytes: int = 64 << 20,
-                 host_cache: str = 'off') -> None:
+    def __init__(self, index: int = 0) -> None:
         """打开设备并编（或复用）四条 shim。
 
         Args:
             index: 设备序号。
-            stage_bytes: 权重装载的 pinned 暂存分段上限。
-            host_cache: 权重宿主缓存模式（``off`` / ``pageable`` / ``pinned``）。长跑的服务
-                用 ``pinned``：第一次装载照常读盘，之后每次重装只剩 H2D。
         """
         self.runtime = cxrt.open_runtime(index)
         self.cudart = self.runtime.cudart
@@ -178,59 +191,114 @@ class Eng:
         self.moss = self.runtime.build_moss()
         self.bf16 = BF16
         self.f32 = F32
-        self.staging = Staging(self.cudart, chunk=stage_bytes)
-        self.host_cache = host_cache
-        self._shards: dict[str, Shards] = {}
+        self._stage: HostBuffer | None = None
+
+    def _get_stage(self, nbytes: int) -> HostBuffer:
+        """返回至少 ``nbytes`` 字节的可复用 pinned 暂存，省掉重复 ``cudaMallocHost``。"""
+        if self._stage is not None and self._stage.nbytes >= nbytes:
+            return self._stage
+        if self._stage is not None:
+            self._stage.close()
+        cap = max(nbytes, 16 << 20)
+        self._stage = HostBuffer(self.cudart, cap)
+        return self._stage
 
     # 内存
 
-    def empty(self, shape: tuple[int, ...], dtype: Any) -> Array:
+    def empty(self, shape: tuple[int, ...], dtype: Any, *, exact: bool = False) -> Array:
         """分配一块稠密设备数组。"""
-        return Array.empty(self.cudart, self.alloc, tuple(shape), dtype)
+        return Array.empty(self.cudart, self.alloc, tuple(shape), dtype, exact=exact)
 
-    def zeros(self, shape: tuple[int, ...], dtype: Any) -> Array:
+    def zeros(self, shape: tuple[int, ...], dtype: Any, *, exact: bool = False) -> Array:
         """分配并清零。"""
-        return Array.zeros(self.cudart, self.alloc, tuple(shape), dtype)
+        out = Array.empty(self.cudart, self.alloc, tuple(shape), dtype, exact=exact)
+        out.fill(0)
+        return out
 
-    def to_dev(self, values: np.ndarray, dtype: Any | None = None) -> Array:
-        """把宿主数组搬到设备。
-
-        走 :attr:`staging` 那块复用暂存：权重装载有几百个张量，每个都新锁一次页
-        会把 9.5 GiB 的 DiT 拖成 7.5 s。
+    def to_dev(self, values: np.ndarray, dtype: Any | None = None, *,
+               exact: bool = False) -> Array:
+        """把宿主数组搬到设备（复用 pinned 暂存）。
 
         Args:
             values: 宿主数据；bf16 用 ``uint16`` 位。
             dtype: 目标 dtype；``None`` 时按 numpy 类型映射。
+            exact: 为真时按 256B 对齐精确分配（权重专用，消除 2 的幂显存浪费）。
 
         Returns:
             设备数组。
         """
-        return Array.from_numpy(self.cudart, self.alloc, values, dtype, staging=self.staging)
+        nbytes = int(values.size) * (dtype.itemsize if dtype is not None else values.dtype.itemsize)
+        stage = self._get_stage(max(nbytes, 256))
+        return Array.from_numpy(self.cudart, self.alloc, values, dtype, exact=exact, staging=stage)
 
-    def shards(self, folder: str | Path, prefix: str = '') -> Shards:
-        """按目录取一份权重索引，进程内复用。
+    def stream_weights(self, tasks: list[tuple]) -> dict[Any, Array]:
+        """双缓冲 pinned 内存流式装载一组权重：后台线程顺序读盘，主线程做 H2D 与可选设备后处理。
 
-        复用是宿主缓存能跨装卸存活的前提：模型卸掉时只丢设备上的权重，索引与它
-        攥着的 pinned 副本还在 ``Eng`` 里。
+        每项任务为 4 元组 ``(key, shape, dtype, fill_fn)``，或 6 元组
+        ``(key, shape, dtype, fill_fn, order_key, post_fn)``：
+        * ``order_key``：按分片文件与偏移排序，消除跨片随机寻道；
+        * ``post_fn(raw_dev)``：提供时先把紧凑字节 H2D 到复用设备暂存，再由 ``post_fn``
+          在设备侧做 ``ld+32`` 补齐或 int8 量化，彻底省掉宿主拷贝。
 
         Args:
-            folder: 权重目录。
-            prefix: 只登记这个前缀下的键，并按前缀裁掉。
+            tasks: 装载任务列表。
 
         Returns:
-            索引对象。
+            ``key -> Any`` 字典（默认是 ``Array``，带 ``post_fn`` 时为其返回值）。
         """
-        key = f'{Path(folder).resolve()}::{prefix}'
-        sh = self._shards.get(key)
-        if sh is None:
-            sh = Shards(folder, prefix, rt=self.cudart, cache=self.host_cache)
-            self._shards[key] = sh
-        return sh
+        if not tasks:
+            return {}
+        norm = []
+        for idx, item in enumerate(tasks):
+            if len(item) == 4:
+                k, s, d, f = item
+                norm.append((('~', idx), k, s, d, f, None))
+            else:
+                k, s, d, f, order, post = item
+                norm.append((order, k, s, d, f, post))
+        norm.sort(key=lambda t: t[0])
 
-    def release_host_cache(self) -> None:
-        """把权重宿主缓存全部还给操作系统。"""
-        for sh in self._shards.values():
-            sh.release()
+        sizes = [int(np.prod(s)) * d.itemsize for _, _, s, d, _, _ in norm]
+        cap = max(sizes)
+        hb0 = HostBuffer(self.cudart, max(cap, 256))
+        hb1 = HostBuffer(self.cudart, max(cap, 256))
+        bufs = (hb0, hb1)
+        need_dev_stage = any(t[5] is not None for t in norm)
+        dev_stage = self.alloc.malloc_exact(max(cap, 256)) if need_dev_stage else None
+        out: dict[Any, Any] = {}
+
+        def _fill(slot: int, nbytes: int, fn: Callable[[np.ndarray], None]) -> int:
+            view = bufs[slot].view(I8, nbytes).view(np.uint8)
+            fn(view)
+            return nbytes
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                fut = ex.submit(_fill, 0, sizes[0], norm[0][4])
+                for idx in range(len(norm)):
+                    cur = idx & 1
+                    nbytes = fut.result()
+                    if idx + 1 < len(norm):
+                        nxt = 1 - cur
+                        fut = ex.submit(_fill, nxt, sizes[idx + 1], norm[idx + 1][4])
+                    _, key, shape, dtype, _, post_fn = norm[idx]
+                    if post_fn is not None and dev_stage is not None:
+                        self.cudart.copy_h2d(dev_stage.ptr, bufs[cur].ptr, nbytes)
+                        raw_arr = Array(self.cudart, dev_stage, tuple(int(v) for v in shape),
+                                        tuple(int(v) for v in _dense_strides_local(shape)), dtype)
+                        out[key] = post_fn(raw_arr)
+                    else:
+                        arr = Array.empty(self.cudart, self.alloc, tuple(shape), dtype, exact=True)
+                        self.cudart.copy_h2d(arr.ptr, bufs[cur].ptr, nbytes)
+                        out[key] = arr
+            if dev_stage is not None:
+                self.sync()
+        finally:
+            if dev_stage is not None:
+                dev_stage.close()
+            hb0.close()
+            hb1.close()
+        return out
 
     def sync(self) -> None:
         """等设备做完。"""
@@ -277,27 +345,6 @@ class Eng:
         res = self.gemm_ops.bf16_nk(xp, w, None, out_code=code)
         return res.rows(0, m)
 
-    def gemm_wide(self, x: Array, w: Array, *, f32_from: int = 3500) -> Array:
-        """``out = x @ w^T``，给 K 特别宽的那一档（DiT 的 ``ffn_down``：K=8192）。
-
-        库的 TN 路径在这个形状上掉速，而**换成 fp32 目的地反而更快**：M=4124 上
-        ``[4124,8192]x[3072,8192]`` 出 bf16 要 10.80 ms（19.2 TFLOP/s），出 fp32 只要
-        8.81 ms（23.6 TFLOP/s），再加一次窄化。M 小的时候反过来——M=1052 上出 bf16
-        1.70 ms、出 fp32 2.25 ms——所以按 M 卡一刀，阈值取在实测的两个点（2104 与 4124）
-        中间。
-
-        Args:
-            x: ``[M, K]`` bf16。
-            w: ``[N, K]`` bf16。
-            f32_from: M 不小于它就走 fp32 目的地。
-
-        Returns:
-            ``[M, N]`` bf16。
-        """
-        if int(x.shape[0]) < f32_from:
-            return self.gemm(x, w)
-        return self.moss.cast(self.gemm(x, w, f32_out=True), BF16)
-
     def gemm_f32(self, x: Array, w: Array, out: Array | None = None) -> Array:
         """``out = x @ w^T``（fp32）。VAE 全走这一条，补行规则同 :meth:`gemm`。"""
         if out is not None:
@@ -342,6 +389,16 @@ class Eng:
         self.attn.shim.delta(q.ptr, k.ptr, v.ptr, beta.ptr, g.ptr, st.ptr, out.ptr,
                              None, 0, 0, 1, int(q.shape[1]), int(q.shape[2]), int(v.shape[2]),
                              None)
+
+
+def _dense_strides_local(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """行主序连续步长。"""
+    strides = []
+    acc = 1
+    for s in reversed(shape):
+        strides.append(acc)
+        acc *= int(s)
+    return tuple(reversed(strides))
 
 
 def gain_of(raw: np.ndarray) -> np.ndarray:

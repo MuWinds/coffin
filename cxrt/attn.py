@@ -306,6 +306,22 @@ class AttnOps:
                                   1 if causal else 0, _stream(stream))
         return out if rc == 0 else None
 
+    def flash_attn_qkv_bf16(self, qkv: T.TensorLike, out: T.TensorLike, *, s: int, nh: int,
+                            scale: float | None = None, causal: bool = False,
+                            stream: int | None = None) -> T.TensorLike | None:
+        """从打包 QKV ``[S, qkv_ld]`` 原地切片直跑 bf16 flash attention，写到带间距的 ``out``。"""
+        hd = 128
+        dim = nh * hd
+        qp = int(T.strides_of(qkv)[0])
+        op = int(T.strides_of(out)[0])
+        base = T.ptr_of(qkv)
+        step = dim * 2  # bf16 每元素 2 字节
+        rc = self.shim.flash_attn(base, base + step, base + 2 * step, T.ptr_of(out),
+                                  1, int(s), int(nh), qp, qp, qp, op,
+                                  float(scale if scale is not None else 1.0 / (hd ** 0.5)),
+                                  1 if causal else 0, _stream(stream))
+        return out if rc == 0 else None
+
     # 校验
 
     def _triplet(self, gate: T.TensorLike, up: T.TensorLike) -> tuple[int, int]:

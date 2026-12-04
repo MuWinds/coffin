@@ -21,8 +21,6 @@ Constraints:
 
 from __future__ import annotations
 
-from typing import Any
-
 import numpy as np
 
 from cxrt.driver import Cudart
@@ -74,7 +72,7 @@ class Array:
 
     @classmethod
     def empty(cls, rt: Cudart, alloc: Allocator, shape: tuple[int, ...],
-              dtype: DType) -> "Array":
+              dtype: DType, *, exact: bool = False) -> "Array":
         """分配一块未初始化的设备内存并包成视图。
 
         Args:
@@ -82,6 +80,7 @@ class Array:
             alloc: 分配器。
             shape: 形状。
             dtype: 存储类型。
+            exact: 为真时按 256B 对齐精确分配（权重专用，不进 2 的幂池）。
 
         Returns:
             新数组，内容是未初始化的。
@@ -94,7 +93,8 @@ class Array:
         numel = 1
         for size in shape:
             numel *= int(size)
-        buf = alloc.malloc(numel * dtype.itemsize)
+        nbytes = numel * dtype.itemsize
+        buf = alloc.malloc_exact(nbytes) if exact else alloc.malloc(nbytes)
         return cls(rt, buf, tuple(int(s) for s in shape), _dense_strides(shape), dtype)
 
     @classmethod
@@ -117,7 +117,8 @@ class Array:
 
     @classmethod
     def from_numpy(cls, rt: Cudart, alloc: Allocator, values: np.ndarray,
-                   dtype: DType | None = None, staging: Any | None = None) -> "Array":
+                   dtype: DType | None = None, *, exact: bool = False,
+                   staging: HostBuffer | None = None) -> "Array":
         """把宿主数组拷到设备。
 
         Args:
@@ -126,8 +127,8 @@ class Array:
             values: 宿主数组；非连续或非本机字节序会先规整。
             dtype: 目标类型；``None`` 时按 numpy dtype 映射，bf16 必须显式给出
                 （numpy 没有 bf16，映射不到）。
-            staging: 可选的 :class:`~cxrt.memory.Staging`；权重装载传它，
-                免得每个张量各锁一次页。
+            exact: 为真时精确分配设备显存（权重专用）。
+            staging: 可复用的 pinned 宿主暂存；尺寸够用时省掉 ``cudaMallocHost``。
 
         Returns:
             设备上的新数组。
@@ -146,7 +147,7 @@ class Array:
                 payload = bf16_bits(source.astype(np.float32))
         else:
             payload = source.astype(dtype.numpy, copy=False)
-        out = cls.empty(rt, alloc, payload.shape, dtype)
+        out = cls.empty(rt, alloc, payload.shape, dtype, exact=exact)
         out.copy_from(payload, staging=staging)
         return out
 
@@ -363,15 +364,14 @@ class Array:
 
     # 数据搬运
 
-    def copy_from(self, values: np.ndarray, stream: int | None = None,
-                  staging: Any | None = None) -> None:
+    def copy_from(self, values: np.ndarray, stream: int | None = None, *,
+                  staging: HostBuffer | None = None) -> None:
         """把宿主数组写进这块设备内存。
 
         Args:
             values: 宿主数组，形状与元素数必须与本数组一致。
-            stream: 拷贝所在的流；``None`` 表示默认流（同步）。
-            staging: 可选的 :class:`~cxrt.memory.Staging`。给了就按它的分段上限复用同一块
-                pinned 内存分多段拷；不给就是原来的「每次新分配一块」，只适合零星的小拷贝。
+            stream: 流句柄。
+            staging: 可复用的 pinned 暂存；够大时直接复用，省掉驱动页锁定开销。
 
         Raises:
             ShapeError: 元素数不匹配。
@@ -385,30 +385,25 @@ class Array:
             raise ShapeError(f"copy_from: host dtype {source.dtype} != {self.dtype.name}")
         if not self.contiguous:
             raise ShapeError(f"copy_from needs a contiguous destination, got {self.describe()}")
-        item = self.dtype.itemsize
-        if staging is None:
-            host = HostBuffer(self._rt, self.numel * item)
-            try:
-                host.view(self.dtype, self.numel)[:] = source.reshape(-1)
-                self._rt.copy_h2d(self.ptr, host.ptr, self.numel * item, stream)
-            finally:
-                host.close()
+        nbytes = self.numel * self.dtype.itemsize
+        if staging is not None and staging.nbytes >= nbytes:
+            staging.view(self.dtype, self.numel)[:] = source.reshape(-1)
+            self._rt.copy_h2d(self.ptr, staging.ptr, nbytes, stream)
             return
-        flat = source.reshape(-1)
-        per = max(staging.chunk // item, 1)
-        first = 0
-        while first < self.numel:
-            count = min(per, self.numel - first)
-            host = staging.reserve(count * item)
-            host.view(self.dtype, count)[:] = flat[first:first + count]
-            self._rt.copy_h2d(self.ptr + first * item, host.ptr, count * item, stream)
-            first += count
+        own = HostBuffer(self._rt, nbytes)
+        try:
+            own.view(self.dtype, self.numel)[:] = source.reshape(-1)
+            self._rt.copy_h2d(self.ptr, own.ptr, nbytes, stream)
+        finally:
+            own.close()
 
-    def to_numpy(self, stream: int | None = None) -> np.ndarray:
+    def to_numpy(self, stream: int | None = None, *,
+                 staging: HostBuffer | None = None) -> np.ndarray:
         """把设备内容读回宿主，返回一份独立拷贝。
 
         Args:
             stream: 拷贝所在的流；``None`` 表示默认流（同步）。
+            staging: 可复用的 pinned 暂存。
 
         Returns:
             形状同 ``shape`` 的 numpy 数组。bf16 以 ``uint16`` 位模式返回。
@@ -418,14 +413,20 @@ class Array:
         """
         if not self.contiguous:
             raise ShapeError(f"to_numpy needs a contiguous array, got {self.describe()}")
-        staging = HostBuffer(self._rt, self.numel * self.dtype.itemsize)
-        try:
-            self._rt.copy_d2h(staging.ptr, self.ptr, self.numel * self.dtype.itemsize, stream)
+        nbytes = self.numel * self.dtype.itemsize
+        if staging is not None and staging.nbytes >= nbytes:
+            self._rt.copy_d2h(staging.ptr, self.ptr, nbytes, stream)
             if stream:
                 self._rt.stream_sync(stream)
             return staging.view(self.dtype, self.numel).reshape(self.shape).copy()
+        own = HostBuffer(self._rt, nbytes)
+        try:
+            self._rt.copy_d2h(own.ptr, self.ptr, nbytes, stream)
+            if stream:
+                self._rt.stream_sync(stream)
+            return own.view(self.dtype, self.numel).reshape(self.shape).copy()
         finally:
-            staging.close()
+            own.close()
 
     def fill(self, value: float) -> None:
         """把整块内存填成一个字节模式。

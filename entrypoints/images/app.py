@@ -41,33 +41,28 @@ class ImageService:
         model_dir: checkpoint 目录。
     """
 
-    def __init__(self, model_dir: str, device: int = 0, keep: tuple[str, ...] | str = 'auto',
+    def __init__(self, model_dir: str, device: int = 0, keep: tuple[str, ...] = (),
                  steps: int = 20, guidance: float = 3.0, skip_layer: int = 22,
-                 solver: str = 'multistep2', verbose: bool = False) -> None:
+                 cfg_reuse: bool = True, verbose: bool = False) -> None:
         """只记参数，不碰设备。
 
         Args:
             model_dir: ``MOSS-Image-SFT`` 目录。
             device: 卡号。
-            keep: 常驻哪几块，取 ``text`` / ``dit`` / ``vae`` 的子集，或 ``'auto'``：
-                先按三块全常驻装，装不下（显存被别的东西吃掉）就整体退回逐请求装卸。
-                2026-12-03 在 gpu-node-09 实测这张卡 32768 MiB 里只占了 257 MiB；三块权重
-                合计 24.4 GiB（文本塔 15139 MiB + DiT 9695 MiB + VAE 132 MiB），加上
-                1024² 的激活峰值 28.1 GiB，所以 ``auto`` 实际落在全常驻。
+            keep: 常驻哪几块。精确显存分配后三块共占 ~23 GiB，32 GiB 卡可全常驻。
             steps: 默认步数。
             guidance: 默认 CFG。
             skip_layer: uncond 分支跳过的层。
-            solver: 采样器，``euler`` 或 ``multistep2``（默认）。
+            cfg_reuse: 是否开启后段 CFG 增量复用。
             verbose: 让模型逐层打印耗时。
         """
         self.model_dir = model_dir
         self.device = device
-        self.auto = keep == 'auto'
-        self.keep = ('text', 'dit', 'vae') if self.auto else tuple(keep)
+        self.keep = tuple(keep)
         self.steps = steps
         self.guidance = guidance
         self.skip_layer = skip_layer
-        self.solver = solver
+        self.cfg_reuse = bool(cfg_reuse)
         self.verbose = verbose
         self.lock = threading.Lock()
         self.eng = None
@@ -75,25 +70,19 @@ class ImageService:
         self.last_seconds = 0.0
         self.last_encode = 0.0
         #: 最近几条 prompt 的编码结果。ctx 是 ``[S,4096]`` bf16、一条几百 KB，留着
-        #: 比重新装 14.8 GiB 的文本塔便宜得多；上限 2 条，防长跑进程慢慢长。
+        #: 比重新装 15.9 GiB 的文本塔便宜得多；上限 2 条，防长跑进程慢慢长。
         self._ctx: dict[tuple[str, str], tuple] = {}
         self._ctx_max = 2
 
     def warmup(self) -> dict:
         """建运行时、装常驻的模型，返回给 ``/healthz`` 用的摘要。
 
-        ``keep='auto'`` 时先按三块全常驻装，任何一块分配失败就整体退回逐请求装卸
-        （已经装上的先卸掉），服务照常起来，只是每张图多付装载。
-
         Returns:
             摘要字典（设备、池、常驻块）。
 
         Raises:
-            RuntimeError: 权重装不下且 ``keep`` 不是 ``auto``。这时要缩小 ``keep``
-                （``--keep swap``）。
+            RuntimeError: 权重装不下。这时要缩小 ``keep``（``--keep swap``）。
         """
-        from cxrt.errors import RtError
-
         from models.mossimage.pipeline import Pipeline, assert_torch_absent
         from models.mossimage.rt import Eng
 
@@ -101,23 +90,11 @@ class ImageService:
         t0 = time.time()
         self.eng = Eng(self.device)
         self.pipe = Pipeline(self.eng, self.model_dir, keep=self.keep, verbose=self.verbose)
-        fell_back = ''
-        try:
-            for name in self.keep:
-                self.pipe._need(name)                   # noqa: SLF001 - 预热就是干这个
-        except RtError as exc:
-            if not self.auto:
-                raise RuntimeError(f'weights do not fit with keep={self.keep}: {exc}') from exc
-            for name in ('text', 'dit', 'vae'):
-                self.pipe.drop(name)
-            self.pipe.keep = set()
-            self.keep = ()
-            fell_back = f' (fell back to swap: {exc})'
+        for name in self.keep:
+            self.pipe._need(name)                       # noqa: SLF001 - 预热就是干这个
         assert_torch_absent('ready')
         info = self.describe()
         info['warmup_seconds'] = round(time.time() - t0, 1)
-        if fell_back:
-            print(f'[server] resident load failed{fell_back}', flush=True)
         return info
 
     def describe(self) -> dict:
@@ -175,7 +152,7 @@ class ImageService:
                                            steps=req.steps, guidance=req.guidance,
                                            seed=seed, skip_layer=self.skip_layer,
                                            on_step=step, keep_loaded=True,
-                                           solver=self.solver)
+                                           cfg_reuse=self.cfg_reuse)
                     img = self.pipe.decode(lat, keep_loaded=True)
                     images.append(img)
                     seconds.append(round(time.time() - t0, 2))
