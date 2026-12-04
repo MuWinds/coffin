@@ -44,7 +44,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 
-import torch
+from backends import framework as tt
 
 #: Qwen3.5 词表里的 ``<|image_pad|>``（对应 config 的 ``image_token_id``）。
 IMAGE_TOKEN_ID = 248056
@@ -86,11 +86,11 @@ class MMInput:
     """
 
     #: ``[total_image_tokens, hidden]`` 的 bf16 张量，按 prompt 顺序。
-    embeds: torch.Tensor
+    embeds: tt.Tensor
     #: ``[num_images, 3]`` 的 ``(t, h, w)`` patch 网格，按 prompt 顺序。
-    grid_thw: torch.Tensor
+    grid_thw: tt.Tensor
     #: 整个 prompt 的 ``[3, prompt_len]`` mRoPE 位置（T、H、W 三行）。
-    positions: torch.Tensor
+    positions: tt.Tensor
     #: ``max(positions) + 1 - prompt_len``；纯文本 prompt 为 0。
     rope_delta: int = 0
     #: 图像载荷的内容哈希（纯文本时为 ``""``）。
@@ -125,7 +125,7 @@ class MMInput:
         """
         return self.num_images > 0
 
-    def slice_embeds(self, start: int, end: int) -> torch.Tensor:
+    def slice_embeds(self, start: int, end: int) -> tt.Tensor:
         """prompt 位置 ``[start, end)``（绝对）对应的嵌入。
 
         Args:
@@ -144,9 +144,9 @@ class MMInput:
                 out.append(self.embeds[a - s:b - s])
         if not out:
             return self.embeds[:0]
-        return out[0] if len(out) == 1 else torch.cat(out, dim=0)
+        return out[0] if len(out) == 1 else tt.cat(out, dim=0)
 
-    def slice_positions(self, start: int, end: int) -> torch.Tensor:
+    def slice_positions(self, start: int, end: int) -> tt.Tensor:
         """prompt 位置 ``[start, end)`` 对应的 mRoPE 位置 ``[3, end-start]``。
 
         Args:
@@ -191,7 +191,7 @@ def find_image_spans(input_ids, image_token_id: int = IMAGE_TOKEN_ID
 
 
 def mrope_positions(spans: list[tuple[int, int]], grids, prompt_len: int,
-                    spatial_merge: int = 2, device=None) -> tuple[torch.Tensor, int]:
+                    spatial_merge: int = 2, device=None) -> tuple[tt.Tensor, int]:
     """带图像区间的 prompt 的三维 mRoPE 位置，按 prompt 顺序。
 
     对 batch=1、无 padding 的情况复刻 ``Qwen3_5Model.get_rope_index``：文本段让
@@ -257,4 +257,4 @@ def mrope_positions(spans: list[tuple[int, int]], grids, prompt_len: int,
         import backends
 
         device = backends.device
-    return torch.from_numpy(pos).to(device), phi
+    return tt.from_numpy(pos).to(device), phi

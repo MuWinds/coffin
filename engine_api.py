@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    import torch
+    from backends import framework as tt
 
 
 class Model(Protocol):

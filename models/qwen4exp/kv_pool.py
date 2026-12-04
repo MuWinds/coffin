@@ -34,7 +34,7 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 
 class OutOfBlocks(RuntimeError):
@@ -52,7 +52,7 @@ class Qwen4KVPool:
     """
 
     def __init__(self, num_blocks: int, block_size: int = 64,
-                 device: torch.device | str = "cpu") -> None:
+                 device: tt.device | str = "cpu") -> None:
         """开一张空闲块表与引用计数表。
 
         Args:
@@ -77,7 +77,7 @@ class Qwen4KVPool:
         #: 与 ``PagedKVCache`` 同形状的兼容表。qwen4exp 的注意力暂时按连续位置读
         #: 自己的池，不查这张表；留着它是为了让只依赖 ``assign_table`` 记账的调用
         #: 方（前缀缓存、批块表）行为与原池一致，将来接槽位寻址的内核时不必再改。
-        self.pos2slot = torch.zeros(1, self.max_seq, dtype=torch.int64, device=device)
+        self.pos2slot = tt.zeros(1, self.max_seq, dtype=tt.int64, device=device)
 
     @property
     def num_free(self) -> int:
@@ -103,7 +103,7 @@ class Qwen4KVPool:
         rows = max(int(rows), 1)
         if rows == self.rows:
             return
-        new = torch.zeros(rows, self.max_seq, dtype=torch.int64,
+        new = tt.zeros(rows, self.max_seq, dtype=tt.int64,
                           device=self.pos2slot.device)
         keep = min(rows, self.rows)
         new[:keep].copy_(self.pos2slot[:keep])
@@ -166,7 +166,7 @@ class Qwen4KVPool:
         lo, hi = start, min(start + self.bs, self.max_seq)
         if hi <= lo:
             return
-        self.pos2slot[row, lo:hi] = block * self.bs + torch.arange(
+        self.pos2slot[row, lo:hi] = block * self.bs + tt.arange(
             hi - lo, device=self.pos2slot.device)
 
     def assign_table(self, blocks: list[int], start: int = 0, row: int = 0) -> None:

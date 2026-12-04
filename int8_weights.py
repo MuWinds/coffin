@@ -39,11 +39,11 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 #: 本地复制一份激活 dtype，而不是 import ``ops.dtypes``：``ops/`` 会 import 本
 #: 模块，反向伸手过去就成环了。
-D = torch.bfloat16
+D = tt.bfloat16
 
 #: 每份 fp32 临时量覆盖的量化行数。5120 宽的矩阵取 4096 行是 80 MB 临时量，相对
 #: 它喂出的 int8 输出很小，行数又足够多到让分块开销消失。这个值只对很宽的矩阵才
@@ -52,7 +52,7 @@ D = torch.bfloat16
 _QUANT_CHUNK_ROWS = 4096
 
 
-def is_quantizable(key: str, w: torch.Tensor) -> bool:
+def is_quantizable(key: str, w: tt.Tensor) -> bool:
     """判断某个 checkpoint 张量是不是本方案可以接手的投影。
 
     判据是「二维」加上排除 ``conv1d.weight``，不是一张键名单：这个 checkpoint 里
@@ -96,7 +96,7 @@ class QWeightMoE:
 
     __slots__ = ("expert_count", "k", "n", "_wq", "scale", "_cache")
 
-    def __init__(self, wq: torch.Tensor, scale: torch.Tensor, *, k: int) -> None:
+    def __init__(self, wq: tt.Tensor, scale: tt.Tensor, *, k: int) -> None:
         """校验形状关系并原地持有两块缓冲。
 
         Args:
@@ -107,11 +107,11 @@ class QWeightMoE:
         Raises:
             ValueError: 维度、dtype、连续性或形状关系不符。
         """
-        if wq.dim() != 3 or wq.dtype != torch.int8 or not wq.is_contiguous():
+        if wq.dim() != 3 or wq.dtype != tt.int8 or not wq.is_contiguous():
             raise ValueError(
                 f"moe int8 weight must be contiguous 3-D int8 [E, N, K], got "
                 f"{tuple(wq.shape)}")
-        if scale.dim() != 2 or scale.dtype != torch.float32 or not scale.is_contiguous():
+        if scale.dim() != 2 or scale.dtype != tt.float32 or not scale.is_contiguous():
             raise ValueError("moe int8 scale must be contiguous 2-D fp32 [E, N]")
         experts = int(wq.shape[0])
         k_dim = int(wq.shape[2])
@@ -156,11 +156,11 @@ class QWeightMoE:
             cache[index] = view
         return view
 
-    def to(self, dtype: torch.dtype) -> torch.Tensor:
+    def to(self, dtype: tt.dtype) -> tt.Tensor:
         """解包为 ``[E, N, K]`` 浮点栈，仅供诊断与参考后端。"""
-        return torch.stack([self.expert(i).dequant(dtype) for i in range(self.expert_count)])
+        return tt.stack([self.expert(i).dequant(dtype) for i in range(self.expert_count)])
 
-    def nk_stack(self) -> torch.Tensor:
+    def nk_stack(self) -> tt.Tensor:
         """``[E, N, K]`` 连续 int8，供解码期的 nk 分组核读取。
 
         就是 checkpoint 原生那一份，零拷贝：``[E, N, K]`` 让每一列的 K 连续，一次
@@ -189,7 +189,7 @@ class QWeight:
 
     __slots__ = ("wq", "scale", "n", "k")
 
-    def __init__(self, wq: torch.Tensor, scale: torch.Tensor) -> None:
+    def __init__(self, wq: tt.Tensor, scale: tt.Tensor) -> None:
         """包住一个已量化好的矩阵；这里不会再量化一次。
 
         Args:
@@ -202,7 +202,7 @@ class QWeight:
         self.n, self.k = wq.shape
 
     @classmethod
-    def from_nk(cls, w: torch.Tensor, scale: torch.Tensor) -> "QWeight":
+    def from_nk(cls, w: tt.Tensor, scale: tt.Tensor) -> "QWeight":
         """包住一份已经是 ``[N, K]`` 的 int8 权重，零拷贝。
 
         这是契约布局：盘上、``QWeight.wq``、内核读的 ``nk`` 缓冲三处是同一份内存，
@@ -219,12 +219,12 @@ class QWeight:
         Raises:
             ValueError: ``w`` 不是二维连续 int8、``scale`` 不是一维 fp32，或长度对不上。
         """
-        if w.dim() != 2 or w.dtype != torch.int8:
+        if w.dim() != 2 or w.dtype != tt.int8:
             raise ValueError(f"nk int8 weight must be 2-D int8, got "
                              f"{tuple(w.shape)} {w.dtype}")
         if not w.is_contiguous():
             raise ValueError("nk [N, K] weight must be contiguous")
-        if scale.dim() != 1 or scale.dtype != torch.float32:
+        if scale.dim() != 1 or scale.dtype != tt.float32:
             raise ValueError("scale must be 1-D fp32")
         n = int(w.shape[0])
         if int(scale.numel()) != n:
@@ -232,7 +232,7 @@ class QWeight:
         return cls(w, scale)
 
     @classmethod
-    def quantize(cls, w: torch.Tensor, chunk_rows: int = _QUANT_CHUNK_ROWS) -> "QWeight":
+    def quantize(cls, w: tt.Tensor, chunk_rows: int = _QUANT_CHUNK_ROWS) -> "QWeight":
         """量化一个稠密的 ``[N, K]`` 权重，按输出行对称。
 
         absmax scale 在 ``1e-8`` 处被夹住，全零行于是照常做除法而不会产生
@@ -257,12 +257,12 @@ class QWeight:
         if n <= chunk_rows:
             wf = w.float()
             scale = wf.abs().amax(-1).clamp_min(1e-8) / 127.0
-            q = (wf / scale[:, None]).round().clamp_(-127, 127).to(torch.int8)
+            q = (wf / scale[:, None]).round().clamp_(-127, 127).to(tt.int8)
             return cls(q.contiguous(), scale.contiguous())
 
         # 目标只分配一次、按块填充：先建 N 个分块张量再拼接，等于每块和整体都要同时活着。
-        q = torch.empty(w.shape, dtype=torch.int8, device=w.device)
-        scale = torch.empty(n, dtype=torch.float32, device=w.device)
+        q = tt.empty(w.shape, dtype=tt.int8, device=w.device)
+        scale = tt.empty(n, dtype=tt.float32, device=w.device)
         for start in range(0, n, chunk_rows):
             stop = min(n, start + chunk_rows)
             wf = w[start:stop].float()
@@ -271,7 +271,7 @@ class QWeight:
             scale[start:stop] = s
         return cls(q, scale)
 
-    def dequant(self, dtype: torch.dtype = D) -> torch.Tensor:
+    def dequant(self, dtype: tt.dtype = D) -> tt.Tensor:
         """把权重实体化成 ``dtype``；只给预填充 GEMM 路径用。
 
         预填充要的是 fp16：这颗芯片没有 packed bf16 计算，同一个 GEMM 在 fp16 权重
@@ -286,7 +286,7 @@ class QWeight:
         """
         return (self.wq.float() * self.scale[:, None]).to(dtype)
 
-    def rows(self, idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def rows(self, idx: tt.Tensor) -> tuple[tt.Tensor, tt.Tensor]:
         """按行 gather：给嵌入返回 ``(int8 [T, K], fp32 scale [T])``。
 
         Args:
@@ -332,7 +332,7 @@ def quantize_state_dict(sd: dict) -> dict:
     n_before = n_after = 0
     for k in list(sd):
         w = sd[k]
-        if not isinstance(w, torch.Tensor) or not is_quantizable(k, w):
+        if not isinstance(w, tt.Tensor) or not is_quantizable(k, w):
             continue
         n_before += w.numel() * 2
         q = QWeight.quantize(w)

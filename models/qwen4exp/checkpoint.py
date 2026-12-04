@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import torch
+from backends import framework as tt
 
 #: safetensors 文件的后缀。分片名形如 ``model-00001-of-00131.safetensors``。
 SHARD_SUFFIX = ".safetensors"
@@ -112,7 +112,7 @@ class MappedShards:
         handles: 保住映射的对象（``safe_open`` 的句柄），由 :meth:`close` 释放。
     """
 
-    tensors: list[torch.Tensor] = field(default_factory=list)
+    tensors: list[tt.Tensor] = field(default_factory=list)
     handles: list[Any] = field(default_factory=list, repr=False)
 
     def close(self) -> None:
@@ -177,7 +177,7 @@ class StreamingSource:
         device: 读出的张量落到哪个设备；``None`` 表示保持 CPU。
     """
 
-    def __init__(self, model_dir: str | Path, device: torch.device | str | None = None,
+    def __init__(self, model_dir: str | Path, device: tt.device | str | None = None,
                  index: ShardIndex | None = None) -> None:
         """建索引（或复用调用方已经建好的那份）。
 
@@ -187,13 +187,13 @@ class StreamingSource:
             index: 复用已有的索引，避免多 rank 各扫一遍 header。
         """
         self.index = build_index(model_dir) if index is None else index
-        self.device = None if device is None else torch.device(device)
+        self.device = None if device is None else tt.device(device)
 
     def keys(self):
         """列出 checkpoint 里所有张量名。"""
         return self.index.locations.keys()
 
-    def get(self, name: str) -> torch.Tensor:
+    def get(self, name: str) -> tt.Tensor:
         """读出一个张量。
 
         Args:

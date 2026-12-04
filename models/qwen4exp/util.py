@@ -18,11 +18,11 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
-import torch.nn.functional as F
+from backends import framework as tt
+F = tt.F
 
 
-def apply_padding_mask(hidden_states: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+def apply_padding_mask(hidden_states: tt.Tensor, mask: tt.Tensor | None) -> tt.Tensor:
     """把 padding 位置的激活清零。
 
     Args:
@@ -47,8 +47,8 @@ def apply_padding_mask(hidden_states: torch.Tensor, mask: torch.Tensor | None) -
     return (hidden_states * mask[:, :, None]).to(dtype)
 
 
-def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor, history: torch.Tensor | None = None,
-                          dilation: int = 1, activation: str | None = None) -> torch.Tensor:
+def causal_depthwise_conv(x: tt.Tensor, weight: tt.Tensor, history: tt.Tensor | None = None,
+                          dilation: int = 1, activation: str | None = None) -> tt.Tensor:
     """因果逐通道卷积：输出第 i 步只看得到 ``[i - dilation*(k-1), i]``。
 
     实现方式是"先把历史拼到左边、右侧补零、再把补出来的尾巴切掉"，因此输出的
@@ -110,7 +110,7 @@ def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor, history: torch.
                                    kernel, dilation, span)
         out[..., :span] += correction.to(out.dtype)
     else:
-        extended = torch.cat([history, x], dim=-1)
+        extended = tt.cat([history, x], dim=-1)
         out = F.conv1d(extended.to(weight.dtype), weight, bias=None,
                        padding=span, dilation=dilation, groups=channels)
         out = out[..., span:span + new_len]
@@ -121,8 +121,8 @@ def causal_depthwise_conv(x: torch.Tensor, weight: torch.Tensor, history: torch.
     return out.to(x.dtype)
 
 
-def _history_taps(history: torch.Tensor, taps: torch.Tensor, span: int, kernel: int,
-                  dilation: int, width: int) -> torch.Tensor:
+def _history_taps(history: tt.Tensor, taps: tt.Tensor, span: int, kernel: int,
+                  dilation: int, width: int) -> tt.Tensor:
     """算出「拼上历史」与「历史当零」在最前面 ``width`` 个输出位上的差。
 
     ``conv1d`` 是互相关：``out[i] = sum_t in[i + dilation*t - span] * w[t]``。对
@@ -159,7 +159,7 @@ _TAP_INDEX_MAX = 16
 
 
 def _tap_indices(span: int, kernel: int, dilation: int, width: int,
-                 device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                 device: tt.device) -> tuple[tt.Tensor, tt.Tensor, tt.Tensor]:
     """取（必要时建）历史抽头的下标表。
 
     Args:
@@ -179,7 +179,7 @@ def _tap_indices(span: int, kernel: int, dilation: int, width: int,
     pairs = [(pos, t, pos + dilation * t)
              for pos in range(width) for t in range(kernel)
              if pos + dilation * t < span]
-    tables = tuple(torch.tensor([item[axis] for item in pairs], dtype=torch.long,
+    tables = tuple(tt.tensor([item[axis] for item in pairs], dtype=tt.long,
                                 device=device) for axis in range(3))
     if len(_TAP_INDEX_CACHE) >= _TAP_INDEX_MAX:
         _TAP_INDEX_CACHE.clear()

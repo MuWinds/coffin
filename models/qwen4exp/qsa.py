@@ -32,8 +32,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import torch
-from torch import nn
+from backends import framework as tt
+nn = tt.nn
 
 from models.qwen4exp.config import TextConfig
 from models.qwen4exp.norm import RMSNorm
@@ -125,12 +125,12 @@ class AttentionCache:
             的池：混淆任何一个，检索都会对着错的 key 池做选择。
     """
 
-    keys: torch.Tensor
-    values: torch.Tensor
-    index_keys: torch.Tensor
+    keys: tt.Tensor
+    values: tt.Tensor
+    index_keys: tt.Tensor
 
-    def append(self, keys: torch.Tensor, values: torch.Tensor,
-               index_keys: torch.Tensor) -> "AttentionCache":
+    def append(self, keys: tt.Tensor, values: tt.Tensor,
+               index_keys: tt.Tensor) -> "AttentionCache":
         """把本步的 K/V/索引 key 接在历史后面。
 
         Args:
@@ -142,9 +142,9 @@ class AttentionCache:
             新的缓存对象（不原地改，前缀复用要能同时持有两份）。
         """
         return AttentionCache(
-            keys=torch.cat([self.keys, keys], dim=2),
-            values=torch.cat([self.values, values], dim=2),
-            index_keys=torch.cat([self.index_keys, index_keys], dim=1),
+            keys=tt.cat([self.keys, keys], dim=2),
+            values=tt.cat([self.values, values], dim=2),
+            index_keys=tt.cat([self.index_keys, index_keys], dim=1),
         )
 
     def clone(self) -> "AttentionCache":
@@ -194,7 +194,7 @@ class PagedAttentionCache:
     """
 
     def __init__(self, batch: int, max_seq: int, num_kv_heads: int, head_dim: int,
-                 indexer_dim: int, *, dtype: torch.dtype, device: torch.device,
+                 indexer_dim: int, *, dtype: tt.dtype, device: tt.device,
                  block_size: int = 64) -> None:
         """按 ``max_seq`` 预分配三块池子（K、V、索引 key）。
 
@@ -223,28 +223,28 @@ class PagedAttentionCache:
         # 池子按 [B, kv_heads, T, head_dim] 排：这样 `keys` 视图的形状与稠密
         # 实现完全一致，注意力路径走同一批内核，数值才能逐位相同。
         shape = (int(batch), int(num_kv_heads), self.capacity, int(head_dim))
-        self.kpool = torch.zeros(shape, dtype=dtype, device=device)
-        self.vpool = torch.zeros(shape, dtype=dtype, device=device)
-        self.ipool = torch.zeros((int(batch), self.capacity, int(indexer_dim)),
+        self.kpool = tt.zeros(shape, dtype=dtype, device=device)
+        self.vpool = tt.zeros(shape, dtype=dtype, device=device)
+        self.ipool = tt.zeros((int(batch), self.capacity, int(indexer_dim)),
                                  dtype=dtype, device=device)
 
     @property
-    def keys(self) -> torch.Tensor:
+    def keys(self) -> tt.Tensor:
         """有效前缀的 K 视图，``[B, cursor, kv_heads, head_dim]``（无拷贝）。"""
         return self.kpool[:, :, :self.cursor]
 
     @property
-    def values(self) -> torch.Tensor:
+    def values(self) -> tt.Tensor:
         """有效前缀的 V 视图，形状同 :attr:`keys`。"""
         return self.vpool[:, :, :self.cursor]
 
     @property
-    def index_keys(self) -> torch.Tensor:
+    def index_keys(self) -> tt.Tensor:
         """有效前缀的索引器 key 视图，``[B, cursor, indexer_dim]``。"""
         return self.ipool[:, :self.cursor]
 
-    def append(self, keys: torch.Tensor, values: torch.Tensor,
-               index_keys: torch.Tensor) -> "PagedAttentionCache":
+    def append(self, keys: tt.Tensor, values: tt.Tensor,
+               index_keys: tt.Tensor) -> "PagedAttentionCache":
         """把本步的 K/V/索引 key 写进池子，返回自身。
 
         与稠密实现不同，这里**原地写并返回 self**：池子已经是一份独立的显存，
@@ -356,7 +356,7 @@ class IndexReuse:
         ratio: 产出时的 ``compress_ratio``。块宽是块号含义的一部分，也必须一致。
     """
 
-    picked: torch.Tensor
+    picked: tt.Tensor
     max_blocks: int
     ratio: int
 
@@ -382,7 +382,7 @@ class IndexReuse:
                 "the block ids no longer address the same tokens.")
 
 
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+def repeat_kv(hidden_states: tt.Tensor, n_rep: int) -> tt.Tensor:
     """把 KV 头复制成 Q 头的份数。
 
     Args:
@@ -399,7 +399,7 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return expanded.reshape(batch, kv_heads * n_rep, seq, head_dim)
 
 
-def _additive_mask(mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+def _additive_mask(mask: tt.Tensor, dtype: tt.dtype) -> tt.Tensor:
     """把 bool 掩码转成加性的 ``-inf`` 掩码。
 
     Args:
@@ -409,8 +409,8 @@ def _additive_mask(mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     Returns:
         与 ``mask`` 同形状的加性掩码：可见处 0、不可见处 ``finfo.min``。
     """
-    return torch.where(mask, torch.zeros((), dtype=dtype, device=mask.device),
-                       torch.full((), torch.finfo(dtype).min, dtype=dtype, device=mask.device))
+    return tt.where(mask, tt.zeros((), dtype=dtype, device=mask.device),
+                       tt.full((), tt.finfo(dtype).min, dtype=dtype, device=mask.device))
 
 
 class QSAIndexer(nn.Module):
@@ -466,7 +466,7 @@ class QSAIndexer(nn.Module):
         #: ``_sparse_attention`` 共用一份 ``sel_idx``）。
         self._full_select = False
 
-    def project(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def project(self, hidden_states: tt.Tensor) -> tuple[tt.Tensor, tt.Tensor]:
         """把隐藏状态拆成索引器 query（已归一化）与原始 key。
 
         Args:
@@ -486,15 +486,15 @@ class QSAIndexer(nn.Module):
         batch, seq, _ = hidden_states.shape
         hidden_shape = (batch, seq, -1, self.index_head_dim)
         qk = self.index_qk_proj(hidden_states)
-        q, token_k = torch.split(
+        q, token_k = tt.split(
             qk, [self.index_n_heads * self.index_head_dim,
                  self.index_kv_heads * self.index_head_dim], dim=-1)
         q = q.reshape(*hidden_shape)
         raw_keys = token_k.reshape(*hidden_shape).squeeze(2)
         return self.q_layernorm(q), raw_keys
 
-    def block_keys(self, raw_keys: torch.Tensor, block_token_indices: torch.Tensor,
-                   full_cos: torch.Tensor, full_sin: torch.Tensor) -> torch.Tensor:
+    def block_keys(self, raw_keys: tt.Tensor, block_token_indices: tt.Tensor,
+                   full_cos: tt.Tensor, full_sin: tt.Tensor) -> tt.Tensor:
         """池化一个 query 可见的各块，并归一化、按块首位置旋转。
 
         Args:
@@ -527,12 +527,12 @@ class QSAIndexer(nn.Module):
         )
         return rotated.squeeze(1)
 
-    def select(self, query: torch.Tensor, raw_keys: torch.Tensor,
-               visible: torch.Tensor,
-               full_cos: torch.Tensor, full_sin: torch.Tensor,
+    def select(self, query: tt.Tensor, raw_keys: tt.Tensor,
+               visible: tt.Tensor,
+               full_cos: tt.Tensor, full_sin: tt.Tensor,
                kv_length: int,
                reuse: "IndexReuse | None" = None,
-               out_reuse: list | None = None) -> torch.Tensor:
+               out_reuse: list | None = None) -> tt.Tensor:
         """批量选块：所有 query 的块打分拼成一次 matmul、一次 top-k。
 
         参考实现是 ``B * S`` 次 Python 循环，每次都是 nonzero / index_select /
@@ -590,13 +590,13 @@ class QSAIndexer(nn.Module):
             # ``counts`` 要算才知道每行可见多少 token；而 ``_flatten_visible`` 会顺带
             # 做一次 ``nonzero``。为了不重复算，这里先只求 ``counts``，只有真正需要
             # 走慢路径时才要下标流。
-            counts = visible.reshape(rows, kv_length).sum(dim=1, dtype=torch.long)
+            counts = visible.reshape(rows, kv_length).sum(dim=1, dtype=tt.long)
             max_blocks = int((counts // ratio).max())
             if len(self._max_blocks_cache) >= 64:
                 self._max_blocks_cache.clear()
             self._max_blocks_cache[cache_key] = max_blocks
         else:
-            counts = visible.reshape(rows, kv_length).sum(dim=1, dtype=torch.long)
+            counts = visible.reshape(rows, kv_length).sum(dim=1, dtype=tt.long)
 
         # 整段快路径：块数没超过预算时，选出来的掩码就是 ``visible`` 本身。
         #
@@ -644,9 +644,9 @@ class QSAIndexer(nn.Module):
         # 「复用块、重算尾」的只有下面那条慢路径。
         self._full_select = max_blocks <= self.block_topk * _FULL_SELECT_FACTOR
         if self._full_select:
-            if visible.dtype == torch.bool:
+            if visible.dtype == tt.bool:
                 return visible
-            return visible.to(torch.bool)
+            return visible.to(tt.bool)
 
         # 可见掩码的第二维是头，恒为 1；按行展平后下标流就是 [B*S] 行连续。
         entries, _counts = self._flatten_visible(visible, rows, kv_length)
@@ -657,8 +657,8 @@ class QSAIndexer(nn.Module):
         # min(block_topk, max_blocks) 统一取，多出来的名额由 -inf 掩码滤掉。
         max_picked = min(self.block_topk, max_blocks)
 
-        row_first = torch.cumsum(counts, 0) - counts
-        entry_rank = torch.arange(entry_rows.numel(), device=query.device) \
+        row_first = tt.cumsum(counts, 0) - counts
+        entry_rank = tt.arange(entry_rows.numel(), device=query.device) \
             - row_first.index_select(0, entry_rows)
         block_part = entry_rank < block_starts.index_select(0, entry_rows)
         tail_part = ~block_part
@@ -678,19 +678,19 @@ class QSAIndexer(nn.Module):
             else:
                 keys = self._batched_block_keys(raw_keys, table, rows, seq, tokens,
                                                 full_cos, full_sin, batch)
-                scores = torch.matmul(
+                scores = tt.matmul(
                     query.reshape(rows, -1, head_dim).float(),
                     keys.float().transpose(1, 2)).transpose(1, 2)
                 # relu 逐头施加、在求和之前；除数是 sqrt(index_head_dim)。
-                scores = torch.relu(scores).sum(dim=-1) / math.sqrt(head_dim)
+                scores = tt.relu(scores).sum(dim=-1) / math.sqrt(head_dim)
                 # 够不着 max_blocks 的槽位是补出来的 -1 块，必须先压成 -inf 再
                 # top-k，否则它们会被选进结果、再散写成越界的 token 下标。
-                block_rank = torch.arange(max_blocks, device=query.device)
+                block_rank = tt.arange(max_blocks, device=query.device)
                 scores = scores.masked_fill(
                     block_rank.unsqueeze(0) >= num_blocks.unsqueeze(1), float("-inf"))
                 picked = scores.topk(max_picked, dim=1).indices
-            offsets = torch.arange(ratio, device=query.device)
-            slot = torch.arange(rows, device=query.device).unsqueeze(1)
+            offsets = tt.arange(ratio, device=query.device)
+            slot = tt.arange(rows, device=query.device).unsqueeze(1)
             # 选中块的 token 在规整表里是连续的一段，一次 index_select 就展平回
             # "按 query 连续的 token 下标"。
             picked_tokens = table.reshape(-1).index_select(
@@ -703,14 +703,14 @@ class QSAIndexer(nn.Module):
             tail_tokens = entry_cols[tail_part]
         else:
             # 一个整块都没有：全部 query 只剩尾部，下标流原样搬过去。
-            picked_tokens = torch.zeros((rows, 0), dtype=torch.long, device=query.device)
+            picked_tokens = tt.zeros((rows, 0), dtype=tt.long, device=query.device)
             tail_rows, tail_tokens = entry_rows, entry_cols
 
         # 缓冲宽度按本次实际需要的列数算，不必固定成 token_budget + ratio - 1：
         # 短上下文（decode、小 prefill）下宽出几十倍，scatter 和随后的稠密化都白做。
         width = max(int(tail_slot.max()) + 1, max_picked * ratio) if entry_rank.numel() \
             else max_picked * ratio
-        selected = torch.full((rows, width), -1, dtype=torch.long, device=query.device)
+        selected = tt.full((rows, width), -1, dtype=tt.long, device=query.device)
         if picked_tokens.numel():
             selected[:, :max_picked * ratio] = picked_tokens
         if tail_rows.numel():
@@ -722,9 +722,9 @@ class QSAIndexer(nn.Module):
             out_reuse.append(IndexReuse(picked=picked, max_blocks=max_blocks, ratio=ratio))
         return self.dense_mask(selected.view(batch, seq, width), kv_length)
 
-    def _flatten_visible(self, visible: torch.Tensor, rows: int,
-                         kv_length: int) -> tuple[tuple[torch.Tensor, torch.Tensor],
-                                                  torch.Tensor]:
+    def _flatten_visible(self, visible: tt.Tensor, rows: int,
+                         kv_length: int) -> tuple[tuple[tt.Tensor, tt.Tensor],
+                                                  tt.Tensor]:
         """把 ``[B, 1, S, kv_length]`` 的可见掩码展成按行连续的下标流。
 
         ``torch.nonzero`` 在整表上按行优先遍历，所以同一行的列下标天然按升序
@@ -741,13 +741,13 @@ class QSAIndexer(nn.Module):
             是哪一列，以及每行的可见元素数。
         """
         flat = visible.reshape(rows, kv_length)
-        entries = torch.nonzero(flat, as_tuple=False)
-        return (entries[:, 0], entries[:, 1]), flat.sum(dim=1, dtype=torch.long)
+        entries = tt.nonzero(flat, as_tuple=False)
+        return (entries[:, 0], entries[:, 1]), flat.sum(dim=1, dtype=tt.long)
 
     @staticmethod
-    def _block_table(entry_rows: torch.Tensor, entry_cols: torch.Tensor,
-                     entry_rank: torch.Tensor, block_part: torch.Tensor,
-                     rows: int, max_blocks: int, ratio: int) -> torch.Tensor:
+    def _block_table(entry_rows: tt.Tensor, entry_cols: tt.Tensor,
+                     entry_rank: tt.Tensor, block_part: tt.Tensor,
+                     rows: int, max_blocks: int, ratio: int) -> tt.Tensor:
         """把整块部分的下标散写进 ``[B*S, max_blocks, ratio]`` 的规整表。
 
         规整表是批量化的前提：池化与旋转要求每组恰好 ``ratio`` 个连续槽位。块数
@@ -767,7 +767,7 @@ class QSAIndexer(nn.Module):
             ``[B*S, max_blocks, ratio]`` 的 long 表，空位是 -1。
         """
         width = max_blocks * ratio
-        table = torch.full((rows, width), -1, dtype=torch.long, device=entry_cols.device)
+        table = tt.full((rows, width), -1, dtype=tt.long, device=entry_cols.device)
         rows_sel = entry_rows[block_part]
         table.view(-1)[rows_sel * width + entry_rank[block_part]] = entry_cols[block_part]
         return table.view(rows, max_blocks, ratio)
@@ -784,10 +784,10 @@ class QSAIndexer(nn.Module):
     #: 顶到 1 GiB 量级的临时量。
     _POOL_ROW_CHUNK = 256
 
-    def _batched_block_keys(self, raw_keys: torch.Tensor, table: torch.Tensor,
+    def _batched_block_keys(self, raw_keys: tt.Tensor, table: tt.Tensor,
                             rows: int, seq: int, tokens: int,
-                            full_cos: torch.Tensor, full_sin: torch.Tensor,
-                            batch: int) -> torch.Tensor:
+                            full_cos: tt.Tensor, full_sin: tt.Tensor,
+                            batch: int) -> tt.Tensor:
         """在规整表上批量做块池化 → k_layernorm → 块首旋转。
 
         与 :meth:`block_keys` 同一套语义，只是把 ``[nblocks, ratio]`` 换成
@@ -850,10 +850,10 @@ class QSAIndexer(nn.Module):
         #      128 —— 这是 partial rotary，只有前 64 维旋转、其余原样输出。内核已经
         #      支持（``rotary_dim`` 参数），接线时用 ``flat_cos.shape[-1]`` 传进去。
         blk_keys_op = getattr(bops, "qsa_block_keys", None)
-        if blk_keys_op is not None and flat_keys.dtype == torch.bfloat16:
+        if blk_keys_op is not None and flat_keys.dtype == tt.bfloat16:
             fused = blk_keys_op(
                 flat_keys.contiguous(),
-                table.to(torch.int32) if table.dtype != torch.int32 else table,
+                table.to(tt.int32) if table.dtype != tt.int32 else table,
                 # 内核里的增益是 ``1 + weight``（与 ``norm.py`` 的零中心语义一致），
                 # 所以传零中心参数本身，而不是 ``_folded_gain()``。
                 self.k_layernorm.weight.detach().to(raw_keys.dtype).contiguous(),
@@ -863,13 +863,13 @@ class QSAIndexer(nn.Module):
             if fused is not None:
                 return fused.to(raw_keys.dtype)
 
-        out = torch.empty((rows, max_blocks, head_dim), dtype=raw_keys.dtype,
+        out = tt.empty((rows, max_blocks, head_dim), dtype=raw_keys.dtype,
                           device=raw_keys.device)
 
         for start in range(0, rows, self._POOL_ROW_CHUNK):
             stop = min(rows, start + self._POOL_ROW_CHUNK)
             blk = stop - start
-            block_row = (torch.arange(start * max_blocks, stop * max_blocks,
+            block_row = (tt.arange(start * max_blocks, stop * max_blocks,
                                       device=table.device) // max_blocks)
             block_batch = block_row // seq
             # -1 补位槽统一取 0 号 token：它们的 key 是垃圾，但打分会被 -inf 压掉，
@@ -893,10 +893,10 @@ class QSAIndexer(nn.Module):
             del gathered, pooled, rotated
         return out
 
-    def select_reference(self, query: torch.Tensor, raw_keys: torch.Tensor,
-                         visible: torch.Tensor,
-                         full_cos: torch.Tensor, full_sin: torch.Tensor,
-                         kv_length: int) -> torch.Tensor:
+    def select_reference(self, query: tt.Tensor, raw_keys: tt.Tensor,
+                         visible: tt.Tensor,
+                         full_cos: tt.Tensor, full_sin: tt.Tensor,
+                         kv_length: int) -> tt.Tensor:
         """逐 query 选块的参考实现，只用来给 :meth:`select` 对拍。
 
         ``B * S`` 次 Python 循环，每次一串小算子，prefill 上慢到不可接受；保留它
@@ -916,11 +916,11 @@ class QSAIndexer(nn.Module):
         """
         batch, seq = query.shape[:2]
         buffer_width = self.token_budget + self.compress_ratio - 1
-        selected = torch.full((batch, seq, buffer_width), -1, dtype=torch.long,
+        selected = tt.full((batch, seq, buffer_width), -1, dtype=tt.long,
                               device=query.device)
         for batch_idx in range(batch):
             for query_idx in range(seq):
-                local_visible = torch.nonzero(
+                local_visible = tt.nonzero(
                     visible[batch_idx, 0, query_idx], as_tuple=False).flatten()
                 num_blocks = int(local_visible.shape[-1]) // self.compress_ratio
                 if num_blocks > 0:
@@ -931,23 +931,23 @@ class QSAIndexer(nn.Module):
                         num_blocks, self.compress_ratio)
                     keys = self.block_keys(raw_keys[batch_idx], block_tokens,
                                            full_cos[batch_idx], full_sin[batch_idx])
-                    scores = torch.matmul(
+                    scores = tt.matmul(
                         query[batch_idx, query_idx].float(), keys.float().transpose(-1, -2)
                     ).transpose(-1, -2)
                     # relu 逐头施加、在求和之前；除数是 sqrt(index_head_dim)。
-                    scores = torch.relu(scores).sum(dim=-1) / math.sqrt(self.index_head_dim)
+                    scores = tt.relu(scores).sum(dim=-1) / math.sqrt(self.index_head_dim)
                     picked = scores.topk(min(self.block_topk, num_blocks), dim=0).indices
                     picked_tokens = block_tokens.index_select(0, picked).flatten()
                 else:
                     picked_tokens = local_visible.new_zeros(0)
                 # 不足一整块的尾部（最近 <compress_ratio 个）无条件保留。
                 tail = local_visible[num_blocks * self.compress_ratio:]
-                picked_tokens = torch.cat([picked_tokens, tail])
+                picked_tokens = tt.cat([picked_tokens, tail])
                 selected[batch_idx, query_idx, :picked_tokens.numel()] = picked_tokens
         return self.dense_mask(selected, kv_length)
 
     @staticmethod
-    def dense_mask(selected: torch.Tensor, kv_length: int) -> torch.Tensor:
+    def dense_mask(selected: tt.Tensor, kv_length: int) -> tt.Tensor:
         """把选中的 token 下标还原成稠密 bool 掩码。
 
         Args:
@@ -960,20 +960,20 @@ class QSAIndexer(nn.Module):
         缓冲区里留着的 ``-1`` 槽位统一 scatter 到多出来的第 ``kv_length`` 列、
         再切掉，于是 padding 槽位就此丢弃，不需要逐条比较。
         """
-        buffer = torch.zeros((*selected.shape[:-1], kv_length + 1),
-                             device=selected.device, dtype=torch.bool)
-        scatter_indices = torch.where(selected >= 0, selected,
-                                      torch.full_like(selected, kv_length))
+        buffer = tt.zeros((*selected.shape[:-1], kv_length + 1),
+                             device=selected.device, dtype=tt.bool)
+        scatter_indices = tt.where(selected >= 0, selected,
+                                      tt.full_like(selected, kv_length))
         mask = buffer.scatter(-1, scatter_indices, True)[..., :kv_length]
         return mask.unsqueeze(1)
 
-    def forward(self, hidden_states: torch.Tensor,
-                position_embeddings: tuple[torch.Tensor, torch.Tensor],
-                attention_mask: torch.Tensor,
-                past_index_keys: torch.Tensor | None = None,
+    def forward(self, hidden_states: tt.Tensor,
+                position_embeddings: tuple[tt.Tensor, tt.Tensor],
+                attention_mask: tt.Tensor,
+                past_index_keys: tt.Tensor | None = None,
                 reuse: "IndexReuse | None" = None,
                 out_reuse: list | None = None
-                ) -> tuple[torch.Tensor, torch.Tensor]:
+                ) -> tuple[tt.Tensor, tt.Tensor]:
         """算索引器掩码，同时把本步的原始 key 交还给调用方去缓存。
 
         Args:
@@ -1017,14 +1017,14 @@ class QSAIndexer(nn.Module):
         # 索引器的布局是 [B, S, H, D]，所以 cos/sin 在序列轴之后插头维。
         query = apply_rotary_pos_emb(query, cos=current_cos, sin=current_sin,
                                      unsqueeze_dim=2)
-        visible = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
+        visible = attention_mask if attention_mask.dtype == tt.bool else attention_mask == 0
         kv_length = attention_mask.shape[-1]
         # 块池化在完整历史上做：掩码里的下标是绝对位置，而 raw_keys 只有当前
         # chunk。拼接之后再索引，块才和训练时选的是同一批。
         if past_index_keys is None:
             all_keys = raw_keys
         else:
-            all_keys = torch.cat([past_index_keys, raw_keys], dim=1)
+            all_keys = tt.cat([past_index_keys, raw_keys], dim=1)
         if all_keys.shape[1] < kv_length:
             # 掩码比索引池长：说明调用方漏传了历史 key。补 eos 宽度只会产出垃圾，
             # 直接拒绝。
@@ -1079,13 +1079,13 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.indexer = QSAIndexer(config, layer_idx)
 
-    def _sparse_attention(self, query_states: torch.Tensor,
+    def _sparse_attention(self, query_states: tt.Tensor,
                           cache: "AttentionCache",
-                          merged_mask: torch.Tensor,
+                          merged_mask: tt.Tensor,
                           kv_length: int,
                           attn_sparse,
                           full: bool = False,
-                          mask: torch.Tensor | None = None) -> torch.Tensor | None:
+                          mask: tt.Tensor | None = None) -> tt.Tensor | None:
         """上下文够长时走稀疏内核，把选中集合直接喂给它。
 
         选中集合就是 ``merged_mask``（索引器选中的 ∩ 因果可见）。**不重新计算**：
@@ -1116,7 +1116,7 @@ class Attention(nn.Module):
         batch = query_states.shape[0]
         if batch < 1:
             return None
-        if merged_mask.dtype != torch.bool:
+        if merged_mask.dtype != tt.bool:
             # 加性掩码在这里要反推可见集合，容易出错；生产路径传的是 bool。
             return None
         # 稀疏核按 ``rep`` 把查询头映射到 KV 头，所以 ``nkv`` 必须整除 ``nh``。
@@ -1139,7 +1139,7 @@ class Attention(nn.Module):
             lens = []
             for row in range(batch):
                 visible = merged_mask[row].reshape(kv_length)
-                sel = torch.nonzero(visible, as_tuple=False).flatten().to(torch.int32)
+                sel = tt.nonzero(visible, as_tuple=False).flatten().to(tt.int32)
                 if sel.numel() == 0:
                     return None
                 sels.append(sel)
@@ -1147,16 +1147,16 @@ class Attention(nn.Module):
             # 行宽可能不同（padding 位置），内核契约是 ``[rows, max_sel]`` + 无效槽 -1。
             width = max(lens)
             device = merged_mask.device
-            table = torch.full((batch, width), -1, dtype=torch.int32, device=device)
+            table = tt.full((batch, width), -1, dtype=tt.int32, device=device)
             for row, sel in enumerate(sels):
                 table[row, :sel.numel()] = sel
-            cached = (table, torch.tensor(lens, dtype=torch.int32, device=device),
-                      torch.full((batch,), kv_length, dtype=torch.int32, device=device),
+            cached = (table, tt.tensor(lens, dtype=tt.int32, device=device),
+                      tt.full((batch,), kv_length, dtype=tt.int32, device=device),
                       mask)
             if len(_SEL_CACHE) >= _SEL_CACHE_MAX:
                 _SEL_CACHE.clear()
             _SEL_CACHE[cache_key] = cached
-        pieces: list[torch.Tensor] = []
+        pieces: list[tt.Tensor] = []
         for row in range(batch):
             # 稀疏核的 ``kcache`` 是一个序列的 KV，``sel_idx`` 是每行一条。
             # 批量 decode 没有「每行一份 KV 池」的内核接口，所以逐行各调一次：
@@ -1169,27 +1169,27 @@ class Attention(nn.Module):
                                      cached[2][row:row + 1])
             else:
                 visible = merged_mask[row].reshape(kv_length)
-                sel = torch.nonzero(visible, as_tuple=False).flatten().to(torch.int32)
+                sel = tt.nonzero(visible, as_tuple=False).flatten().to(tt.int32)
                 if sel.numel() == 0:
                     return None
                 sel = sel.unsqueeze(0)
-                sel_len = torch.tensor([sel.numel()], dtype=torch.int32,
+                sel_len = tt.tensor([sel.numel()], dtype=tt.int32,
                                        device=sel.device)
-                ctx = torch.tensor([kv_length], dtype=torch.int32, device=sel.device)
+                ctx = tt.tensor([kv_length], dtype=tt.int32, device=sel.device)
             kcache = keys[row].contiguous()
             vcache = values[row].contiguous()
             out = attn_sparse(q_in[row:row + 1], kcache, vcache, sel, sel_len, ctx,
                               scale=self.scaling)
             pieces.append(out)
-        return torch.cat(pieces, dim=0).unsqueeze(2)
+        return tt.cat(pieces, dim=0).unsqueeze(2)
 
-    def forward(self, hidden_states: torch.Tensor,
-                position_embeddings: tuple[torch.Tensor, torch.Tensor],
-                attention_mask: torch.Tensor,
+    def forward(self, hidden_states: tt.Tensor,
+                position_embeddings: tuple[tt.Tensor, tt.Tensor],
+                attention_mask: tt.Tensor,
                 cache: AttentionCache | None = None,
                 reuse: "IndexReuse | None" = None,
                 out_reuse: list | None = None,
-                ) -> tuple[torch.Tensor, AttentionCache]:
+                ) -> tuple[tt.Tensor, AttentionCache]:
         """跑一次 QSA 前向。
 
         Args:
@@ -1213,7 +1213,7 @@ class Attention(nn.Module):
             past_index_keys=past_index_keys, reuse=reuse, out_reuse=out_reuse)
         # 交集，不是并集：索引器只能从因果集合里**删**，写成并集会泄露未来 token。
         # 两种掩码的语义在这里对齐：bool 走 `&`，加性浮点走相加。
-        if attention_mask.dtype == torch.bool:
+        if attention_mask.dtype == tt.bool:
             merged_mask = attention_mask & selected_token_mask
         else:
             merged_mask = attention_mask + selected_token_mask
@@ -1228,7 +1228,7 @@ class Attention(nn.Module):
 
         # 先 view 成 [..., num_heads, 2*head_dim] 再 chunk：q_proj 的行是按 head
         # 交错的 [q0, g0, q1, g1, ...]，先 chunk 再 view 会拿到错位的 q。
-        query_states, gate = torch.chunk(
+        query_states, gate = tt.chunk(
             self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
         gate = gate.reshape(*input_shape, -1)
 
@@ -1281,7 +1281,7 @@ class Attention(nn.Module):
                 mask=attention_mask)
             if sparse_out is not None:
                 attn_output = sparse_out.reshape(*input_shape, -1)
-                attn_output = attn_output * torch.sigmoid(gate)
+                attn_output = attn_output * tt.sigmoid(gate)
                 return self.o_proj(attn_output), new_cache
 
         # 稠密分支：不重复 KV 头，按 KV 头分组后让 batch 维广播。
@@ -1300,13 +1300,13 @@ class Attention(nn.Module):
         attn_output = attn_output.reshape(*input_shape, -1)
 
         # 输出门是逐元素 sigmoid，不是 silu。
-        attn_output = attn_output * torch.sigmoid(gate)
+        attn_output = attn_output * tt.sigmoid(gate)
         return self.o_proj(attn_output), new_cache
 
 
-def _grouped_attention(query_states: torch.Tensor, keys: torch.Tensor,
-                       values: torch.Tensor, mask: torch.Tensor,
-                       scaling: float) -> torch.Tensor:
+def _grouped_attention(query_states: tt.Tensor, keys: tt.Tensor,
+                       values: tt.Tensor, mask: tt.Tensor,
+                       scaling: float) -> tt.Tensor:
     """稠密注意力：按 KV 头分组做两次 matmul，不物化重复的 KV 头。
 
     与 ``repeat_kv`` 之后再算**数学上完全相同**（同一批点积、同样的 softmax、同样的
@@ -1339,9 +1339,9 @@ def _grouped_attention(query_states: torch.Tensor, keys: torch.Tensor,
     rep = heads // kv_heads
     if rep == 1:
         # 一组一头：分组是恒等变换，直接算，省掉两次 reshape 的分发。
-        scores = torch.matmul(query_states, keys.transpose(2, 3)) * scaling
+        scores = tt.matmul(query_states, keys.transpose(2, 3)) * scaling
         weights = _masked_softmax(scores, mask, query_states.dtype)
-        return torch.matmul(weights, values)
+        return tt.matmul(weights, values)
     # 按 KV 头逐组算，每组两次 **3-D 批** matmul（batch = B），全程没有 broadcast
     # 的 batch 维。这一条是量出来的（作业 325，us/层）：
     #
@@ -1360,25 +1360,25 @@ def _grouped_attention(query_states: torch.Tensor, keys: torch.Tensor,
     if batch * kv_len < _GROUPED_MIN_SPAN:
         flat_k = repeat_kv(keys, rep)
         flat_v = repeat_kv(values, rep)
-        scores = torch.matmul(query_states, flat_k.transpose(2, 3)) * scaling
+        scores = tt.matmul(query_states, flat_k.transpose(2, 3)) * scaling
         weights = _masked_softmax(scores, mask, query_states.dtype)
-        return torch.matmul(weights, flat_v)
+        return tt.matmul(weights, flat_v)
     view = query_states.reshape(batch, kv_heads, rep, seq, head_dim)
-    out = torch.empty(batch, kv_heads, rep, seq, head_dim,
+    out = tt.empty(batch, kv_heads, rep, seq, head_dim,
                       dtype=query_states.dtype, device=query_states.device)
     for head in range(kv_heads):
         flat_q = view[:, head].reshape(batch, rep * seq, head_dim)
-        scores = torch.matmul(flat_q, keys[:, head].transpose(1, 2)) * scaling
+        scores = tt.matmul(flat_q, keys[:, head].transpose(1, 2)) * scaling
         grouped = _masked_softmax(scores.reshape(batch, rep, seq, kv_len), mask,
                                   query_states.dtype)
-        out[:, head] = torch.matmul(
+        out[:, head] = tt.matmul(
             grouped.reshape(batch, rep * seq, kv_len), values[:, head]).reshape(
                 batch, rep, seq, head_dim)
     return out.reshape(batch, heads, seq, head_dim)
 
 
-def _masked_softmax(scores: torch.Tensor, mask: torch.Tensor,
-                    dtype: torch.dtype) -> torch.Tensor:
+def _masked_softmax(scores: tt.Tensor, mask: tt.Tensor,
+                    dtype: tt.dtype) -> tt.Tensor:
     """加掩码并在 fp32 上做 softmax，再窄化回调用方的 dtype。
 
     softmax 走 fp32 是承重的：bf16 上做 2048 个位置的概率归一化，尾部会看到明显的
@@ -1392,12 +1392,12 @@ def _masked_softmax(scores: torch.Tensor, mask: torch.Tensor,
     Returns:
         与 ``scores`` 同形状、``dtype`` 的注意力权重。
     """
-    if mask.dtype != torch.bool:
+    if mask.dtype != tt.bool:
         # 加性掩码本身已经带 ``finfo.min``，直接相加即可。
         scores = scores + mask
     else:
         scores = scores + _additive_mask(mask, scores.dtype)
-    return nn.functional.softmax(scores, dim=-1, dtype=torch.float32).to(dtype)
+    return nn.functional.softmax(scores, dim=-1, dtype=tt.float32).to(dtype)
 
 
 __all__ = ["Attention", "AttentionCache", "QSAIndexer", "repeat_kv"]

@@ -38,8 +38,8 @@ from __future__ import annotations
 
 import functools
 
-import torch
-import torch.nn.functional as F
+from backends import framework as tt
+F = tt.F
 
 from backends.protocol import Caps, Ops, make_device
 from int8_weights import QWeight
@@ -60,8 +60,8 @@ _CAPS = Caps(
     device="cpu",
     device_name="torch-eager",
     native=frozenset(),
-    act_dtype=torch.bfloat16,
-    weight_dtype=torch.bfloat16,
+    act_dtype=tt.bfloat16,
+    weight_dtype=tt.bfloat16,
     graph=False,
     autotune=False,
     attn_split=1,
@@ -71,8 +71,8 @@ _CAPS = Caps(
 )
 
 
-def _linear(w: torch.Tensor | QWeight, x: torch.Tensor,
-            weight_dtype: torch.dtype) -> torch.Tensor:
+def _linear(w: tt.Tensor | QWeight, x: tt.Tensor,
+            weight_dtype: tt.dtype) -> tt.Tensor:
     """Project activations with a row-major weight, for any row count.
 
     Args:
@@ -89,7 +89,7 @@ def _linear(w: torch.Tensor | QWeight, x: torch.Tensor,
         the prefill regimes: the reference has no kernel choice to make, which is
         the distinction the three ``linear*`` names hide from the caller.
     """
-    compute = torch.promote_types(x.dtype, weight_dtype)
+    compute = tt.promote_types(x.dtype, weight_dtype)
     if isinstance(w, QWeight) and x.ndim <= 2:
         # 壳下 ``F`` 是 ``cxrt.ttnn.functional``，那里有一个把 int8 权重留在 int8、
         # 标尺折进 GEMM 的入口（W8A16）。真 torch 没有这个函数，于是落回下面的
@@ -101,13 +101,13 @@ def _linear(w: torch.Tensor | QWeight, x: torch.Tensor,
     return F.linear(x.to(compute), dense).to(x.dtype)
 
 
-def _moe_gather_sum(hid: torch.Tensor, slot_pos: torch.Tensor,
-                    weights: torch.Tensor, tokens: int, top_k: int,
-                    out: torch.Tensor | None = None) -> torch.Tensor:
+def _moe_gather_sum(hid: tt.Tensor, slot_pos: tt.Tensor,
+                    weights: tt.Tensor, tokens: int, top_k: int,
+                    out: tt.Tensor | None = None) -> tt.Tensor:
     """按槽位收集专家输出、乘路由权重并沿 top_k 累加，参考实现。"""
     hidden = int(hid.shape[-1])
     if out is None:
-        out = torch.empty((tokens, hidden), dtype=hid.dtype, device=hid.device)
+        out = tt.empty((tokens, hidden), dtype=hid.dtype, device=hid.device)
     sp = slot_pos.reshape(tokens, top_k).long()
     valid = sp >= 0
     safe = sp.clamp_min(0)
@@ -117,8 +117,8 @@ def _moe_gather_sum(hid: torch.Tensor, slot_pos: torch.Tensor,
     return out
 
 
-def _moe_grouped_merge(w, x: torch.Tensor, offsets: torch.Tensor,
-                       rw: torch.Tensor, *, weight_dtype) -> torch.Tensor:
+def _moe_grouped_merge(w, x: tt.Tensor, offsets: tt.Tensor,
+                       rw: tt.Tensor, *, weight_dtype) -> tt.Tensor:
     """参考语义下的归并形态：分组投影后按行权重加权求和。
 
     参考路径不做激活量化，所以它的输出是「无激活量化」的上界。
@@ -127,8 +127,8 @@ def _moe_grouped_merge(w, x: torch.Tensor, offsets: torch.Tensor,
     return (out.float() * rw.reshape(-1, 1).float()).sum(0, keepdim=True).to(out.dtype)
 
 
-def _moe_grouped(w, x: torch.Tensor, offsets: torch.Tensor,
-                 weight_dtype: torch.dtype) -> torch.Tensor:
+def _moe_grouped(w, x: tt.Tensor, offsets: tt.Tensor,
+                 weight_dtype: tt.dtype) -> tt.Tensor:
     """把按专家排好序的激活逐专家投影，作为 ``moe_grouped`` 的正确性基线。
 
     这里的写法是**参考语义**，不是实现：每个专家单独做一次 ``F.linear``，范围由
@@ -149,22 +149,22 @@ def _moe_grouped(w, x: torch.Tensor, offsets: torch.Tensor,
     """
     experts = len(offsets) - 1
     limit = int(offsets[-1])
-    out = torch.empty((limit, w.n), dtype=x.dtype, device=x.device)
+    out = tt.empty((limit, w.n), dtype=x.dtype, device=x.device)
     bounds = offsets.tolist()
     for index in range(experts):
         begin, end = bounds[index], bounds[index + 1]
         if begin == end:
             continue
         dense = (w.expert(index) if hasattr(w, "expert") else w[index])
-        compute = torch.promote_types(x.dtype, weight_dtype)
+        compute = tt.promote_types(x.dtype, weight_dtype)
         body = (dense.dequant(compute) if isinstance(dense, QWeight)
                 else dense.to(compute))
         out[begin:end] = F.linear(x[begin:end].to(compute), body).to(x.dtype)
     return out
 
 
-def _moe_router(logits: torch.Tensor, top_k: int, normalize: bool
-                ) -> tuple[torch.Tensor, torch.Tensor]:
+def _moe_router(logits: tt.Tensor, top_k: int, normalize: bool
+                ) -> tuple[tt.Tensor, tt.Tensor]:
     """把路由写成 ``softmax -> topk -> 归一化``，作为 ``moe_router`` 的正确性基线。
 
     这就是 ``models/qwen4exp/moe.py`` 里 ``TopKRouter`` 原本的写法，一字不改：fp32
@@ -181,15 +181,15 @@ def _moe_router(logits: torch.Tensor, top_k: int, normalize: bool
         ``(index, weight)``：前者 ``[tokens, top_k]`` int64 按概率降序，后者同形、
         dtype 同 ``logits``。
     """
-    probs = torch.softmax(logits, dtype=torch.float, dim=-1)
-    value, index = torch.topk(probs, top_k, dim=-1)
+    probs = tt.softmax(logits, dtype=tt.float, dim=-1)
+    value, index = tt.topk(probs, top_k, dim=-1)
     if normalize:
         value = value / value.sum(dim=-1, keepdim=True)
     return index, value.to(logits.dtype)
 
 
-def _rms_norm(x: torch.Tensor, w: torch.Tensor, stride: int = 0,
-              eps: float = 1e-6) -> torch.Tensor:
+def _rms_norm(x: tt.Tensor, w: tt.Tensor, stride: int = 0,
+              eps: float = 1e-6) -> tt.Tensor:
     """Zero-centred RMSNorm over the last axis of a 2-D activation block.
 
     Written out by hand instead of calling ``F.rms_norm``: that entry point is
@@ -210,8 +210,8 @@ def _rms_norm(x: torch.Tensor, w: torch.Tensor, stride: int = 0,
         The normalised block, same shape and dtype as ``x``.
     """
     del stride
-    xf = x.to(torch.float32)
-    scale = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    xf = x.to(tt.float32)
+    scale = tt.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
     return (xf * scale).to(x.dtype) * w.to(x.dtype)
 
 
@@ -226,8 +226,8 @@ def _moe_decode_block(*args, **kwargs):
         "moe_decode_block is a corex-only fused entry; call the individual ops instead.")
 
 
-def _rms_norm_gated(x: torch.Tensor, w: torch.Tensor, gate: torch.Tensor,
-                    eps: float = 1e-6) -> torch.Tensor:
+def _rms_norm_gated(x: tt.Tensor, w: tt.Tensor, gate: tt.Tensor,
+                    eps: float = 1e-6) -> tt.Tensor:
     """RMSNorm scaled by ``silu(gate)``, normalised per head.
 
     Args:
@@ -243,9 +243,9 @@ def _rms_norm_gated(x: torch.Tensor, w: torch.Tensor, gate: torch.Tensor,
     return _rms_norm(x, w, 0, eps) * F.silu(gate)
 
 
-def _add_rms_norm(x: torch.Tensor, add: torch.Tensor, w: torch.Tensor,
-                  out: torch.Tensor, stride: int = 0,
-                  eps: float = 1e-6) -> torch.Tensor:
+def _add_rms_norm(x: tt.Tensor, add: tt.Tensor, w: tt.Tensor,
+                  out: tt.Tensor, stride: int = 0,
+                  eps: float = 1e-6) -> tt.Tensor:
     """Residual add into ``x``, then the zero-centred RMSNorm of the sum into ``out``.
 
     The upstream spelling is ``x = x + add`` followed by a norm of ``x``: two
@@ -272,8 +272,8 @@ def _add_rms_norm(x: torch.Tensor, add: torch.Tensor, w: torch.Tensor,
     return out
 
 
-def _silu_mul(gate: torch.Tensor, up: torch.Tensor,
-              out: torch.Tensor) -> torch.Tensor:
+def _silu_mul(gate: tt.Tensor, up: tt.Tensor,
+              out: tt.Tensor) -> tt.Tensor:
     """``out = silu(gate) * up``, the SwiGLU product, into a caller-owned buffer.
 
     Args:
@@ -289,9 +289,9 @@ def _silu_mul(gate: torch.Tensor, up: torch.Tensor,
     return out
 
 
-def _kv_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch.Tensor,
-              slot: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor,
-              ksc: torch.Tensor, vsc: torch.Tensor) -> torch.Tensor:
+def _kv_store(k: tt.Tensor, v: tt.Tensor, ks: tt.Tensor, vs: tt.Tensor,
+              slot: tt.Tensor, kc: tt.Tensor, vc: tt.Tensor,
+              ksc: tt.Tensor, vsc: tt.Tensor) -> tt.Tensor:
     """单 token 的 k/v 与标尺写进线性 KV 缓存的 ``slot`` 列，作为融合入口的基线。
 
     corex 这个入口是一次 ``kv_store`` 内核（四次写合成一次发射）。参考路径不需要
@@ -320,9 +320,9 @@ def _kv_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch.Tens
     return kc
 
 
-def _kv_pool_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch.Tensor,
-                   slot: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor,
-                   ksc: torch.Tensor, vsc: torch.Tensor, layer: int,
+def _kv_pool_store(k: tt.Tensor, v: tt.Tensor, ks: tt.Tensor, vs: tt.Tensor,
+                   slot: tt.Tensor, kc: tt.Tensor, vc: tt.Tensor,
+                   ksc: tt.Tensor, vsc: tt.Tensor, layer: int,
                    head_major: bool) -> bool:
     """把一层的一个 token 写进 paged 池的 ``[layer, slot]`` 单元。
 
@@ -363,8 +363,8 @@ def _kv_pool_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch
     return True
 
 
-def _shared_gate_scale(x: torch.Tensor, w: torch.Tensor, src: torch.Tensor,
-                       out: torch.Tensor) -> torch.Tensor:
+def _shared_gate_scale(x: tt.Tensor, w: tt.Tensor, src: tt.Tensor,
+                       out: tt.Tensor) -> tt.Tensor:
     """``out = src * sigmoid(x · w)``，共享专家的门标量。
 
     这个算子存在的理由就是把参考链的六次启动收成一次：``x.float()``、``mul``、
@@ -381,13 +381,13 @@ def _shared_gate_scale(x: torch.Tensor, w: torch.Tensor, src: torch.Tensor,
         ``out``，便于调用链串接。
     """
     scalar = (x.float() * w).sum(-1, keepdim=True).to(x.dtype)
-    out.copy_(src * torch.sigmoid(scalar))
+    out.copy_(src * tt.sigmoid(scalar))
     return out
 
 
-def _rope_apply(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor,
-                sin: torch.Tensor, q_out: torch.Tensor, k_out: torch.Tensor,
-                rotary_dim: int) -> torch.Tensor:
+def _rope_apply(q: tt.Tensor, k: tt.Tensor, cos: tt.Tensor,
+                sin: tt.Tensor, q_out: tt.Tensor, k_out: tt.Tensor,
+                rotary_dim: int) -> tt.Tensor:
     """Rotate the leading ``rotary_dim`` channels of every q/k head into caller buffers.
 
     ``rotate_half`` pairs channel ``i`` with ``i + rotary_dim/2``, which is the layout the
@@ -411,14 +411,14 @@ def _rope_apply(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor,
     for src, dst in ((q, q_out), (k, k_out)):
         rot = src[..., :rotary_dim]
         half = rotary_dim // 2
-        rh = torch.cat([-rot[..., half:], rot[..., :half]], dim=-1)
+        rh = tt.cat([-rot[..., half:], rot[..., :half]], dim=-1)
         dst[..., :rotary_dim].copy_(rot * c + rh * s)
         dst[..., rotary_dim:].copy_(src[..., rotary_dim:])
     return q_out
 
 
-def _kv_quant(x: torch.Tensor, out_q: torch.Tensor,
-              out_s: torch.Tensor) -> torch.Tensor:
+def _kv_quant(x: tt.Tensor, out_q: tt.Tensor,
+              out_s: tt.Tensor) -> tt.Tensor:
     """Symmetric int8 quantisation of ``[M, N]`` with one scale per row.
 
     This is the chain ``FullAttn._quant`` performs for the int8 KV cache, and it is
@@ -436,14 +436,14 @@ def _kv_quant(x: torch.Tensor, out_q: torch.Tensor,
     Returns:
         ``out_q``, for call chaining.
     """
-    xf = x.to(torch.float32)
+    xf = x.to(tt.float32)
     s = xf.abs().amax(dim=-1).clamp_min(1e-5) / 127.0
     out_s.copy_(s)
-    out_q.copy_((xf / s.unsqueeze(-1)).round().clamp_(-127, 127).to(torch.int8))
+    out_q.copy_((xf / s.unsqueeze(-1)).round().clamp_(-127, 127).to(tt.int8))
     return out_q
 
 
-def _dequant_cache(k: torch.Tensor, kscale: torch.Tensor) -> torch.Tensor:
+def _dequant_cache(k: tt.Tensor, kscale: tt.Tensor) -> tt.Tensor:
     """Widen and rescale an int8 KV cache slab to fp32.
 
     Args:
@@ -456,12 +456,12 @@ def _dequant_cache(k: torch.Tensor, kscale: torch.Tensor) -> torch.Tensor:
         dequantised values -- the more accurate of the two orders, and the one a
         future kernel is measured against.
     """
-    return k.to(torch.float32) * kscale.to(torch.float32)[:, :, None]
+    return k.to(tt.float32) * kscale.to(tt.float32)[:, :, None]
 
 
-def _attn_math(q: torch.Tensor, gate: torch.Tensor, k: torch.Tensor,
-               v: torch.Tensor, kscale: torch.Tensor, vscale: torch.Tensor,
-               rep: int, scale: float, keep: torch.Tensor | None = None) -> torch.Tensor:
+def _attn_math(q: tt.Tensor, gate: tt.Tensor, k: tt.Tensor,
+               v: tt.Tensor, kscale: tt.Tensor, vscale: tt.Tensor,
+               rep: int, scale: float, keep: tt.Tensor | None = None) -> tt.Tensor:
     """Causal gated attention over one row's int8 KV window.
 
     Args:
@@ -486,15 +486,15 @@ def _attn_math(q: torch.Tensor, gate: torch.Tensor, k: torch.Tensor,
     qf = q.float().reshape(nkv, rep, hd)
     kf = _dequant_cache(k, kscale)
     vf = _dequant_cache(v, vscale)
-    scores = torch.einsum("ghd,gsd->ghs", qf, kf) * scale
+    scores = tt.einsum("ghd,gsd->ghs", qf, kf) * scale
     if keep is not None:
         scores = scores.masked_fill(~keep[None, None, :], NEG_INF)
     probs = scores.softmax(-1)
-    out = torch.einsum("ghs,gsd->ghd", probs, vf).reshape(nh, hd)
+    out = tt.einsum("ghs,gsd->ghd", probs, vf).reshape(nh, hd)
     return (out * gate.float().sigmoid()).to(q.dtype)
 
 
-def _slice_window(pos: torch.Tensor, total: int) -> int:
+def _slice_window(pos: tt.Tensor, total: int) -> int:
     """Number of cache entries a token at ``pos`` can see.
 
     Args:
@@ -510,12 +510,12 @@ def _slice_window(pos: torch.Tensor, total: int) -> int:
     return max(1, min(int(pos.reshape(-1)[0]) + 1, total))
 
 
-def _attn_decode(q: torch.Tensor, gate: torch.Tensor, kcache: torch.Tensor,
-                 vcache: torch.Tensor, kscale: torch.Tensor, vscale: torch.Tensor,
-                 out: torch.Tensor, pos: torch.Tensor, rep: int, scale: float,
-                 part_acc: torch.Tensor | None = None,
-                 part_ml: torch.Tensor | None = None,
-                head_major: bool = False) -> torch.Tensor:
+def _attn_decode(q: tt.Tensor, gate: tt.Tensor, kcache: tt.Tensor,
+                 vcache: tt.Tensor, kscale: tt.Tensor, vscale: tt.Tensor,
+                 out: tt.Tensor, pos: tt.Tensor, rep: int, scale: float,
+                 part_acc: tt.Tensor | None = None,
+                 part_ml: tt.Tensor | None = None,
+                head_major: bool = False) -> tt.Tensor:
     """One decode token over the dense int8 KV cache.
 
     Args:
@@ -542,13 +542,13 @@ def _attn_decode(q: torch.Tensor, gate: torch.Tensor, kcache: torch.Tensor,
     return out
 
 
-def _attn_paged(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
-                vpool: torch.Tensor, kscale: torch.Tensor, vscale: torch.Tensor,
-                pos2slot: torch.Tensor, out: torch.Tensor, pos: torch.Tensor,
+def _attn_paged(q: tt.Tensor, gate: tt.Tensor, kpool: tt.Tensor,
+                vpool: tt.Tensor, kscale: tt.Tensor, vscale: tt.Tensor,
+                pos2slot: tt.Tensor, out: tt.Tensor, pos: tt.Tensor,
                 max_pos: int, rep: int, scale: float,
-                part_acc: torch.Tensor | None = None,
-                part_ml: torch.Tensor | None = None,
-                head_major: bool = False) -> torch.Tensor:
+                part_acc: tt.Tensor | None = None,
+                part_ml: tt.Tensor | None = None,
+                head_major: bool = False) -> tt.Tensor:
     """One decode token over a layer's paged int8 pool.
 
     Args:
@@ -581,13 +581,13 @@ def _attn_paged(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
     return out
 
 
-def _attn_paged_batch(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
-                      vpool: torch.Tensor, kscale: torch.Tensor, vscale: torch.Tensor,
-                      slots: torch.Tensor, context_lens: torch.Tensor,
-                      out: torch.Tensor, max_seq: int, rep: int, scale: float,
-                      part_acc: torch.Tensor | None = None,
-                      part_ml: torch.Tensor | None = None,
-                      head_major: bool = False) -> torch.Tensor:
+def _attn_paged_batch(q: tt.Tensor, gate: tt.Tensor, kpool: tt.Tensor,
+                      vpool: tt.Tensor, kscale: tt.Tensor, vscale: tt.Tensor,
+                      slots: tt.Tensor, context_lens: tt.Tensor,
+                      out: tt.Tensor, max_seq: int, rep: int, scale: float,
+                      part_acc: tt.Tensor | None = None,
+                      part_ml: tt.Tensor | None = None,
+                      head_major: bool = False) -> tt.Tensor:
     """One decode token for a bucket of rows, each with its own context length.
 
     Args:
@@ -627,15 +627,15 @@ def _attn_paged_batch(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
     return out
 
 
-def _attn_paged_multi_q(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
-                        vpool: torch.Tensor, kscale: torch.Tensor, vscale: torch.Tensor,
-                        slots: torch.Tensor, ctx_lens: torch.Tensor,
-                        out: torch.Tensor, max_seq: int, rep: int, scale: float,
-                        part_acc: torch.Tensor | None = None,
-                        part_ml: torch.Tensor | None = None,
-                        block_mask: torch.Tensor | None = None,
+def _attn_paged_multi_q(q: tt.Tensor, gate: tt.Tensor, kpool: tt.Tensor,
+                        vpool: tt.Tensor, kscale: tt.Tensor, vscale: tt.Tensor,
+                        slots: tt.Tensor, ctx_lens: tt.Tensor,
+                        out: tt.Tensor, max_seq: int, rep: int, scale: float,
+                        part_acc: tt.Tensor | None = None,
+                        part_ml: tt.Tensor | None = None,
+                        block_mask: tt.Tensor | None = None,
                         mask_block: int = 64,
-                       head_major: bool = False) -> torch.Tensor:
+                       head_major: bool = False) -> tt.Tensor:
     """Speculative verify: ``c`` draft queries per row share one pass over that row's history.
 
     Args:
@@ -689,8 +689,8 @@ def _attn_paged_multi_q(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor
     return out
 
 
-def _conv1d_silu(conv_w: torch.Tensor, x: torch.Tensor, conv_state: torch.Tensor,
-                 out: torch.Tensor) -> torch.Tensor:
+def _conv1d_silu(conv_w: tt.Tensor, x: tt.Tensor, conv_state: tt.Tensor,
+                 out: tt.Tensor) -> tt.Tensor:
     """Depthwise causal conv1d (kernel 4) fused with SiLU, for one token.
 
     Args:
@@ -703,14 +703,14 @@ def _conv1d_silu(conv_w: torch.Tensor, x: torch.Tensor, conv_state: torch.Tensor
     Returns:
         ``out``, for call chaining.
     """
-    win = torch.cat([conv_state, x.to(conv_state.dtype).reshape(-1, 1)], dim=1)
+    win = tt.cat([conv_state, x.to(conv_state.dtype).reshape(-1, 1)], dim=1)
     conv_state.copy_(win[:, 1:])
     out.copy_(F.silu((win * conv_w).sum(-1)))
     return out
 
 
-def _conv1d_silu_seq(conv_w: torch.Tensor, x: torch.Tensor,
-                     conv_state: torch.Tensor) -> torch.Tensor:
+def _conv1d_silu_seq(conv_w: tt.Tensor, x: tt.Tensor,
+                     conv_state: tt.Tensor) -> tt.Tensor:
     """The same depthwise conv over a prefill chunk, carrying the window across chunks.
 
     Args:
@@ -725,14 +725,14 @@ def _conv1d_silu_seq(conv_w: torch.Tensor, x: torch.Tensor,
         accumulates across the chunk.
     """
     kernel = conv_w.shape[1]
-    seq = torch.cat([conv_state.t(), x.to(torch.float32)], dim=0)      # [K-1+T, C]
+    seq = tt.cat([conv_state.t(), x.to(tt.float32)], dim=0)      # [K-1+T, C]
     conv_state.copy_(seq[-(kernel - 1):].t())
     win = seq.unfold(0, kernel, 1)                                     # [T, C, K]
     return F.silu((win * conv_w).sum(-1))
 
 
-def _conv1d_silu_batch(conv_w: torch.Tensor, x: torch.Tensor,
-                       conv_state: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+def _conv1d_silu_batch(conv_w: tt.Tensor, x: tt.Tensor,
+                       conv_state: tt.Tensor, out: tt.Tensor) -> tt.Tensor:
     """Batched :func:`_conv1d_silu`: ``B`` rows, one conv window per row.
 
     Args:
@@ -749,10 +749,10 @@ def _conv1d_silu_batch(conv_w: torch.Tensor, x: torch.Tensor,
     return out
 
 
-def _head_prep(q: torch.Tensor, k: torch.Tensor, b: torch.Tensor,
-               a: torch.Tensor, neg_expA: torch.Tensor, dt_bias: torch.Tensor,
-               qscale: float, rep: int) -> tuple[torch.Tensor, torch.Tensor,
-                                                 torch.Tensor, torch.Tensor]:
+def _head_prep(q: tt.Tensor, k: tt.Tensor, b: tt.Tensor,
+               a: tt.Tensor, neg_expA: tt.Tensor, dt_bias: tt.Tensor,
+               qscale: float, rep: int) -> tuple[tt.Tensor, tt.Tensor,
+                                                 tt.Tensor, tt.Tensor]:
     """Normalise, head-expand and gate one step's query/key/beta/decay.
 
     Args:
@@ -776,18 +776,18 @@ def _head_prep(q: torch.Tensor, k: torch.Tensor, b: torch.Tensor,
     if rep > 1:
         qf = qf.repeat_interleave(rep, dim=-2)
         kf = kf.repeat_interleave(rep, dim=-2)
-    qn = qf * torch.rsqrt((qf * qf).sum(-1, keepdim=True) + 1e-6) * qscale
-    kn = kf * torch.rsqrt((kf * kf).sum(-1, keepdim=True) + 1e-6)
+    qn = qf * tt.rsqrt((qf * qf).sum(-1, keepdim=True) + 1e-6) * qscale
+    kn = kf * tt.rsqrt((kf * kf).sum(-1, keepdim=True) + 1e-6)
     beta = b.float().sigmoid()
     g = neg_expA * F.softplus(a.float() + dt_bias)
     return qn, kn, beta, g
 
 
-def _delta_prologue(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                    b: torch.Tensor, a: torch.Tensor,
-                    neg_expA: torch.Tensor, dt_bias: torch.Tensor,
-                    q_out: torch.Tensor, k_out: torch.Tensor, v_out: torch.Tensor,
-                    beta: torch.Tensor, g: torch.Tensor,
+def _delta_prologue(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                    b: tt.Tensor, a: tt.Tensor,
+                    neg_expA: tt.Tensor, dt_bias: tt.Tensor,
+                    q_out: tt.Tensor, k_out: tt.Tensor, v_out: tt.Tensor,
+                    beta: tt.Tensor, g: tt.Tensor,
                     qscale: float, rep: int) -> None:
     """:func:`_head_prep` for one token, written into the caller's fp32 buffers.
 
@@ -820,12 +820,12 @@ def _delta_prologue(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     g.copy_(gt)
 
 
-def _delta_prologue_batch(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                          b: torch.Tensor, a: torch.Tensor,
-                          neg_expA: torch.Tensor, dt_bias: torch.Tensor,
-                          q_out: torch.Tensor, k_out: torch.Tensor,
-                          v_out: torch.Tensor, beta: torch.Tensor,
-                          g: torch.Tensor, qscale: float, rep: int) -> None:
+def _delta_prologue_batch(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                          b: tt.Tensor, a: tt.Tensor,
+                          neg_expA: tt.Tensor, dt_bias: tt.Tensor,
+                          q_out: tt.Tensor, k_out: tt.Tensor,
+                          v_out: tt.Tensor, beta: tt.Tensor,
+                          g: tt.Tensor, qscale: float, rep: int) -> None:
     """Batched :func:`_delta_prologue`: a leading row dim on every argument.
 
     Args:
@@ -856,10 +856,10 @@ def _delta_prologue_batch(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     g.copy_(gt)
 
 
-def _delta_prep_seq(qkv: torch.Tensor, b: torch.Tensor, a: torch.Tensor,
-                    neg_expA: torch.Tensor, dt_bias: torch.Tensor,
-                    q_out: torch.Tensor, k_out: torch.Tensor, v_out: torch.Tensor,
-                    beta: torch.Tensor, g: torch.Tensor,
+def _delta_prep_seq(qkv: tt.Tensor, b: tt.Tensor, a: tt.Tensor,
+                    neg_expA: tt.Tensor, dt_bias: tt.Tensor,
+                    q_out: tt.Tensor, k_out: tt.Tensor, v_out: tt.Tensor,
+                    beta: tt.Tensor, g: tt.Tensor,
                     qscale: float, rep: int) -> None:
     """Prefill head prep: split the fused conv output and emit the head-major layout.
 
@@ -897,9 +897,9 @@ def _delta_prep_seq(qkv: torch.Tensor, b: torch.Tensor, a: torch.Tensor,
     g.copy_(gt.transpose(0, 1).contiguous())
 
 
-def _delta_step(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                beta: torch.Tensor, g: torch.Tensor, st: torch.Tensor,
-                out: torch.Tensor) -> torch.Tensor:
+def _delta_step(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                beta: tt.Tensor, g: tt.Tensor, st: tt.Tensor,
+                out: tt.Tensor) -> tt.Tensor:
     """One gated delta update of a per-head recurrent state, in place.
 
     The rule is ``st <- st * exp(g)``, then ``st <- st + k (v - st^T k)^T beta``,
@@ -926,8 +926,8 @@ def _delta_step(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return out
 
 
-def _delta(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor,
-           g: torch.Tensor, st: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+def _delta(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor, beta: tt.Tensor,
+           g: tt.Tensor, st: tt.Tensor, out: tt.Tensor) -> tt.Tensor:
     """Single-row :func:`_delta_step`, the decode path of the linear mixer.
 
     Args:
@@ -946,9 +946,9 @@ def _delta(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor
     return _delta_step(q, k, v, beta, g, st, out)
 
 
-def _delta_batch(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                 beta: torch.Tensor, g: torch.Tensor, st: torch.Tensor,
-                 out: torch.Tensor) -> torch.Tensor:
+def _delta_batch(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                 beta: tt.Tensor, g: tt.Tensor, st: tt.Tensor,
+                 out: tt.Tensor) -> tt.Tensor:
     """Batched :func:`_delta`: one state row per batch entry, kept independent.
 
     Args:
@@ -969,9 +969,9 @@ def _delta_batch(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return out
 
 
-def _delta_record(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                  beta: torch.Tensor, g: torch.Tensor, st: torch.Tensor,
-                  out: torch.Tensor, record: torch.Tensor, slot: int) -> torch.Tensor:
+def _delta_record(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                  beta: tt.Tensor, g: tt.Tensor, st: tt.Tensor,
+                  out: tt.Tensor, record: tt.Tensor, slot: int) -> tt.Tensor:
     alpha = g.float().exp()
     st.mul_(alpha[:, None, None])
     kv = (st * k.float()[:, :, None]).sum(-2)
@@ -984,18 +984,18 @@ def _delta_record(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return out
 
 
-def _delta_batch_record(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                        beta: torch.Tensor, g: torch.Tensor, st: torch.Tensor,
-                        out: torch.Tensor, record: torch.Tensor,
-                        slot: int) -> torch.Tensor:
+def _delta_batch_record(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                        beta: tt.Tensor, g: tt.Tensor, st: tt.Tensor,
+                        out: tt.Tensor, record: tt.Tensor,
+                        slot: int) -> tt.Tensor:
     for b in range(q.shape[0]):
         _delta_record(q[b], k[b], v[b], beta[b], g[b], st[b], out[b],
                       record[b], slot)
     return out
 
 
-def _delta_commit(base: torch.Tensor, record: torch.Tensor, st: torch.Tensor,
-                  steps: int) -> torch.Tensor:
+def _delta_commit(base: tt.Tensor, record: tt.Tensor, st: tt.Tensor,
+                  steps: int) -> tt.Tensor:
     dk = base.shape[-2]
     dv = base.shape[-1]
     st.copy_(base)
@@ -1009,12 +1009,12 @@ def _delta_commit(base: torch.Tensor, record: torch.Tensor, st: torch.Tensor,
     return st
 
 
-def _delta_normed(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                  b: torch.Tensor, a: torch.Tensor,
-                  neg_expA: torch.Tensor, dt_bias: torch.Tensor,
-                  z: torch.Tensor, nw: torch.Tensor, st: torch.Tensor,
-                  out: torch.Tensor, qscale: float, rep: int,
-                  record: torch.Tensor | None = None, slot: int = 0) -> torch.Tensor:
+def _delta_normed(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                  b: tt.Tensor, a: tt.Tensor,
+                  neg_expA: tt.Tensor, dt_bias: tt.Tensor,
+                  z: tt.Tensor, nw: tt.Tensor, st: tt.Tensor,
+                  out: tt.Tensor, qscale: float, rep: int,
+                  record: tt.Tensor | None = None, slot: int = 0) -> tt.Tensor:
     """Head prep, recurrence and gated norm for one decode token.
 
     The three-stage spelling allocates ``q_pro``/``k_pro``/``v_pro``/``beta``/``g``
@@ -1044,7 +1044,7 @@ def _delta_normed(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     """
     qn, kn, beta, g = _head_prep(q, k, b, a, neg_expA, dt_bias, qscale, rep)
     vf = v.float()
-    dh = torch.empty_like(vf)
+    dh = tt.empty_like(vf)
     if record is None:
         _delta_step(qn, kn, vf, beta, g, st, dh)
     else:
@@ -1053,13 +1053,13 @@ def _delta_normed(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return out
 
 
-def _delta_normed_seq(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                      b: torch.Tensor, a: torch.Tensor,
-                      neg_expA: torch.Tensor, dt_bias: torch.Tensor,
-                      z: torch.Tensor, nw: torch.Tensor, st: torch.Tensor,
-                      out: torch.Tensor, qscale: float, rep: int,
-                      record: torch.Tensor | None = None,
-                      slot: int = 0) -> torch.Tensor:
+def _delta_normed_seq(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                      b: tt.Tensor, a: tt.Tensor,
+                      neg_expA: tt.Tensor, dt_bias: tt.Tensor,
+                      z: tt.Tensor, nw: tt.Tensor, st: tt.Tensor,
+                      out: tt.Tensor, qscale: float, rep: int,
+                      record: tt.Tensor | None = None,
+                      slot: int = 0) -> tt.Tensor:
     """按 step 维依次调用 :func:`_delta_normed`，状态在 step 之间延续。
 
     参考实现就是逐 step 调用，所以它同时也是「一次启动跑完 c 个 token」这个算子
@@ -1086,7 +1086,7 @@ def _delta_normed_seq(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return out
 
 
-def _triangular_solve(lower: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+def _triangular_solve(lower: tt.Tensor, rhs: tt.Tensor) -> tt.Tensor:
     """Solve ``A X = B`` for a unit-lower-triangular ``A``.
 
     The chunked delta rule needs ``A^-1 B`` once per chunk per layer, where ``A``
@@ -1107,12 +1107,12 @@ def _triangular_solve(lower: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
     Returns:
         ``[bn, L, n]`` in ``rhs``'s dtype.
     """
-    return torch.linalg.solve_triangular(lower, rhs, upper=False,
+    return tt.linalg.solve_triangular(lower, rhs, upper=False,
                                          unitriangular=True)
 
 
-def _hyper_norm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor,
-                hidden: int, hc: int, eps: float = 1e-6) -> torch.Tensor:
+def _hyper_norm(x: tt.Tensor, w: tt.Tensor, out: tt.Tensor,
+                hidden: int, hc: int, eps: float = 1e-6) -> tt.Tensor:
     """Grouped zero-centred RMSNorm of the hyper-connection residual stream.
 
     Every ``hidden`` elements of the last axis is its own RMS group. The grouping is
@@ -1143,15 +1143,15 @@ def _hyper_norm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor,
     if x.shape[-1] != hidden * hc:
         raise ValueError(
             f"residual stream width {x.shape[-1]} != hidden*hc {hidden * hc}")
-    xf = x.to(torch.float32).reshape(*x.shape[:-1], hc, hidden)
-    inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
-    gain = (1.0 + w.to(torch.float32)).reshape(hc, hidden)
+    xf = x.to(tt.float32).reshape(*x.shape[:-1], hc, hidden)
+    inv = tt.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    gain = (1.0 + w.to(tt.float32)).reshape(hc, hidden)
     out.copy_((xf * inv * gain).reshape(*x.shape[:-1], hidden * hc).to(x.dtype))
     return out
 
 
-def _hyper_down(normed: torch.Tensor, wt: torch.Tensor, out: torch.Tensor,
-                hc: int) -> torch.Tensor:
+def _hyper_down(normed: tt.Tensor, wt: tt.Tensor, out: tt.Tensor,
+                hc: int) -> tt.Tensor:
     """Read-gate down projection followed by ``silu(v / hc)``.
 
     ``wt`` arrives in the checkpoint layout ``[lowrank, K]``, the same ``[N, K]``
@@ -1176,14 +1176,14 @@ def _hyper_down(normed: torch.Tensor, wt: torch.Tensor, out: torch.Tensor,
         raise ValueError(
             f"down weight has K={wt.shape[-1]}, activation has K={normed.shape[-1]}")
     # fp32 累加、末尾只舍入一次：内核也是这样，bf16 矩阵乘在这里会比内核多一次舍入。
-    scaled = (normed.to(torch.float32) @ wt.to(torch.float32).t()) / hc
+    scaled = (normed.to(tt.float32) @ wt.to(tt.float32).t()) / hc
     out.copy_(F.silu(scaled).to(normed.dtype))
     return out
 
 
-def _hyper_up(normed: torch.Tensor, up_wt: torch.Tensor, low: torch.Tensor,
-              inj_wt: torch.Tensor, mixed: torch.Tensor, inject: torch.Tensor,
-              hidden: int, hc: int, lowrank: int) -> torch.Tensor:
+def _hyper_up(normed: tt.Tensor, up_wt: tt.Tensor, low: tt.Tensor,
+              inj_wt: tt.Tensor, mixed: tt.Tensor, inject: tt.Tensor,
+              hidden: int, hc: int, lowrank: int) -> tt.Tensor:
     """Read-gate up projection plus the weighted stream mean, and the write gate.
 
     Three independent things can be wired wrong here while every shape stays
@@ -1222,12 +1222,12 @@ def _hyper_up(normed: torch.Tensor, up_wt: torch.Tensor, low: torch.Tensor,
         raise ValueError(
             f"hyper_up weights are {tuple(up_wt.shape)} and {tuple(inj_wt.shape)}, "
             f"expected {(wide, lowrank)} and {(hc, wide)}")
-    nf = normed.to(torch.float32)
-    gate = torch.sigmoid(low.to(torch.float32) @ up_wt.to(torch.float32).t())
+    nf = normed.to(tt.float32)
+    gate = tt.sigmoid(low.to(tt.float32) @ up_wt.to(tt.float32).t())
     streams = gate.reshape(*normed.shape[:-1], hc, hidden)
     normed_streams = nf.reshape(*normed.shape[:-1], hc, hidden)
     mixed.copy_((streams * normed_streams).mean(dim=-2).to(normed.dtype))
-    inject.copy_(2.0 * torch.sigmoid(nf @ inj_wt.to(torch.float32).t() / hc))
+    inject.copy_(2.0 * tt.sigmoid(nf @ inj_wt.to(tt.float32).t() / hc))
     return mixed
 
 

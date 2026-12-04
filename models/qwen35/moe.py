@@ -32,7 +32,7 @@ import collections
 import json
 import os
 
-import torch
+from backends import framework as tt
 
 from backends import ops as bops
 from models.qwen35.batch import batch_proj, wide_proj
@@ -248,7 +248,7 @@ class _Int8Stack:
                 hit = dense_weights.dequantize(self.weight[e], self.scale[e])
                 cache.put((self._uid, e), hit, self._entry)
             rows.append(hit)
-        return torch.stack(rows)
+        return tt.stack(rows)
 
 
 def _fuse_experts(sd: dict, p: str, num_experts: int):
@@ -308,19 +308,19 @@ def _fuse_experts(sd: dict, p: str, num_experts: int):
     int8 = [isinstance(item, QWeight) for item in gate + up + down]
     if any(int8) and all(int8):
         gate_up = QWeightMoE(
-            torch.stack([torch.cat([g.wq, u.wq], dim=0) for g, u in zip(gate, up)]).contiguous(),
-            torch.stack([torch.cat([g.scale, u.scale], dim=0) for g, u in zip(gate, up)]).contiguous(),
+            tt.stack([tt.cat([g.wq, u.wq], dim=0) for g, u in zip(gate, up)]).contiguous(),
+            tt.stack([tt.cat([g.scale, u.scale], dim=0) for g, u in zip(gate, up)]).contiguous(),
             k=gate[0].k)
         down_stack = QWeightMoE(
-            torch.stack([item.wq for item in down]).contiguous(),
-            torch.stack([item.scale for item in down]).contiguous(),
+            tt.stack([item.wq for item in down]).contiguous(),
+            tt.stack([item.scale for item in down]).contiguous(),
             k=down[0].k)
         _drop_expert_entries(sd, p, num_experts)
         return gate_up, down_stack
     if any(int8):
         raise ValueError(f"{p}: mixed int8 and floating expert weights")
-    gate_up = torch.stack([torch.cat([g, u], dim=0) for g, u in zip(gate, up)])
-    down_stack = torch.stack(down)
+    gate_up = tt.stack([tt.cat([g, u], dim=0) for g, u in zip(gate, up)])
+    down_stack = tt.stack(down)
 
     _drop_expert_entries(sd, p, num_experts)
     return gate_up, down_stack
@@ -350,7 +350,7 @@ def _native_ops() -> frozenset:
     return _caps().native
 
 
-def _expert_project(stack, index: int, x: torch.Tensor) -> torch.Tensor:
+def _expert_project(stack, index: int, x: tt.Tensor) -> tt.Tensor:
     """把一行或几行激活投到第 ``index`` 个专家上。
 
     三种栈走三条路：int8 交给 ``bops.linear``（参考后端在壳下把它折进 nk 点积 GEMM，权重
@@ -366,7 +366,7 @@ def _expert_project(stack, index: int, x: torch.Tensor) -> torch.Tensor:
     """
     if isinstance(stack, QWeightMoE):
         return bops.linear(stack.expert(index), x)
-    return torch.nn.functional.linear(x, stack[index])
+    return tt.nn.functional.linear(x, stack[index])
 
 
 class SparseMoE:
@@ -437,9 +437,9 @@ class SparseMoE:
         #: 分配才能得到一个标量，缓存一个缓冲就把分配消掉了。
         self._gate_scale = (getattr(bops, "shared_gate_scale", None)
                             if "shared_gate_scale" in native else None)
-        self._gate_buf: torch.Tensor | None = None
+        self._gate_buf: tt.Tensor | None = None
         #: 多行解码收尾的 ``[tokens, H]`` 累加缓冲；按第一次用到的行数定尺，之后复用。
-        self._tail_buf: torch.Tensor | None = None
+        self._tail_buf: tt.Tensor | None = None
         self._router = getattr(bops, "moe_router", None) if "moe_router" in native else None
         #: 分组投影的入口只对 int8 栈成立：本仓库的专家权重只有 int8 与稠密两种存储，
         #: 4-bit 那条路连同它的分组内核一起删掉了。稠密栈在
@@ -500,7 +500,7 @@ class SparseMoE:
         #: 因为它们只在层内活，而每层新建等于每步白付 120 次分配。
         self._act_bufs: dict = {}
         #: 全局专家号 → 本地号；``ep`` 下不归本 rank 的专家是 -1。见 :meth:`_expert_table`。
-        self._table: torch.Tensor | None = None
+        self._table: tt.Tensor | None = None
         #: decode 单行的整块驱动。它只省 pybind 编组与 Python 包装（约 4 us/次 x 17 次），
         #: 分配与发射照付，所以上限是个位数百分比；``COFFIN_LAYER_DRIVER=1`` 才启用，
         #: 便于同二进制 A/B。
@@ -532,10 +532,10 @@ class SparseMoE:
         if self._layer_prepare is None or self._layer_run is None:
             self._layer_run = None
         self._layer_handle = 0
-        self._ln_buf: torch.Tensor | None = None
+        self._ln_buf: tt.Tensor | None = None
 
-    def layer_step(self, x_res: torch.Tensor, h: torch.Tensor,
-                   gain: torch.Tensor) -> torch.Tensor | None:
+    def layer_step(self, x_res: tt.Tensor, h: tt.Tensor,
+                   gain: tt.Tensor) -> tt.Tensor | None:
         """MoE 层的整段：``x += h``、归一化、专家、跨 rank 求和、加共享专家。
 
         替代原来四段 Python 编排（``post_ln.add_residual`` → ``mlp`` → ``_reduce`` →
@@ -563,7 +563,7 @@ class SparseMoE:
                     self._layer_run = None
                     return None
             if self._ln_buf is None:
-                self._ln_buf = torch.empty((1, self.hidden), dtype=torch.bfloat16,
+                self._ln_buf = tt.empty((1, self.hidden), dtype=tt.bfloat16,
                                            device=x_res.device)
             rows = 1
             blocks, threads = p2p._grid(rows * self.hidden)
@@ -594,7 +594,7 @@ class SparseMoE:
         # 常驻缓冲当结果交出去会被下一层的 `carry` 就地覆写，必须交副本。
         if os.environ.get("COFFIN_FUSE_FULL") != "1":
             part = self._layer_run(self._layer_handle, x_res, h, round_, 0)
-            merged = self._reduce(part.reshape(1, -1), torch.bfloat16) + self._block_b[-2]
+            merged = self._reduce(part.reshape(1, -1), tt.bfloat16) + self._block_b[-2]
             return merged.reshape(-1) if x_res.dim() == 1 else merged
         if os.environ.get("COFFIN_FUSE_CHECK") == "1" and not getattr(
                 type(self), "_fuse_checked", False):
@@ -602,8 +602,8 @@ class SparseMoE:
             return self._checked_step(p2p, x_res, h, gain, round_)
         return self._layer_run(self._layer_handle, x_res, h, round_, 1)
 
-    def _checked_step(self, p2p, x_res: torch.Tensor, h: torch.Tensor,
-                      gain: torch.Tensor, round_: int) -> torch.Tensor:
+    def _checked_step(self, p2p, x_res: tt.Tensor, h: tt.Tensor,
+                      gain: tt.Tensor, round_: int) -> tt.Tensor:
         """同一次运行里把融合结果和参考链逐段比一次，定位差在哪一段。
 
         只在 ``COFFIN_FUSE_CHECK=1`` 下、每进程跑一次（第一层第一步）。为了不把残差
@@ -630,7 +630,7 @@ class SparseMoE:
         # 参考链的归一化：与 ``ops/norm.py`` 的 ``add_residual`` 同一组入参（行视图 +
         # 该行间距），只是这里直接调算子表，不经过 RMSNorm 包装。
         rows_ref = x_res.reshape(1, -1)
-        ref_normed_2d = torch.empty_like(rows_ref)
+        ref_normed_2d = tt.empty_like(rows_ref)
         bops.add_rms_norm(rows_ref, h.reshape(1, -1), gain, ref_normed_2d,
                           self.hidden, 1e-6)
         driven = self._decode_block(ref_normed_2d)
@@ -649,7 +649,7 @@ class SparseMoE:
         d_out = _stat(fused.reshape(-1), ref)
         d_sum_part = _stat(fused_sum, driven)
         d_out_part = _stat(fused.reshape(-1),
-                           (driven.to(torch.bfloat16) + self._block_b[-2]).reshape(-1))
+                           (driven.to(tt.bfloat16) + self._block_b[-2]).reshape(-1))
         m_sum = float(ref_sum.float().abs().mean())
         m_out = float(ref.float().abs().mean())
         m_fused = float(fused.float().abs().mean())
@@ -677,7 +677,7 @@ class SparseMoE:
         print(f"[fusechk8] fu={e_fu}", flush=True)
         return ref
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor) -> tt.Tensor:
         """解码一步：``[H]`` 或 ``[B, H]`` 进，同形出。
 
         Args:
@@ -688,7 +688,7 @@ class SparseMoE:
         """
         return self._forward(x, "decode")
 
-    def prefill(self, x: torch.Tensor) -> torch.Tensor:
+    def prefill(self, x: tt.Tensor) -> tt.Tensor:
         """预填充分块：``[C, H]`` 进，``[C, H]`` 出。
 
         Args:
@@ -699,7 +699,7 @@ class SparseMoE:
         """
         return self._forward(x, "prefill")
 
-    def batch(self, x: torch.Tensor) -> torch.Tensor:
+    def batch(self, x: tt.Tensor) -> tt.Tensor:
         """静态批解码：``[B, H]``，每行独立路由。
 
         Args:
@@ -710,7 +710,7 @@ class SparseMoE:
         """
         return self._forward(x, "batch")
 
-    def wide(self, x: torch.Tensor) -> torch.Tensor:
+    def wide(self, x: tt.Tensor) -> tt.Tensor:
         """任意行数（一次前向校验）：``[M, H]`` 进，``[M, H]`` 出。
 
         Args:
@@ -721,7 +721,7 @@ class SparseMoE:
         """
         return self._forward(x, "wide")
 
-    def _build_block(self, flat: torch.Tensor) -> None:
+    def _build_block(self, flat: tt.Tensor) -> None:
         """准备整块驱动的权重视图与复用缓冲；前提不满足时清空入口。
 
         路由权重在本模型里是**稠密**的（``mlp.gate.weight`` 在 ``DENSE_SUFFIXES`` 里，
@@ -750,7 +750,7 @@ class SparseMoE:
         router_w = self.router.w
         self._block_w = (
             router_w,
-            torch.empty(0, dtype=torch.float32, device=device),
+            tt.empty(0, dtype=tt.float32, device=device),
             gu_stack, self.gate_up.scale,
             dn_stack, self.down.scale,
             sg.wq, sg.scale,
@@ -758,20 +758,20 @@ class SparseMoE:
             self._gate_w32.to(device), self._expert_table(device),
         )
         self._block_b = (
-            torch.empty((1, top_k), dtype=torch.int64, device=device),
-            torch.empty((1, top_k), dtype=bf16, device=device),
-            torch.empty(self.local_experts + 1, dtype=torch.int32, device=device),
-            torch.empty(top_k, dtype=torch.int32, device=device),
-            torch.empty(top_k, dtype=torch.int32, device=device),
-            torch.empty(top_k, dtype=torch.int32, device=device),
-            torch.empty(self.num_experts, dtype=torch.int32, device=device),
-            torch.empty((top_k, hidden), dtype=torch.int8, device=device),
-            torch.empty(top_k, dtype=torch.float32, device=device),
-            torch.empty((top_k, 2 * inter), dtype=bf16, device=device),
-            torch.empty((top_k, inter), dtype=torch.int8, device=device),
-            torch.empty(top_k, dtype=torch.float32, device=device),
-            torch.empty((1, hidden), dtype=bf16, device=device),
-            torch.empty((1, hidden), dtype=bf16, device=device),
+            tt.empty((1, top_k), dtype=tt.int64, device=device),
+            tt.empty((1, top_k), dtype=bf16, device=device),
+            tt.empty(self.local_experts + 1, dtype=tt.int32, device=device),
+            tt.empty(top_k, dtype=tt.int32, device=device),
+            tt.empty(top_k, dtype=tt.int32, device=device),
+            tt.empty(top_k, dtype=tt.int32, device=device),
+            tt.empty(self.num_experts, dtype=tt.int32, device=device),
+            tt.empty((top_k, hidden), dtype=tt.int8, device=device),
+            tt.empty(top_k, dtype=tt.float32, device=device),
+            tt.empty((top_k, 2 * inter), dtype=bf16, device=device),
+            tt.empty((top_k, inter), dtype=tt.int8, device=device),
+            tt.empty(top_k, dtype=tt.float32, device=device),
+            tt.empty((1, hidden), dtype=bf16, device=device),
+            tt.empty((1, hidden), dtype=bf16, device=device),
         )
         if self._block_run is not None:
             # 26 个常量按 ``moe_decode_block`` 的张量顺序：``_block_w`` 的 12 个权重在前、
@@ -788,7 +788,7 @@ class SparseMoE:
                       flush=True)
                 self._blk_logged = True
 
-    def _decode_block(self, flat: torch.Tensor):
+    def _decode_block(self, flat: tt.Tensor):
         """用 C++ 驱动算 decode 一层的 MoE 块。
 
         走句柄那一支：常量在装载时编组一次（``moe_decode_prepare``），每次只传激活与
@@ -816,7 +816,7 @@ class SparseMoE:
         return driver(flat, *self._block_w, *self._block_b, self.top_k, 0,
                       0 if self._is_ep else 1)
 
-    def _forward(self, x: torch.Tensor, kind: str) -> torch.Tensor:
+    def _forward(self, x: tt.Tensor, kind: str) -> tt.Tensor:
         """MoE 的公共主体：路由、专家分组、定序归并、加共享专家。
 
         Args:
@@ -868,7 +868,7 @@ class SparseMoE:
                 out = self._experts(flat, index, weights) + shared
         return out if out.shape == shape else out.reshape(shape)
 
-    def _project(self, proj, x: torch.Tensor, kind: str):
+    def _project(self, proj, x: tt.Tensor, kind: str):
         """按调用形态选投影入口。
 
         Args:
@@ -891,7 +891,7 @@ class SparseMoE:
         # ``linear_m``（沿输出轴切分）。
         return proj.linear_m(x)
 
-    def _route(self, x: torch.Tensor, kind: str):
+    def _route(self, x: tt.Tensor, kind: str):
         """算路由权重与专家下标。
 
         参考实现是 ``F.linear -> softmax(fp32) -> topk -> 除以 topk 概率之和``，最后
@@ -914,9 +914,9 @@ class SparseMoE:
                     or buffers[1].device != logits.device):
                 shape = (1, self.top_k)
                 sizes = (self.num_experts + 1, self.top_k, self.top_k, self.top_k)
-                index = torch.empty(shape, dtype=torch.int64, device=logits.device)
-                weights = torch.empty(shape, dtype=logits.dtype, device=logits.device)
-                layout = torch.empty(sum(sizes), dtype=torch.int32, device=logits.device)
+                index = tt.empty(shape, dtype=tt.int64, device=logits.device)
+                weights = tt.empty(shape, dtype=logits.dtype, device=logits.device)
+                layout = tt.empty(sum(sizes), dtype=tt.int32, device=logits.device)
                 self._route_buffers = buffers = (index, weights, layout, layout.split(sizes))
             index, weights, layout, dispatch = buffers
             self._router_dispatch(logits, index, weights, layout)
@@ -924,12 +924,12 @@ class SparseMoE:
         if self._router is not None:
             index, weights = self._router(logits, self.top_k, True)
             return weights, index, None
-        probs = torch.softmax(logits.float(), dim=-1)
-        weights, index = torch.topk(probs, self.top_k, dim=-1)
+        probs = tt.softmax(logits.float(), dim=-1)
+        weights, index = tt.topk(probs, self.top_k, dim=-1)
         weights = weights / weights.sum(dim=-1, keepdim=True)
         return weights.to(logits.dtype), index, None
 
-    def _shared(self, x: torch.Tensor, kind: str) -> torch.Tensor:
+    def _shared(self, x: tt.Tensor, kind: str) -> tt.Tensor:
         """共享专家：``sigmoid(x @ W_gate) * down(silu(gate(x)) * up(x))``。
 
         门是逐 token 一个标量，乘在共享专家的**输出**上而不是它的输入上——位置错了
@@ -950,15 +950,15 @@ class SparseMoE:
         # 乘更精确；乘回 ``x.dtype`` 是为了让 ``_forward`` 里与专家输出相加时 dtype 一致。
         if self._gate_scale is None:
             scalar = (x.float() * self._gate_w32).sum(-1, keepdim=True).to(x.dtype)
-            return torch.sigmoid(scalar) * hidden
+            return tt.sigmoid(scalar) * hidden
         buf = self._gate_buf
         if (buf is None or buf.shape != hidden.shape or buf.dtype != hidden.dtype
                 or buf.device != hidden.device):
-            self._gate_buf = buf = torch.empty_like(hidden)
+            self._gate_buf = buf = tt.empty_like(hidden)
         return self._gate_scale(x, self._gate_w32, hidden, buf)
 
-    def _experts(self, x: torch.Tensor, index: torch.Tensor,
-                 weights: torch.Tensor, *, do_reduce: bool = True, dispatch=None) -> torch.Tensor:
+    def _experts(self, x: tt.Tensor, index: tt.Tensor,
+                 weights: tt.Tensor, *, do_reduce: bool = True, dispatch=None) -> tt.Tensor:
         """按专家分组算路由部分，再对每个 token 的 top_k 项定序求和。
 
         Args:
@@ -1041,7 +1041,7 @@ class SparseMoE:
             pos = slot_of_pos.long()
             flat_weights = weights.reshape(-1).index_select(0, pos)
             if self.local_experts != self.num_experts:
-                keep = (torch.arange(pos.numel(), dtype=torch.int32, device=pos.device)
+                keep = (tt.arange(pos.numel(), dtype=tt.int32, device=pos.device)
                         < offsets[-1])
                 flat_weights = flat_weights * keep.to(flat_weights.dtype)
             if self._grouped_i8_merge is not None and tokens == 1:
@@ -1053,12 +1053,12 @@ class SparseMoE:
                 buf = self._tail_buf
                 if (buf is None or buf.shape[0] != n or buf.shape[1] != self.hidden
                         or buf.dtype != x.dtype or buf.device != x.device):
-                    self._tail_buf = buf = torch.zeros(
+                    self._tail_buf = buf = tt.zeros(
                         (n, self.hidden), dtype=x.dtype, device=x.device)
                 buf.zero_()
                 buf.index_add_(0, token_of_pos.long(), hidden * flat_weights[:, None])
                 return self._reduce(buf, x.dtype) if do_reduce else buf
-            buf = torch.zeros((tokens * top_k, self.hidden),
+            buf = tt.zeros((tokens * top_k, self.hidden),
                               dtype=x.dtype, device=x.device)
             buf.index_add_(0, pos, hidden * flat_weights[:, None])
             res = buf.view(tokens, top_k, self.hidden).sum(dim=1)
@@ -1066,8 +1066,8 @@ class SparseMoE:
         res = self._experts_dense(x, index, weights, tokens, top_k)
         return self._reduce(res, x.dtype) if do_reduce else res
 
-    def _act_buf(self, rows: int, width: int, dtype: torch.dtype,
-                 device: torch.device) -> torch.Tensor:
+    def _act_buf(self, rows: int, width: int, dtype: tt.dtype,
+                 device: tt.device) -> tt.Tensor:
         """取（必要时分配）一块按调用形状复用的激活缓冲。
 
         Args:
@@ -1084,12 +1084,12 @@ class SparseMoE:
         if buf is None:
             if len(self._act_bufs) > 24:
                 self._act_bufs.clear()
-            self._act_bufs[key] = buf = torch.empty((rows, width), dtype=dtype,
+            self._act_bufs[key] = buf = tt.empty((rows, width), dtype=dtype,
                                                    device=device)
         return buf
 
-    def _reduce(self, value: torch.Tensor, dtype: torch.dtype,
-                add: torch.Tensor | None = None) -> torch.Tensor:
+    def _reduce(self, value: tt.Tensor, dtype: tt.dtype,
+                add: tt.Tensor | None = None) -> tt.Tensor:
         """把各 rank 的部分和加起来；单卡 / 流水并行直接返回。
 
         两种并行都只算出部分和，所以这一步不是可选的优化：漏掉它得到的是安静的错误。
@@ -1118,7 +1118,7 @@ class SparseMoE:
             out = out + add
         return out if out.dtype == dtype else out.to(dtype)
 
-    def _group(self, stack, x: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
+    def _group(self, stack, x: tt.Tensor, offsets: tt.Tensor) -> tt.Tensor:
         """用分组内核按专家投影一整栈 int8 权重。
 
         Args:
@@ -1141,8 +1141,8 @@ class SparseMoE:
         # int8 栈 + 逐 (专家, 列) scale，别的东西喂进去只会在形状校验里报错。
         return self._grouped_i8(stack, x, offsets)
 
-    def _experts_dense(self, x: torch.Tensor, index: torch.Tensor, weights: torch.Tensor,
-                       tokens: int, top_k: int) -> torch.Tensor:
+    def _experts_dense(self, x: tt.Tensor, index: tt.Tensor, weights: tt.Tensor,
+                       tokens: int, top_k: int) -> tt.Tensor:
         """没有分组内核时的逐专家循环，语义与参考实现逐行相同。
 
         只该出现在结构测试和稠密权重的调试路径上：它按专家号 ``index_select`` 再
@@ -1180,23 +1180,23 @@ class SparseMoE:
             for slot, expert in enumerate(picks):
                 gate, up = _expert_project(self.gate_up, expert, row).chunk(2, dim=-1)
                 hidden = _expert_project(self.down, expert,
-                                         torch.nn.functional.silu(gate) * up)
+                                         tt.nn.functional.silu(gate) * up)
                 term = hidden * scale[slot]
                 acc = term if acc is None else acc + term
             return acc
         #: 槽位号 = token * top_k + slot；同一专家命中的槽位互不相同，所以是定序写入。
-        out = torch.zeros((tokens * top_k, self.hidden), dtype=x.dtype, device=x.device)
-        for expert in torch.unique(flat).tolist():
+        out = tt.zeros((tokens * top_k, self.hidden), dtype=x.dtype, device=x.device)
+        for expert in tt.unique(flat).tolist():
             pos = (flat == expert).nonzero().reshape(-1)
             current = x.index_select(0, pos // top_k)
             gate, up = _expert_project(self.gate_up, expert, current).chunk(2, dim=-1)
             hidden = _expert_project(self.down, expert,
-                                     torch.nn.functional.silu(gate) * up)
+                                     tt.nn.functional.silu(gate) * up)
             out.index_copy_(0, pos, hidden)
         out = out * weights.reshape(-1)[:, None]
         return out.view(tokens, top_k, self.hidden).sum(dim=1)
 
-    def _expert_table(self, device: torch.device) -> torch.Tensor:
+    def _expert_table(self, device: tt.device) -> tt.Tensor:
         """全局专家号 → 本地号的映射表；不归本 rank 的专家写 ``-1``。
 
         分派内核按这张表决定「哪些槽位留在本地、排到第几行」，所以它同时决定了本
@@ -1218,11 +1218,11 @@ class SparseMoE:
             return table
         if self.parallel is not None and self.parallel.mode == "ep":
             begin, _end = self.parallel.expert_range(self.num_experts)
-            table = torch.full((self.num_experts,), -1, dtype=torch.int32, device=device)
-            table[begin:begin + self.local_experts] = torch.arange(
-                self.local_experts, dtype=torch.int32, device=device)
+            table = tt.full((self.num_experts,), -1, dtype=tt.int32, device=device)
+            table[begin:begin + self.local_experts] = tt.arange(
+                self.local_experts, dtype=tt.int32, device=device)
         else:
-            table = torch.arange(self.num_experts, dtype=torch.int32, device=device)
+            table = tt.arange(self.num_experts, dtype=tt.int32, device=device)
         self._table = table
         return table
 

@@ -31,8 +31,8 @@ from __future__ import annotations
 
 import os
 
-import torch
-from torch import nn
+from backends import framework as tt
+nn = tt.nn
 
 from backends import caps as _caps
 from backends import ops as bops
@@ -257,7 +257,7 @@ class GatedResidual(nn.Module):
         """
         return rows <= _HYPER_FUSED_MAX_ROWS
 
-    def _hyper_gain(self) -> torch.Tensor:
+    def _hyper_gain(self) -> tt.Tensor:
         """返回 ``hc_norm.weight`` 的 fp32 副本，权重变了就重拷。
 
         **不折 ``1 + w``**。``hyper_norm`` 内核自己在 fp32 里算 ``v * inv * (1 + w)``
@@ -276,13 +276,13 @@ class GatedResidual(nn.Module):
         version = (self.hc_norm.weight._version, self.hc_norm.weight.device)
         if self._gain_cache is not None and self._gain_cache[0] == version:
             return self._gain_cache[1]
-        with torch.no_grad():
+        with tt.no_grad():
             gain = self.hc_norm.weight.detach().float()
         self._gain_cache = (version, gain)
         return gain
 
-    def _fused_scratch(self, lead: tuple[int, ...], device: torch.device,
-                       dtype: torch.dtype) -> dict:
+    def _fused_scratch(self, lead: tuple[int, ...], device: tt.device,
+                       dtype: tt.dtype) -> dict:
         """取（必要时分配）融合超连接的三块中间缓冲区。
 
         Args:
@@ -301,20 +301,20 @@ class GatedResidual(nn.Module):
         hc_hidden = self.hc_count * self.hidden_size
         lowrank = self.input_mix_weight_down.out_features
         buf = {
-            "normed": torch.empty(*lead, hc_hidden, dtype=dtype, device=device),
-            "low": torch.empty(*lead, lowrank, dtype=dtype, device=device),
-            "mixed": torch.empty(*lead, self.hidden_size, dtype=dtype, device=device),
+            "normed": tt.empty(*lead, hc_hidden, dtype=dtype, device=device),
+            "low": tt.empty(*lead, lowrank, dtype=dtype, device=device),
+            "mixed": tt.empty(*lead, self.hidden_size, dtype=dtype, device=device),
             # 写门目的地按内核契约必须是 fp32，而模型侧契约是激活 dtype——两者不一致是
             # 承重的，见 :meth:`_fused_forward` 里的收窄。
-            "inject": torch.empty(*lead, self.hc_count, dtype=torch.float32,
+            "inject": tt.empty(*lead, self.hc_count, dtype=tt.float32,
                                   device=device),
-            "inject_act": torch.empty(*lead, self.hc_count, dtype=dtype,
+            "inject_act": tt.empty(*lead, self.hc_count, dtype=dtype,
                                       device=device),
         }
         self._fused_bufs[key] = buf
         return buf
 
-    def _fused_forward(self, hyper_input: torch.Tensor):
+    def _fused_forward(self, hyper_input: tt.Tensor):
         """用三个融合内核跑一遍超连接，一次 forward 共三次启动。
 
         与纯 torch 链的分工差异只有一处：归一化、``silu(v / hc)``、``sigmoid`` 门、
@@ -360,10 +360,10 @@ class GatedResidual(nn.Module):
         inject_act.copy_(buf["inject"])
         return buf["mixed"], hyper_input, inject_act
 
-    def combine_and_mix(self, hyper_input: torch.Tensor,
-                        block_output: torch.Tensor,
-                        injection_weights: torch.Tensor | None
-                        ) -> tuple[torch.Tensor, torch.Tensor]:
+    def combine_and_mix(self, hyper_input: tt.Tensor,
+                        block_output: tt.Tensor,
+                        injection_weights: tt.Tensor | None
+                        ) -> tuple[tt.Tensor, tt.Tensor]:
         """一次算出「未塌缩的 4 路状态」与「塌缩后的单路」，给 MTP 头收口。
 
         MTP 头每步要吐两样东西：塌缩后的 ``[B, S, H]`` 喂 lm_head，未塌缩的
@@ -407,8 +407,8 @@ class GatedResidual(nn.Module):
         return self(multi), multi
 
     def forward(
-        self, hyper_input: torch.Tensor
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self, hyper_input: tt.Tensor
+    ) -> tt.Tensor | tuple[tt.Tensor, tt.Tensor, tt.Tensor]:
 
         """读门塌缩，可写门时一并给出 4 路状态与逐流写门。
 
@@ -448,9 +448,9 @@ class GatedResidual(nn.Module):
         hyper_input_normed = self.hc_norm(hyper_input)
         # 先除 hc_count 再进 silu：低秩投影的输出宽度是 hc_hidden_size，除以路数
         # 把读门输入的尺度归一化到与单路状态同量级。
-        input_mix_weight = torch.nn.functional.silu(
+        input_mix_weight = tt.nn.functional.silu(
             self.input_mix_weight_down(hyper_input_normed) / self.hc_count)
-        input_mix_weight = torch.sigmoid(self.input_mix_weight_up(input_mix_weight))
+        input_mix_weight = tt.sigmoid(self.input_mix_weight_up(input_mix_weight))
         input_mix_weight = input_mix_weight.unflatten(-1, (self.hc_count, self.hidden_size))
         # 门乘的是归一化后的 4 路状态，最后取均值：mean 让读门输出与 hc_count
         # 无关，换成 sum 会把尺度放大 4 倍。
@@ -472,13 +472,13 @@ class GatedResidual(nn.Module):
         if self.block_inject_weight is None:
             return mixed_input
         # 乘 2 让零输入处 w = 2*sigmoid(0) = 1，于是初始化附近等价于原始残差相加。
-        injection_weights = 2 * torch.sigmoid(
+        injection_weights = 2 * tt.sigmoid(
             self.block_inject_weight(hyper_input_normed) / self.hc_count)
         return mixed_input, hyper_input, injection_weights
 
 
-def apply_injection(hidden_states: torch.Tensor, hyper_input: torch.Tensor,
-                    injection_weights: torch.Tensor) -> torch.Tensor:
+def apply_injection(hidden_states: tt.Tensor, hyper_input: tt.Tensor,
+                    injection_weights: tt.Tensor) -> tt.Tensor:
     """把块输出按逐流标量门写回 4 路残差流。
 
     Args:

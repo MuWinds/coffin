@@ -28,7 +28,7 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 from backends import caps as _caps
 from ops.gemv import GEMV, GEMVGroup
@@ -38,7 +38,7 @@ from ops.gemv import GEMV, GEMVGroup
 _CAPS = _caps()
 
 
-def _project(proj: GEMV, x: torch.Tensor) -> torch.Tensor:
+def _project(proj: GEMV, x: tt.Tensor) -> tt.Tensor:
     """对一批行施加一个投影。
 
     Args:
@@ -57,7 +57,7 @@ def _project(proj: GEMV, x: torch.Tensor) -> torch.Tensor:
     return proj.linear_m(x)
 
 
-def batch_proj(proj, x: torch.Tensor):
+def batch_proj(proj, x: tt.Tensor):
     """静态批解码各宽度用的批处理投影。
 
     Args:
@@ -118,7 +118,7 @@ def _count(kind: str) -> None:
     WIDE_STATS[kind] = WIDE_STATS.get(kind, 0) + 1
 
 
-def wide_proj(proj, x: torch.Tensor):
+def wide_proj(proj, x: tt.Tensor):
     """任意 M（``B*c``）下的批处理投影，供一次前向校验使用。
 
     这里对每个 M 都去问后端的 ``linear_m``，而不是只问旧版逐 M 内核实例化过的那些

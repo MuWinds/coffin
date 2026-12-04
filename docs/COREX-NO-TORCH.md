@@ -751,4 +751,104 @@ q55 是 int8 融合 GEMM 的复验（4B/occamy 8 与 16 token 文本仍与基线
 
 模块本身的速查（文件职责、`XT_*` 环境变量、内核缓存、常用工具）在 `docs/XT.md`。
 
+## 10. 2026-12-05：链路里最后一个 `import torch` 也拿掉了
+
+§9 之后，`cxrt.tt` + `xt` 已经能端到端跑 4B，但**引擎代码本身还在 import torch**：
+静态清点是 33 个链路模块、63 条 import 行、3263 处 `torch.` 引用。那个形态靠
+`cxrt.install` 在进程最前面把 `sys.modules['torch']` 换成壳——壳底下 `import torch`
+仍然是「链路的主语」，只是被改名了。这一轮把它换掉：链路不再 import 任何叫 torch 的
+东西，而是 import 一个自己挑张量库的入口。
+
+### 10.1 一个入口：`backends/framework.py`
+
+```python
+from backends import framework as tt      # 链路里唯一的张量库来源
+```
+
+`framework` 在 import 时打一次分叉，之后不变（与 backend 选择同口径：进程内不热切换）：
+
+- `COFFIN_NO_TORCH=1`，或 `sys.modules['torch']` 已经是 `cxrt.torchshim` → `cxrt.tt`；
+- 否则 → 真 torch（厂商 ABI 内核收的就是它的 `data_ptr`，这条是最快路径）。
+
+它导出的东西分三类：模块手柄 `LIB`（真 torch 或 `cxrt.tt`）、`nn`/`F`/`dist`（真 torch
+时取 torch 自己的，壳时取 `cxrt.ttnn`/`cxrt.dist`）、以及 `float`/`long`/`half` 这些
+短 dtype 名；其余名字经模块 `__getattr__` 顺延给 `LIB`。**手柄不能叫 `tensor`**：链路里
+`tt.tensor(...)` 是建张量函数，模块级同名属性会把函数盖成一个模块——第一次上卡就死在
+`TypeError: 'module' object is not callable`。
+
+`cxrt/dist.py`（新）是 `torch.distributed` 的单进程等价件：`is_initialized` False、
+`get_world_size` 1、`barrier`/`all_reduce`/`broadcast` 空操作、`all_gather` 只接受
+1 个槽、`new_group` 返回 `None`、`send`/`recv` 明确报错。链路里 `torch.distributed`
+的用法只有「问世界大小、在 TP 组里 collect」这几种，所以这份桩足够。
+
+### 10.2 机械改写 54 个文件
+
+`.tmp_stage/rebind.py` 在 tokenize 层做替换（不碰字符串与注释）：
+`import torch` → `from backends import framework as tt`，
+`import torch.distributed as dist` / `import torch.nn.functional as F` /
+`from torch import nn` 各自补上对应别名，其余 `torch` 标识符 → `tt`。覆盖
+`engine_api`、`engine/*`、`serving/*`、`ops/*`、`cache/*`、`utils/mm_input`、
+`models/qwen35/*`（15 个）、`models/qwen4exp/*`（19 个）、`backends/corex/*`、
+`backends/reference`。改写前 3263 处 `torch.` 引用，改写后链路 0 处。
+
+### 10.3 三处必须一起改的结构点
+
+- **`backends/__init__.py` 的 `ops`/`device` 改成惰性**。它原本在 import 期就
+  `backend().ops()`，于是任何一句 `from backends import protocol` 都会触发后端选择，
+  进而 `import backends.hip`，而它第一行就是 `import torch`——「进程里没有 torch」
+  在 import 的第二步就破了。现在只在真正读这两个名字时选一次，结果缓存进模块全局。
+  名字拼错仍在 import 期报错（只读一个字符串，不 import 任何后端）。
+- **`registry._TORCH_ONLY`**：`hip` 声明自己是「硬 import torch」的后端。去 torch 的
+  进程里它连 import 都不做，候选里记成 `import 失败：requires real torch`；显式
+  `COFFIN_BACKEND=hip` 则抛 `RuntimeError`。`Candidate` 因此多一个 `error` 槽、
+  `backend` 允许为 `None`，`select()` 跳过这类候选。
+- **`reference` 的惰性不能写成 `from backends import reference`**。`from ... import`
+  会走 `_handle_fromlist` → `getattr(包, "reference")` → 本包的 `__getattr__`；而包名
+  已经在 `sys.modules` 里，`import_module` 不会再给父包挂属性，于是同一个
+  `__getattr__` 无限重入（`RecursionError`）。正确写法是先
+  `importlib.import_module` 再 `globals()["reference"] = module`。
+
+### 10.4 验收：`tools/audit_no_torch.py` 换成硬门
+
+旧版 `--runtime` 是「先装壳、再 import 壳、断言 torch 是壳」——它验的是替换品，不是
+「没有 torch」。新版在干净子进程里 `COFFIN_NO_TORCH=1`、**不装壳**，直接 import
+链路全部模块（`models.qwen35`、`models.qwen4exp`、`quantized_load`、`engine_api`、
+`backends.corex`、`ops`、`cache`、`utils.mm_input`、`cxrt.tt`、`cxrt.dist`），然后断言：
+
+```
+torch_in_modules: False
+numpy_in_modules: False
+backend: reference
+tensor_mod: cxrt.tt
+framework: cxrt.tt
+```
+
+静态清点同时分组：链路 0 个模块 `import torch`，唯一例外是 `backends/framework.py`
+（它那 2 行只在「本进程决定用真 torch」时执行），`hip/*` 是另一块卡、保留。
+
+### 10.5 卡上实况（q65 / q67 / q73，gpu-node-06）
+
+| 口径 | 结果 |
+| --- | --- |
+| 审计（无 torch 子进程） | `RESULT OK`，进程里没有 torch、没有 numpy |
+| 4B，`COFFIN_NO_TORCH=1` + `tools/numpy_ban.py` | `' Paris.\nA. True\nB'`，ids `[11751, 13, 198, 32, 13, 2912, 198, 33]`，prefill 10.5 s / decode 8.3 s（host `xt`） |
+| 4B，真 torch + `COFFIN_BACKEND=corex`（回归） | 同一段文本、同一串 ids，decode 62.4 tok/s |
+| pytest A/B（HEAD `e05d694` vs 工作树） | 39 failed / 390 passed 两边**完全一致**，0 新增、0 修复 |
+
+### 10.6 还剩什么
+
+- **numpy 只留在懒桥与 dev-only 模块里**：`Tensor.numpy()`、`from_numpy`、
+  `Array.to_numpy`、`dtypes.numpy`、`memory.Pinned.view` 都是「调用方本来就在用 numpy」
+  的出口，函数体内的 `import numpy` 不会在运行时被触发；`cxrt/{mock,selftest,refs,diag_norm}.py`
+  是 oracle，共 263 处，不在运行路径上。**`utils/mm_input.py` 的图文位置编码是唯一仍在
+  运行路径上的 numpy 调用点**（只走图片请求，文本链路不经过），下一步应改成用 `tt` 直接
+  造 `[3, L]` 的 int64 位置。
+- **corex 在无 torch 模式下永远选不到**：`probe()` 走 `tt.cuda.is_available()`，而
+  `cxrt.tt` 没有设备概念，恒 False；`cxrt/dev.py` 的设备存储已经就绪，但 `xt/kernel.py`
+  的 10 个算子入口还没做设备桥接。这是「GPU 上无 torch 真推理」的下一段，见 §7.4 的
+  层③。
+- occamy（qwen4exp）这一轮只做到「import 干净」，没有上卡跑文本：35B MoE 走 host
+  `xt` 的 decode 是分钟级，要跑得先有设备算子面。
+
+
 

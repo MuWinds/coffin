@@ -26,7 +26,7 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 from backends import device as _device
 from models.qwen4exp.checkpoint import StreamingSource
@@ -230,7 +230,7 @@ class Qwen4Engine:
         self._ple_tables = ple_tables
         self.load_report: dict | None = None
 
-        if isinstance(model_dir_or_model, torch.nn.Module):
+        if isinstance(model_dir_or_model, tt.nn.Module):
             # 注入路径：模型归调用方，设备与 train/eval 状态都由它定，这里不改。
             self.model = model_dir_or_model
         else:
@@ -250,7 +250,7 @@ class Qwen4Engine:
         self._capacity = 1
         self._row_tokens: list[int] = []
         self._row_pos: list[int] = []
-        self.pos = torch.zeros(1, dtype=torch.long, device=device)
+        self.pos = tt.zeros(1, dtype=tt.long, device=device)
         self.pos1 = self.pos[:1]
 
     def _build_from_checkpoint(self, model_dir, weights: dict | None, quant: bool,
@@ -322,8 +322,8 @@ class Qwen4Engine:
         self._pos = int(self.pos1)
         return self._pos
 
-    def _forward(self, ids: torch.Tensor, past: int,
-                 keep_all: bool = True) -> tuple[torch.Tensor, ModelStates]:
+    def _forward(self, ids: tt.Tensor, past: int,
+                 keep_all: bool = True) -> tuple[tt.Tensor, ModelStates]:
         """在 ``past`` 之后跑这段 token，返回 logits 与更新后的状态。
 
         掩码与位置都在这里现造：QSA 要的是 4 维 bool 因果掩码，GDN/PLE 要的是
@@ -348,17 +348,17 @@ class Qwen4Engine:
         n = int(ids.shape[1])
         device = ids.device
         mask = causal_mask(1, n, past).to(device)
-        conv_mask = torch.ones(1, n, dtype=torch.bool, device=device)
-        positions = torch.arange(past, past + n, dtype=torch.long,
+        conv_mask = tt.ones(1, n, dtype=tt.bool, device=device)
+        positions = tt.arange(past, past + n, dtype=tt.long,
                                  device=device).view(1, 1, -1).expand(3, 1, -1)
         return self._live()(input_ids=ids, attention_mask=mask,
                             conv_mask=conv_mask, position_ids=positions,
                             states=self._states, ple_tables=self._ple_tables,
                             logits_to_keep=0 if keep_all else 1)
 
-    @torch.no_grad()
+    @tt.no_grad()
     def prefill(self, tokens: list[int], chunk: int = 2048, spec_row: int | None = None,
-                mm=None) -> torch.Tensor:
+                mm=None) -> tt.Tensor:
         """处理一段 prompt，返回最后一个位置的 logits。
 
         分块推进：每块一次前向，状态在块之间接着走，所以分块预填充分块与一次跑完
@@ -400,15 +400,15 @@ class Qwen4Engine:
         logits = None
         for c0 in range(0, n, step):
             c1 = min(c0 + step, n)
-            ids = torch.tensor([tokens[c0:c1]], dtype=torch.long,
+            ids = tt.tensor([tokens[c0:c1]], dtype=tt.long,
                                device=self.pos1.device)
             logits, self._states = self._forward(ids, self._pos, keep_all=(c1 == n))
             self._pos += c1 - c0
         self.pos1.fill_(self._pos)
         return logits[0, -1]
 
-    @torch.no_grad()
-    def logits(self, token: int) -> torch.Tensor:
+    @tt.no_grad()
+    def logits(self, token: int) -> tt.Tensor:
         """让一个 token 走一遍 eager 前向，返回它的 logits。
 
         这是 ``CausalLM.forward`` 在 ``past=pos1`` 上的单 token 形式，也是
@@ -427,13 +427,13 @@ class Qwen4Engine:
         pos = self._sync_pos()
         if pos >= self.max_seq:
             raise ValueError(f"位置 {pos} 已经到 max_seq={self.max_seq} 之外")
-        ids = torch.tensor([[int(token)]], dtype=torch.long, device=self.pos1.device)
+        ids = tt.tensor([[int(token)]], dtype=tt.long, device=self.pos1.device)
         out, self._states = self._forward(ids, pos)
         self._pos = pos + 1
         self.pos1.fill_(self._pos)
         return out[0, -1]
 
-    def decode_step(self, token: int) -> torch.Tensor:
+    def decode_step(self, token: int) -> tt.Tensor:
         """推进一个 token。
 
         ``engine_api`` 里这个入口是「重放 capture 好的解码图」。本平台不用设备图，
@@ -520,8 +520,8 @@ class Qwen4Engine:
         # BFloat16"（job q4b48b）。激活的 dtype 就是权重的主体 dtype，所以优先 bf16。
         floats = [param.dtype for param in self._live().model.parameters()
                   if param.is_floating_point()]
-        dtype = torch.bfloat16 if torch.bfloat16 in floats else (
-            floats[0] if floats else torch.bfloat16)
+        dtype = tt.bfloat16 if tt.bfloat16 in floats else (
+            floats[0] if floats else tt.bfloat16)
         # 状态一上来就是 capacity 行：第一次前向会把批维定成输入的行数，之后再
         # 想换行数就得整份重建（KV 池的容量按行分配，改行数是另一笔承诺）。
         self._states = paged_layer_states(config, capacity, self._paged.max_seq,
@@ -596,7 +596,7 @@ class Qwen4Engine:
             self._row_tokens[row] = int(token)
             self._row_pos[row] = int(pos)
 
-    def decode_batch_eager(self, rows: int, bucket: int, pad_rows=()) -> torch.Tensor:
+    def decode_batch_eager(self, rows: int, bucket: int, pad_rows=()) -> tt.Tensor:
         """跑一趟多行 eager 解码前向，返回 ``[bucket, vocab]`` 的 logits。
 
         空行（``pad_rows``）照样参与前向：行是状态张量的一维切片，跳过它们就得
@@ -624,7 +624,7 @@ class Qwen4Engine:
         # 按**容量**跑而不是按桶宽跑：状态一次开成 capacity 行，缩到 bucket 行就得
         # 把状态重排成一次新分配。多出来的行（含预填充暂存行）各自写自己那一行，
         # 谁也不读；共用游标因此仍然只前进一步。
-        ids = torch.tensor([[tok] for tok in self._row_tokens], dtype=torch.long,
+        ids = tt.tensor([[tok] for tok in self._row_tokens], dtype=tt.long,
                            device=self.pos1.device)
         # 静态批：各行的位置必须相同，否则共用游标的池会把它们写到彼此的位置上。
         past = int(self._row_pos[0])
@@ -634,7 +634,7 @@ class Qwen4Engine:
         self.pos1.fill_(self._pos)
         return logits[:int(bucket), -1]
 
-    def _forward_batch(self, ids: torch.Tensor, past: int):
+    def _forward_batch(self, ids: tt.Tensor, past: int):
         """跑一段 ``[B, n]`` 的多行前向。
 
         Args:
@@ -647,8 +647,8 @@ class Qwen4Engine:
         batch, seq = int(ids.shape[0]), int(ids.shape[1])
         device = ids.device
         mask = causal_mask(batch, seq, past).to(device)
-        conv_mask = torch.ones(batch, seq, dtype=torch.bool, device=device)
-        positions = torch.arange(past, past + seq, dtype=torch.long,
+        conv_mask = tt.ones(batch, seq, dtype=tt.bool, device=device)
+        positions = tt.arange(past, past + seq, dtype=tt.long,
                                  device=device).view(1, 1, -1).expand(3, batch, -1)
         return self._live()(input_ids=ids, attention_mask=mask,
                             conv_mask=conv_mask, position_ids=positions,
@@ -671,7 +671,7 @@ class Qwen4Engine:
             "capture_batch() 是批解码的图捕获入口；本平台禁止设备图，"
             "本引擎也只有一行，先做 enable_batching（M3 之后）。")
 
-    def decode_batch(self, rows: int, bucket: int, pad_rows=()) -> torch.Tensor:
+    def decode_batch(self, rows: int, bucket: int, pad_rows=()) -> tt.Tensor:
         """重放某张批解码桶图；本 lane 没有图也没有多行。
 
         Args:
@@ -716,10 +716,10 @@ class Qwen4Engine:
             raise ValueError(
                 f"静态批要求等长 prompt，收到 {sorted(lengths)}；变长批要逐行块表")
         n = lengths.pop()
-        ids = torch.zeros(self._capacity, n, dtype=torch.long,
+        ids = tt.zeros(self._capacity, n, dtype=tt.long,
                           device=self.pos1.device)
         for index, seq in enumerate(seqs):
-            ids[index] = torch.tensor(seq.token_ids, dtype=torch.long,
+            ids[index] = tt.tensor(seq.token_ids, dtype=tt.long,
                                       device=self.pos1.device)
         logits, self._states = self._forward_batch(ids, past=0)
         self._row_pos = [n] * self._capacity
@@ -929,7 +929,7 @@ class Qwen4Engine:
             "qwen4exp 的投机验证需要 MTP 头 + 一张捕获好的验证图；本平台不用设备图，"
             "所以这条入口不可用（见 Q4EXP-SERVING-PLAN：M1 只要求单序列）。")
 
-    def spec_step(self, logits_prev: torch.Tensor, K: int):
+    def spec_step(self, logits_prev: tt.Tensor, K: int):
         """单流投机步；本族这条路上没有 MTP 头。
 
         Args:

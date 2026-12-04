@@ -31,7 +31,7 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 from backends import caps as _caps
 
@@ -41,7 +41,7 @@ _CAPS = _caps()
 
 #: 本后端设备命名空间对应的运行时模块——``torch.<device>``，在 DCU 和 CoreX 上
 #: 都解析到 CUDA 兼容运行时。只解析一次，因为解码路径上要读它。
-_RT = getattr(torch, _CAPS.device)
+_RT = getattr(tt, _CAPS.device)
 
 
 def enabled() -> bool:

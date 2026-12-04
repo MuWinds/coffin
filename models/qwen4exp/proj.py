@@ -40,8 +40,8 @@ from __future__ import annotations
 import os
 import weakref
 
-import torch
-from torch import nn
+from backends import framework as tt
+nn = tt.nn
 
 from backends import caps as _caps
 from backends import ops as bops
@@ -59,7 +59,7 @@ _ACT_DTYPE = _caps().act_dtype
 _SMALL_ROWS = 8
 
 
-def dispatch_linear(w, x: torch.Tensor, n: int | None = None) -> torch.Tensor:
+def dispatch_linear(w, x: tt.Tensor, n: int | None = None) -> tt.Tensor:
     """把一次 ``[..., K] -> [..., N]`` 投影按行数派给后端的三个语义入口。
 
     单独成一个函数，是因为 :class:`Proj` 之外还有一处必须走同一条路：MoE 的路由
@@ -154,8 +154,8 @@ def cat_output(boxes: list) -> QWeight:
             raise ValueError(
                 f"cannot concatenate {box.n}x{box.k} onto {first.n}x{first.k}: "
                 f"K and device must match")
-    return QWeight(torch.cat([box.wq for box in boxes], dim=0).contiguous(),
-                   torch.cat([box.scale for box in boxes], dim=0).contiguous())
+    return QWeight(tt.cat([box.wq for box in boxes], dim=0).contiguous(),
+                   tt.cat([box.scale for box in boxes], dim=0).contiguous())
 
 
 class _FusedGroup:
@@ -299,7 +299,7 @@ class _FusedGroup:
         self.boxes = []
         self.mailbox = None
 
-    def _mailbox_hit(self, x: torch.Tensor):
+    def _mailbox_hit(self, x: tt.Tensor):
         """取出本次求值已经算好的整条输出；没有就返回 ``None``。
 
         Args:
@@ -329,7 +329,7 @@ class _FusedGroup:
         # 张量复用，于是「同一个 data_ptr」等价于「同一份数据」。
         return merged_out
 
-    def _store(self, x: torch.Tensor, out: torch.Tensor) -> None:
+    def _store(self, x: tt.Tensor, out: tt.Tensor) -> None:
         """记住本次求值的合并输出，供同组其余成员按序取用。
 
         Args:
@@ -338,8 +338,8 @@ class _FusedGroup:
         """
         self.mailbox = (_SERIAL, x.data_ptr(), tuple(x.shape), x.dtype, x, out, 1)
 
-    def _piece(self, out: torch.Tensor, slot: int, lead: tuple[int, ...]
-               ) -> torch.Tensor:
+    def _piece(self, out: tt.Tensor, slot: int, lead: tuple[int, ...]
+               ) -> tt.Tensor:
         """从合并输出里切出一个成员的列段，并恢复它的前导形状。
 
         Args:
@@ -355,7 +355,7 @@ class _FusedGroup:
         offset, width = self.offsets[slot]
         return out[:, offset:offset + width].reshape(*lead, width)
 
-    def try_forward(self, proj: "Proj", x: torch.Tensor):
+    def try_forward(self, proj: "Proj", x: tt.Tensor):
         """尝试走融合路径，返回 ``None`` 表示调用方应当照旧自己算。
 
         Args:
@@ -586,7 +586,7 @@ class Proj(nn.Linear):
                 "matrix, so a bias parameter would stay on the meta device")
         if quantized:
             # 占位参数只活这一次构造：建在 meta 上，省下一次「马上要丢的 [N, K] 分配」。
-            with torch.device("meta"):
+            with tt.device("meta"):
                 super().__init__(in_features, out_features, bias=bias)
             self._quantized: QWeight | None = None
             self.release_placeholder()
@@ -659,7 +659,7 @@ class Proj(nn.Linear):
         if getattr(self, "weight", None) is not None:
             self.release_placeholder()
 
-    def set_bf16(self, weight: torch.Tensor) -> None:
+    def set_bf16(self, weight: tt.Tensor) -> None:
         """把一份普通 bf16 权重装回已经释放过占位的投影。
 
         量化产物并不覆盖每一个投影：真机 artifact（作业 4492）的 526 条 ``q4`` 只命中
@@ -697,7 +697,7 @@ class Proj(nn.Linear):
         # 权重来源从「量化供货」改回「自己持有」：计划核对与下一次装载都按这个标志走。
         self.owns_quantized_weight = False
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: tt.Tensor) -> tt.Tensor:
         """投影，最后一维 ``K`` -> ``N``，前导维任意。
 
         前导维先摊平再还原，是因为后端的三个入口都只认 ``[K]`` / ``[M, K]``，而
@@ -781,7 +781,7 @@ class QuantizedEmbedding(nn.Embedding):
             raise ValueError(
                 f"embedding sizes must be positive, got {num_embeddings}x{embedding_dim}.")
         if quantized:
-            with torch.device("meta"):
+            with tt.device("meta"):
                 super().__init__(num_embeddings, embedding_dim, padding_idx)
             self._quantized: QWeight | None = None
             self.release_placeholder()
@@ -817,7 +817,7 @@ class QuantizedEmbedding(nn.Embedding):
         if getattr(self, "weight", None) is not None:
             self.release_placeholder()
 
-    def set_bf16(self, weight: torch.Tensor) -> None:
+    def set_bf16(self, weight: tt.Tensor) -> None:
         """把一份普通 bf16 嵌入表装回已经释放过占位的模块。
 
         存在的理由与 :meth:`Proj.set_bf16` 相同：量化产物不保证覆盖每一个嵌入表，
@@ -841,7 +841,7 @@ class QuantizedEmbedding(nn.Embedding):
         self.weight = nn.Parameter(weight.detach(), requires_grad=False)
         self.owns_quantized_weight = False
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
+    def forward(self, input: tt.Tensor) -> tt.Tensor:
         """按 token id 取行，``[...] -> [..., embedding_dim]``。
 
         Args:

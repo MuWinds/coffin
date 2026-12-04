@@ -34,8 +34,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-import torch
-from torch import nn
+from backends import framework as tt
+nn = tt.nn
 
 from models.qwen4exp.config import (
     INDEXED_ATTENTION,
@@ -114,23 +114,23 @@ class DecoderLayer(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
 
-    def forward(self, hidden_states: torch.Tensor,
-                position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-                attention_mask: torch.Tensor | None = None,
-                conv_mask: torch.Tensor | None = None,
-                ple_input_ids: torch.Tensor | None = None,
+    def forward(self, hidden_states: tt.Tensor,
+                position_embeddings: tuple[tt.Tensor, tt.Tensor] | None = None,
+                attention_mask: tt.Tensor | None = None,
+                conv_mask: tt.Tensor | None = None,
+                ple_input_ids: tt.Tensor | None = None,
                 attention_cache: AttentionCache | None = None,
-                conv_state: torch.Tensor | None = None,
-                recurrent_state: torch.Tensor | None = None,
-                ple_context: torch.Tensor | None = None,
-                ple_conv_state: torch.Tensor | None = None,
-                ple_table: torch.Tensor | None = None,
+                conv_state: tt.Tensor | None = None,
+                recurrent_state: tt.Tensor | None = None,
+                ple_context: tt.Tensor | None = None,
+                ple_conv_state: tt.Tensor | None = None,
+                ple_table: tt.Tensor | None = None,
                 combine: callable | None = None,
-                prev_block_output: torch.Tensor | None = None,
+                prev_block_output: tt.Tensor | None = None,
                 return_block: bool = False,
                 index_plan=None,
                 index_out: list | None = None,
-                ) -> tuple[torch.Tensor, dict] | tuple[torch.Tensor, dict, dict]:
+                ) -> tuple[tt.Tensor, dict] | tuple[tt.Tensor, dict, dict]:
         """跑一层。
 
         Args:

@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import os
 
-import torch
+from backends import framework as tt
 
 import backends
 
@@ -126,14 +126,14 @@ class PagedKVCache:
         else:
             shape = (n_layers, self.num_slots, nkv, hd)
             scale_shape = (n_layers, self.num_slots, nkv)
-        self.k = torch.zeros(shape, dtype=torch.int8, device=device)
-        self.v = torch.zeros(shape, dtype=torch.int8, device=device)
-        self.kscale = torch.zeros(scale_shape, dtype=torch.float32, device=device)
-        self.vscale = torch.zeros(scale_shape, dtype=torch.float32, device=device)
+        self.k = tt.zeros(shape, dtype=tt.int8, device=device)
+        self.v = tt.zeros(shape, dtype=tt.int8, device=device)
+        self.kscale = tt.zeros(scale_shape, dtype=tt.float32, device=device)
+        self.vscale = tt.zeros(scale_shape, dtype=tt.float32, device=device)
 
         #: 位置 -> 池槽位，每个批行一行（常驻设备）。第 0 行是单流那份表，
         #: 第 1 行起是批解码的行。
-        self.pos2slot = torch.zeros(rows, max_seq, dtype=torch.int64, device=device)
+        self.pos2slot = tt.zeros(rows, max_seq, dtype=tt.int64, device=device)
 
         self.free: list[int] = list(range(num_blocks - 1, -1, -1))
         self.refcount: list[int] = [0] * num_blocks
@@ -273,7 +273,7 @@ class PagedKVCache:
         rows = max(int(rows), 1)
         if rows == self.rows:
             return
-        new = torch.zeros(rows, self.max_seq, dtype=torch.int64,
+        new = tt.zeros(rows, self.max_seq, dtype=tt.int64,
                           device=self.pos2slot.device)
         keep = min(rows, self.rows)
         new[:keep].copy_(self.pos2slot[:keep])
@@ -292,7 +292,7 @@ class PagedKVCache:
         lo, hi = start, min(start + self.bs, self.max_seq)
         if hi <= lo:
             return
-        self.pos2slot[row, lo:hi] = block * self.bs + torch.arange(
+        self.pos2slot[row, lo:hi] = block * self.bs + tt.arange(
             hi - lo, device=self.pos2slot.device)
 
     def assign_table(self, blocks: list[int], start: int = 0, row: int = 0) -> None:
@@ -311,7 +311,7 @@ class PagedKVCache:
             self.assign(b, start + i * self.bs, row)
 
     @staticmethod
-    def _quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _quant(x: tt.Tensor) -> tuple[tt.Tensor, tt.Tensor]:
         """把 ``[..., hd]`` 按行量化成 int8，每行一个 scale。
 
         Args:
@@ -324,11 +324,11 @@ class PagedKVCache:
         """
         xf = x.float()
         s = xf.abs().amax(-1).clamp_min(1e-5) / 127.0
-        q = (xf / s.unsqueeze(-1)).round().clamp_(-127, 127).to(torch.int8)
+        q = (xf / s.unsqueeze(-1)).round().clamp_(-127, 127).to(tt.int8)
         return q, s
 
-    def write_slot(self, layer: int, slot: torch.Tensor, k: torch.Tensor,
-                   sk: torch.Tensor, v: torch.Tensor, sv: torch.Tensor) -> None:
+    def write_slot(self, layer: int, slot: tt.Tensor, k: tt.Tensor,
+                   sk: tt.Tensor, v: tt.Tensor, sv: tt.Tensor) -> None:
         """把某一层的一个 token 写到 ``slot``（已经是量化好的 int8）。
 
         Args:
@@ -348,7 +348,7 @@ class PagedKVCache:
                 and store(k, v, sk, sv, slot, self.k, self.v, self.kscale, self.vscale,
                           layer, self.head_major)):
             return
-        li = torch.full_like(slot, layer)
+        li = tt.full_like(slot, layer)
         if self.head_major:
             self.k[li, :, slot] = k
             self.v[li, :, slot] = v
@@ -360,8 +360,8 @@ class PagedKVCache:
         self.kscale.index_put_((li, slot), sk.unsqueeze(0))
         self.vscale.index_put_((li, slot), sv.unsqueeze(0))
 
-    def write_range(self, layer: int, slots: torch.Tensor, k: torch.Tensor,
-                    sk: torch.Tensor, v: torch.Tensor, sv: torch.Tensor) -> None:
+    def write_range(self, layer: int, slots: tt.Tensor, k: tt.Tensor,
+                    sk: tt.Tensor, v: tt.Tensor, sv: tt.Tensor) -> None:
         """把某一层的 ``T`` 个 token 写到 ``slots``（``[T]``）。
 
         Args:
@@ -378,7 +378,7 @@ class PagedKVCache:
                 and store(k, v, sk, sv, slots, self.k, self.v, self.kscale, self.vscale,
                           layer, self.head_major)):
             return
-        li = torch.full_like(slots, layer)
+        li = tt.full_like(slots, layer)
         if self.head_major:
             self.k[li, :, slots] = k
             self.v[li, :, slots] = v
@@ -390,8 +390,8 @@ class PagedKVCache:
         self.kscale.index_put_((li, slots), sk)
         self.vscale.index_put_((li, slots), sv)
 
-    def write_rows(self, layer: int, slots: torch.Tensor, k: torch.Tensor,
-                   sk: torch.Tensor, v: torch.Tensor, sv: torch.Tensor) -> None:
+    def write_rows(self, layer: int, slots: tt.Tensor, k: tt.Tensor,
+                   sk: tt.Tensor, v: tt.Tensor, sv: tt.Tensor) -> None:
         """把某一层的一个 token 按 ``B`` 行各写到各自的 ``slots``（``[B]``）。
 
         :meth:`write_slot` 的批处理版本：``k``/``v`` 是 ``[B, nkv, hd]`` 的
@@ -411,7 +411,7 @@ class PagedKVCache:
                 and store(k, v, sk, sv, slots, self.k, self.v, self.kscale, self.vscale,
                           layer, self.head_major)):
             return
-        li = torch.full_like(slots, layer)
+        li = tt.full_like(slots, layer)
         if self.head_major:
             self.k[li, :, slots] = k
             self.v[li, :, slots] = v
@@ -423,7 +423,7 @@ class PagedKVCache:
         self.kscale.index_put_((li, slots), sk)
         self.vscale.index_put_((li, slots), sv)
 
-    def slots_for(self, positions: torch.Tensor, row: int = 0) -> torch.Tensor:
+    def slots_for(self, positions: tt.Tensor, row: int = 0) -> tt.Tensor:
         """给定位置在第 ``row`` 行槽位表里当前映射到的池槽位。
 
         Args:
@@ -436,8 +436,8 @@ class PagedKVCache:
         """
         return self.pos2slot[row].index_select(0, positions)
 
-    def gather(self, layer: int, n_tokens: int, row: int = 0) -> tuple[torch.Tensor, torch.Tensor,
-                                                                      torch.Tensor, torch.Tensor]:
+    def gather(self, layer: int, n_tokens: int, row: int = 0) -> tuple[tt.Tensor, tt.Tensor,
+                                                                      tt.Tensor, tt.Tensor]:
         """当前序列前 ``n_tokens`` 个位置的稠密 K/V。
 
         返回形状是 ``[nkv, S, hd]``（scale 是 ``[nkv, S]``），与稠密缓存的

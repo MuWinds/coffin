@@ -1,4 +1,4 @@
-"""验收「推理链路里没有真 torch」：静态清点 + 运行时身份断言。
+"""验收「推理链路里没有真 torch，也没有 numpy」：静态清点 + 运行时身份断言。
 
 Module: ``coffin/tools``。只 import 标准库，自己**不 import torch**——它是那条线本身
 的守卫，不该依赖被守卫的东西。
@@ -6,11 +6,11 @@ Module: ``coffin/tools``。只 import 标准库，自己**不 import torch**—�
 两件事分开做：
 
 * ``--static``（默认含）：把引擎里所有 ``import torch`` / ``torch.*`` 的模块清点出来，
-  按「corex 推理链路 / 其它」分组打印。这一步只报告，因为「代码里怎么拼」和「进程里
-  有没有真 torch」不是一回事。
-* ``--runtime``：在一个**干净的子进程**里先 ``cxrt.install.install()``，再挨个 import
-  推理链路上的模块，然后断言三件事：``sys.modules['torch']`` 就是 :mod:`cxrt.torchshim`、
-  它的 ``__file__`` 在 ``cxrt/`` 下、``torch.Tensor`` 是 :class:`cxrt.tt.Tensor`。
+  按「corex 推理链路 / 其它」分组打印。链路里唯一允许出现 ``import torch`` 的文件是
+  :mod:`backends.framework`——它是「本进程用哪套张量」的唯一入口，在去 torch 的模式下
+  那一行根本不会执行。
+* ``--runtime``：在一个**干净的子进程**里直接 import 推理链路的所有模块（不装任何
+  壳），然后断言 ``'torch' not in sys.modules`` 与 ``'numpy' not in sys.modules``。
   任一不成立就退出码 1——这是硬门。
 
 用法::
@@ -35,48 +35,59 @@ ROOT = Path(__file__).resolve().parents[1]
 #: 推理链路（corex 那张卡上真正会跑的）模块/包。清点时它们归一组，其余归另一组。
 _CHAIN = (
     "run_chat.py", "engine_api.py", "quantized_load.py", "int8_weights.py",
-    "cxrt", "ops", "models/qwen35", "backends/corex", "backends/protocol.py",
-    "serving", "engine",
+    "cxrt", "ops", "models/qwen35", "models/qwen4exp", "backends/corex",
+    "backends/protocol.py", "backends/registry.py", "backends/framework.py",
+    "serving", "engine", "cache", "utils/mm_input.py",
 )
 
-#: 运行时断言里默认要 import 的模块：模型的表层、量化加载器、corex 后端本身。
-_DEFAULT_IMPORTS = ("models.qwen35", "quantized_load", "engine_api", "backends.corex",
-                    "ops", "cxrt.tt")
+#: 链路里**允许**出现 ``import torch`` 的文件：张量族入口本身。它那几行只在
+#: 「本进程决定用真 torch」时执行，去 torch 模式下走进 ``cxrt.tt`` 分支。
+_ALLOWED = ("backends/framework.py",)
 
-#: 子进程脚本：先装壳，再 import，再断言。故意写成字符串——它必须在没有任何别的
-#: ``import torch`` 发生过的新进程里执行。
+#: 运行时断言里默认要 import 的模块：模型的表层、量化加载器、corex 后端本身、两条
+#: 模型的实现（4B 的 qwen35 与 occamy 的 qwen4exp）以及它们共用的旁路。
+_DEFAULT_IMPORTS = ("models.qwen35", "models.qwen4exp", "quantized_load", "engine_api",
+                    "backends.corex", "backends.framework", "ops", "cache", "utils.mm_input",
+                    "cxrt.tt", "cxrt.dist")
+
+#: 子进程脚本：**不装壳**，直接 import，再断言进程里根本没有 torch 与 numpy。
 _CHILD = """
 import os
 import sys
 
-# 这个子进程验的是「壳 + 链路 module 能 import」，不是「这台主机有没有卡」：把
+# 这个子进程验的是「链路不靠真 torch 也能 import」，不是「这台主机有没有卡」：把
 # ``COFFIN_BACKEND`` 之类的强制选择清掉，否则 ``models.qwen35`` 会因为
 # 「corex 这张卡不可用」而拒载，看起来像 torch 的问题，其实不是。
 for _name in ("COFFIN_BACKEND", "COFFIN_PREFILL_NK", "COFFIN_LAYER_DRIVER"):
     os.environ.pop(_name, None)
 
-import cxrt.install as inst
-inst.install()
-import torch
+# 在装了 torch 的卡上也要走无 torch 那条：这是被验的口径本身。
+os.environ["COFFIN_NO_TORCH"] = "1"
+
 import importlib
 
 bad = []
-for name in {mods!r}:
+for name in __MODS__:
     try:
         importlib.import_module(name)
     except Exception as exc:
         bad.append((name, type(exc).__name__ + ": " + str(exc).replace("\\n", " ")[:200]))
 
-shim = sys.modules["torch"]
-print("verify:", inst.verify())
-print("file:", getattr(shim, "__file__", "?"))
-print("tensor:", getattr(shim, "Tensor", "?"))
-print("tensor_mod:", getattr(getattr(shim, "Tensor", None), "__module__", "?"))
-print("version:", getattr(shim, "__version__", "?"))
+import backends
+from backends import framework as tt
+
+print("torch_in_modules:", "torch" in sys.modules)
+print("numpy_in_modules:", "numpy" in sys.modules)
+print("backend:", backends.backend().name)
+print("tensor_mod:", getattr(tt.Tensor, "__module__", "?"))
+print("framework:", getattr(getattr(tt, "LIB", None), "__name__", "?"))
+print("leaks:", ",".join(sorted(n for n in sys.modules
+                                if n.split(".")[0] in ("torch", "numpy"))) or "-")
 for name, err in bad:
     print("IMPORT-FAIL", name, err)
-print("RESULT", "OK" if not bad else "FAIL")
-sys.exit(1 if bad else 0)
+print("RESULT", "OK" if not bad and "torch" not in sys.modules and "numpy" not in sys.modules
+      else "FAIL")
+sys.exit(0 if not bad and "torch" not in sys.modules and "numpy" not in sys.modules else 1)
 """
 
 
@@ -95,24 +106,28 @@ def _chain_modules() -> list[Path]:
     return sorted(out)
 
 
-def _count(imports_only: bool) -> tuple[int, int, list[tuple[str, int, int]]]:
-    """清点 ``import torch`` 与 ``torch.`` 引用。
+def _count(name: str = "torch", imports_only: bool = False) -> tuple[int, int, list[tuple[str, int, int]]]:
+    """清点某个外部依赖的 ``import`` 与属性引用。
 
     Args:
-        imports_only: 只数 import 行（``torch.`` 引用不计）。
+        name: 顶层模块名，``"torch"`` 或 ``"numpy"``。
+        imports_only: 只数 import 行（属性引用不计）。
 
     Returns:
-        ``(import 行数总计, torch. 引用总计, [(相对路径, import 行, 引用数)])``。
+        ``(import 行数总计, 属性引用总计, [(相对路径, import 行, 引用数)])``。
     """
     import re
 
+    pat_import = re.compile(rf"^\s*(import {name}\b|from {name}(\.[\w]+)* import)", re.M)
+    alts = f"({name}|np)" if name == "numpy" else f"({name})"
+    pat_ref = re.compile(rf"\b{alts}\.")
     total_import = 0
     total_ref = 0
     rows: list[tuple[str, int, int]] = []
     for p in _chain_modules():
         text = p.read_text(encoding="utf-8")
-        n_import = len(re.findall(r"^\s*(import torch|from torch(\.\w+)* import)", text, re.M))
-        n_ref = 0 if imports_only else len(re.findall(r"\btorch\.", text))
+        n_import = len(pat_import.findall(text))
+        n_ref = 0 if imports_only else len(pat_ref.findall(text))
         if n_import:
             rel = str(p.relative_to(ROOT)).replace("\\", "/")
             rows.append((rel, n_import, n_ref))
@@ -146,25 +161,38 @@ def _static() -> int:
     Returns:
         0。
     """
-    total_import, total_ref, rows = _count(imports_only=False)
-    chain = [r for r in rows if _in_chain(r[0])]
+    total_import, total_ref, rows = _count("torch", imports_only=False)
+    chain = [r for r in rows if _in_chain(r[0]) and r[0] not in _ALLOWED]
     other = [r for r in rows if not _in_chain(r[0])]
+    allowed = [r for r in rows if _in_chain(r[0]) and r[0] in _ALLOWED]
     print(f"模块里出现 `import torch`: {len(rows)} 个，import 行 {total_import} 条，"
           f"`torch.` 引用 {total_ref} 处")
     print(f"  其中 corex 推理链路 {len(chain)} 个 / 其它 {len(other)} 个\n")
     print("  [corex 链路]")
     for rel, n_import, n_ref in chain:
         print(f"    {rel:<44} import={n_import}  refs={n_ref}")
+    if allowed:
+        print("\n  [链路里唯一允许的入口]")
+        for rel, n_import, n_ref in allowed:
+            print(f"    {rel:<44} import={n_import}  refs={n_ref}")
     if other:
         print("\n  [不在链路里]")
         for rel, n_import, n_ref in other:
             print(f"    {rel:<44} import={n_import}  refs={n_ref}")
+
+    n_import, n_ref, nrows = _count("numpy", imports_only=False)
+    nchain = [r for r in nrows if _in_chain(r[0])]
+    print(f"\n链路里出现 `import numpy`: {len(nchain)} 个模块，import 行 {n_import} 条，"
+          f"`numpy.`/`np.` 引用 {n_ref} 处（链路外另有 "
+          f"{len(nrows) - len(nchain)} 个模块，不在本条口径里）")
+    for rel, c_import, c_ref in nchain:
+        print(f"    {rel:<44} import={c_import}  refs={c_ref}")
     print()
     return 0
 
 
 def _runtime(imports: tuple[str, ...]) -> int:
-    """在干净子进程里断言 torch 是壳。
+    """在干净子进程里断言进程里没有真 torch，也没有 numpy。
 
     Args:
         imports: 要在子进程里 import 的模块名。
@@ -172,28 +200,32 @@ def _runtime(imports: tuple[str, ...]) -> int:
     Returns:
         0 表示断言全过。
     """
-    code = _CHILD.format(mods=list(imports))
+    code = _CHILD.replace("__MODS__", repr(list(imports)))
     proc = subprocess.run([sys.executable, "-B", "-c", code], cwd=str(ROOT),
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     print(proc.stdout.rstrip())
     fields = {}
     for line in proc.stdout.splitlines():
         key, sep, value = line.partition(":")
-        if sep and key.strip() in {"verify", "file", "tensor", "tensor_mod", "version"}:
+        if sep and key.strip() in {"torch_in_modules", "numpy_in_modules", "backend",
+                                   "tensor_mod", "framework", "leaks"}:
             fields[key.strip()] = value.strip()
     import_fail = [ln for ln in proc.stdout.splitlines() if ln.startswith("IMPORT-FAIL")]
     ok = (proc.returncode == 0
-          and fields.get("verify") == "True"
-          and fields.get("file", "").replace("\\", "/").endswith("cxrt/torchshim.py")
+          and fields.get("torch_in_modules") == "False"
+          and fields.get("numpy_in_modules") == "False"
           and fields.get("tensor_mod") == "cxrt.tt"
           and not import_fail)
     if not ok:
         if import_fail:
-            print("FAIL: 有链路模块在壳下 import 不起来——它们仍然需要真 torch")
+            print("FAIL: 有链路模块在无 torch 的进程里 import 不起来——还有调用点依赖真 torch")
+        elif fields.get("torch_in_modules") != "False" or fields.get("numpy_in_modules") != "False":
+            print(f"FAIL: 进程里混进了 {fields.get('leaks', '?')}")
         else:
-            print("FAIL: 运行时断言不成立（真 torch 在场，或者壳没装上）")
+            print("FAIL: 运行时断言不成立（张量族不是 cxrt.tt）")
         return 1
-    print("OK: 进程里没有真 torch —— sys.modules['torch'] 是 cxrt.torchshim")
+    print(f"OK: 进程里没有 torch 也没有 numpy —— 张量族是 {fields.get('framework', '?')}，"
+          f"选中的后端是 {fields.get('backend', '?')}")
     return 0
 
 

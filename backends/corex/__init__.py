@@ -65,9 +65,8 @@ import os
 import sys
 from typing import Any
 
-import torch
+from backends import framework as tt
 
-from backends import reference
 from backends.corex import pack
 from backends.protocol import Backend, Caps, Ops, OpFn, make_device, native_ops
 from int8_weights import QWeight, QWeightMoE
@@ -162,14 +161,14 @@ def _is_corex_host() -> tuple[bool, str]:
         绝不能变成「是我的」，否则一个坏驱动会被本后端认领，然后在一次内核启动里
         失败。
     """
-    if getattr(torch.version, "hip", None) is not None:
+    if getattr(tt.version, "hip", None) is not None:
         # 这是 ROCm 构建。即便有 CoreX 卡通过它应答，能针对 HIP ISA 构建的也是 HIP
         # 后端，所以本后端让路。
         return (False, "")
     try:
-        if not torch.cuda.is_available():
+        if not tt.cuda.is_available():
             return (False, "")
-        device_name = str(torch.cuda.get_device_name(0))
+        device_name = str(tt.cuda.get_device_name(0))
     except Exception:                             # pragma: no cover - driver error
         return (False, "")
     lowered = device_name.lower()
@@ -223,7 +222,7 @@ def _arch() -> str:
     if not probe():
         return ""
     try:
-        props = torch.cuda.get_device_properties(0)
+        props = tt.cuda.get_device_properties(0)
     except Exception:                             # pragma: no cover - driver error
         return DEFAULT_ARCH
     for field in ("arch", "gcnArchName", "device_arch"):
@@ -304,7 +303,7 @@ def _kernels() -> Any:
         "collectives and mapped-memory paths still need their own ABI migration")
 
 
-def _compute_dtype(x: torch.Tensor) -> torch.Tensor:
+def _compute_dtype(x: tt.Tensor) -> tt.Tensor:
     """把激活拓宽成内核有实例化的 dtype。
 
     内核按 bf16 和 fp32 编译。别的一律拓宽到 fp32（例如调用方攥着旧张量传进来的
@@ -318,12 +317,12 @@ def _compute_dtype(x: torch.Tensor) -> torch.Tensor:
     Returns:
         ``x`` 自己是 bf16 或 fp32 时原样返回，否则返回 fp32 副本。
     """
-    if x.dtype in (torch.bfloat16, torch.float32):
+    if x.dtype in (tt.bfloat16, tt.float32):
         return x
     return x.float()
 
 
-def _restore(y: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+def _restore(y: tt.Tensor, dtype: tt.dtype) -> tt.Tensor:
     """把内核结果窄化回调用方的 dtype。
 
     Args:
@@ -502,14 +501,14 @@ def _tp4_decode_ops() -> Any:
     return _TP4_DECODE_OPS
 
 
-def _moe_at_scratch(tokens: int, k: int, device: torch.device) -> torch.Tensor:
+def _moe_at_scratch(tokens: int, k: int, device: tt.device) -> tt.Tensor:
     """取（必要时分配）分组张量核专用的 ``[k, tokens]`` int8 转置缓冲。"""
     key = (tokens, k, device)
     buf = _MOE_AT_SCRATCH.get(key)
     if buf is None:
         if len(_MOE_AT_SCRATCH) >= 8:
             _MOE_AT_SCRATCH.clear()
-        buf = torch.empty((k, tokens), dtype=torch.int8, device=device)
+        buf = tt.empty((k, tokens), dtype=tt.int8, device=device)
         _MOE_AT_SCRATCH[key] = buf
     return buf
 
@@ -617,7 +616,7 @@ def _moe_ops() -> Any:
     return _MOE_OPS
 
 
-def _ptr(t: torch.Tensor) -> int:
+def _ptr(t: tt.Tensor) -> int:
     """取设备地址。
 
     热路径上用这个而不是 ``Array.borrow``：一次借用要问形状、步长、dtype 码、存储
@@ -639,7 +638,7 @@ def _ptr(t: torch.Tensor) -> int:
 _DCODE_MAP: dict[Any, int] = {}
 
 
-def _dcode(t: torch.Tensor) -> int:
+def _dcode(t: tt.Tensor) -> int:
     """取 dtype 的内核整数码。
 
     Args:
@@ -659,7 +658,7 @@ def _dcode(t: torch.Tensor) -> int:
     return code
 
 
-def _norm_out(shape: tuple[int, ...], like: torch.Tensor) -> torch.Tensor:
+def _norm_out(shape: tuple[int, ...], like: tt.Tensor) -> tt.Tensor:
     """按``like`` 的 dtype/设备分配一块稠密目的地。
 
     ``norm_abi`` 的契约是「目的地归调用方」：捕获/重放的路径要求地址稳定，所以这一
@@ -672,10 +671,10 @@ def _norm_out(shape: tuple[int, ...], like: torch.Tensor) -> torch.Tensor:
     Returns:
         新张量，内容是未初始化的。
     """
-    return torch.empty(shape, dtype=like.dtype, device=like.device)
+    return tt.empty(shape, dtype=like.dtype, device=like.device)
 
 
-def _gemv_nk(nkw: torch.Tensor, ws: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+def _gemv_nk(nkw: tt.Tensor, ws: tt.Tensor, act: tt.Tensor) -> tt.Tensor:
     """nk 原生的 int8 解码投影，直调 ABI shim，不经过 torch 扩展与多层包装校验。
 
     收的是**裸缓冲**而不是 ``QWeight``：``QWeight.wq`` 就是 ``[N, K]`` 的那一份，
@@ -701,7 +700,7 @@ def _gemv_nk(nkw: torch.Tensor, ws: torch.Tensor, act: torch.Tensor) -> torch.Te
     w_ptr = nkw.data_ptr()
     s_ptr = ws.data_ptr()
     if act.dim() == 1:
-        out = torch.empty((n,), dtype=act.dtype, device=act.device)
+        out = tt.empty((n,), dtype=act.dtype, device=act.device)
         shim.nk_i8(w_ptr, act.data_ptr(), xcode, s_ptr, n, k, out.data_ptr(),
                    128, unroll, _GEMV_NK_WIDTH, stream)
         return out
@@ -709,11 +708,11 @@ def _gemv_nk(nkw: torch.Tensor, ws: torch.Tensor, act: torch.Tensor) -> torch.Te
     # 多行（M >= 4）且 N 足够宽（如 lm_head）时默认用 W=2，把每步激活读摊到两列上。
     width_m = _GEMV_NK_WIDTH or (2 if rows >= 4 and n >= 1024 else 1)
     if rows <= _ROW_CHUNK:
-        out = torch.empty((rows, n), dtype=act.dtype, device=act.device)
+        out = tt.empty((rows, n), dtype=act.dtype, device=act.device)
         shim.nk_i8_m(w_ptr, act.data_ptr(), xcode, s_ptr, n, k, rows,
                      out.data_ptr(), 128, unroll, width_m, stream)
         return out
-    out = torch.empty((rows, n), dtype=act.dtype, device=act.device)
+    out = tt.empty((rows, n), dtype=act.dtype, device=act.device)
     for start in range(0, rows, _ROW_CHUNK):
         stop = min(rows, start + _ROW_CHUNK)
         chunk = act[start:stop]
@@ -725,7 +724,7 @@ def _gemv_nk(nkw: torch.Tensor, ws: torch.Tensor, act: torch.Tensor) -> torch.Te
     return out
 
 
-def _gemm_nk_dense(w: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+def _gemm_nk_dense(w: tt.Tensor, act: tt.Tensor) -> tt.Tensor:
     """稠密（bf16/fp32）权重的一次投影：小 M 走自研 nk GEMV，大 M 走库 GEMM。
 
     在 BI-V100 上 ``cublasGemmEx`` 算解码路由 ``[1, 2048] x [256, 2048]^T`` 单次要
@@ -739,20 +738,20 @@ def _gemm_nk_dense(w: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
     Returns:
         与 ``act`` 前导维数一致的输出。
     """
-    if (w.dtype in (torch.bfloat16, torch.float32) and w.is_contiguous()
+    if (w.dtype in (tt.bfloat16, tt.float32) and w.is_contiguous()
             and int(w.shape[1]) % 4 == 0):
         n, k = int(w.shape[0]), int(w.shape[1])
         lhs = act if act.dtype == w.dtype else act.to(w.dtype)
         if not lhs.is_contiguous():
             lhs = lhs.contiguous()
         if lhs.dim() == 1:
-            out = torch.empty((n,), dtype=w.dtype, device=w.device)
+            out = tt.empty((n,), dtype=w.dtype, device=w.device)
             _gemv_ops().shim.nk_dense(w.data_ptr(), lhs.data_ptr(), _dcode(lhs),
                                       n, k, out.data_ptr(), 128, _stream() or 0)
             return out
         rows = int(lhs.shape[0])
         if rows <= _ROW_CHUNK:
-            out = torch.empty((rows, n), dtype=w.dtype, device=w.device)
+            out = tt.empty((rows, n), dtype=w.dtype, device=w.device)
             _gemv_ops().shim.nk_dense_m(w.data_ptr(), lhs.data_ptr(), _dcode(lhs),
                                         n, k, rows, out.data_ptr(), 128, _stream() or 0)
             return out
@@ -764,7 +763,7 @@ def _gemm_nk_dense(w: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
 # 投影
 
 
-def linear(w: torch.Tensor | QWeight, x: torch.Tensor) -> torch.Tensor:
+def linear(w: tt.Tensor | QWeight, x: tt.Tensor) -> tt.Tensor:
     """解码期投影：一行激活对 ``[N, K]`` 的 ``w`` 做乘加。
 
     Args:
@@ -795,7 +794,7 @@ def linear(w: torch.Tensor | QWeight, x: torch.Tensor) -> torch.Tensor:
     return _restore(_gemm_nk_dense(w, act), dtype)
 
 
-def linear_m(w: torch.Tensor | QWeight, x: torch.Tensor) -> torch.Tensor:
+def linear_m(w: tt.Tensor | QWeight, x: tt.Tensor) -> tt.Tensor:
     """小 M 投影：``M`` 行激活只把权重读一遍。
 
     Args:
@@ -815,8 +814,8 @@ def linear_m(w: torch.Tensor | QWeight, x: torch.Tensor) -> torch.Tensor:
     return _gemv_rows(w, x)
 
 
-def linear_m_verify(w: torch.Tensor | QWeight,
-                    x: torch.Tensor) -> torch.Tensor:
+def linear_m_verify(w: tt.Tensor | QWeight,
+                    x: tt.Tensor) -> tt.Tensor:
     """为投机校验的 W8A8 投影选择带 LDS 重排的 DP4A 内核。
 
     Args:
@@ -848,20 +847,20 @@ def linear_m_verify(w: torch.Tensor | QWeight,
 
     ops = _w8a8_ops()
     stream = _stream()
-    xq = torch.empty((rows, k), dtype=torch.int8, device=act.device)
-    xs = torch.empty(rows, dtype=torch.float32, device=act.device)
-    acc = torch.empty((rows, n), dtype=torch.int32, device=act.device)
-    out = torch.empty((rows, n), dtype=act.dtype, device=act.device)
+    xq = tt.empty((rows, k), dtype=tt.int8, device=act.device)
+    xs = tt.empty(rows, dtype=tt.float32, device=act.device)
+    acc = tt.empty((rows, n), dtype=tt.int32, device=act.device)
+    out = tt.empty((rows, n), dtype=act.dtype, device=act.device)
     ops.quant_act_i8(act, xq, xs, stream=stream)
     # 融合模式由这里的 dtype 决定：ABI 出口拿的是裸指针，读不到 ``out`` 的类型。
     ops.shim.dp4a_nk(_ptr(xq), _ptr(wt), _ptr(acc), _ptr(out), _ptr(xs), _ptr(ws),
-                     1 if out.dtype == torch.bfloat16 else 2, int(n), int(rows), int(k),
+                     1 if out.dtype == tt.bfloat16 else 2, int(n), int(rows), int(k),
                      int(n), stream)
     return _restore(out, x.dtype)
 
 
-def _gemv_rows(w: torch.Tensor | QWeight,
-               x: torch.Tensor) -> torch.Tensor:
+def _gemv_rows(w: tt.Tensor | QWeight,
+               x: tt.Tensor) -> tt.Tensor:
     """用自写 GEMV 分块投影至多 :data:`_ROW_CHUNK` 行。
 
     单独一个辅助函数是因为三个入口都要它：调用方传了 batch 时的单行入口、小 M
@@ -886,8 +885,8 @@ def _gemv_rows(w: torch.Tensor | QWeight,
     # 吃得了这个形状。
     return _restore(_gemm_nk_dense(w, act), dtype)
 
-def shared_gate_scale(x: torch.Tensor, w: torch.Tensor, src: torch.Tensor,
-                      out: torch.Tensor) -> torch.Tensor:
+def shared_gate_scale(x: tt.Tensor, w: tt.Tensor, src: tt.Tensor,
+                      out: tt.Tensor) -> tt.Tensor:
     """一次启动算 ``out = src * sigmoid(x · w)``，共享专家的门标量。
 
     参考链是 ``x.float() * w`` → ``sum`` → ``to`` → ``sigmoid`` → ``mul``：六次启动
@@ -922,9 +921,9 @@ def shared_gate_scale(x: torch.Tensor, w: torch.Tensor, src: torch.Tensor,
     return out
 
 
-def moe_grouped_i8(w, x: torch.Tensor, offsets: torch.Tensor,
-                   slices: int = 0, scales: torch.Tensor | None = None,
-                   out: torch.Tensor | None = None) -> torch.Tensor:
+def moe_grouped_i8(w, x: tt.Tensor, offsets: tt.Tensor,
+                   slices: int = 0, scales: tt.Tensor | None = None,
+                   out: tt.Tensor | None = None) -> tt.Tensor:
     """按专家分组做 int8 投影，一整栈权重在一次启动里读完。
 
     权重是 ``[E, N, K]``（nk 契约布局，也是**唯一**的布局）的 int8 加逐 (专家, 列) 的
@@ -960,18 +959,18 @@ def moe_grouped_i8(w, x: torch.Tensor, offsets: torch.Tensor,
     tokens = x.shape[0]
     dtype = x.dtype
     if tokens == 0:
-        return torch.empty((0, w.n), dtype=dtype, device=x.device)
+        return tt.empty((0, w.n), dtype=dtype, device=x.device)
 
-    if x.dtype == torch.int8:
+    if x.dtype == tt.int8:
         # 上游刚量化过的情形（``gather_quant_i8`` / ``silu_mul_quant``）：直接用它的
         # int8 与 scale，量化一次只付一次。结果口径与在这里现量化逐位相同——两个量化
         # 核用的是同一套 absmax/127、下限 1e-5 与 ``__float2int_rn``。
         if scales is None:
             raise ValueError("int8 activations need their per-row scales")
         xq, xs = x, scales
-        act_dtype = torch.float32
+        act_dtype = tt.float32
     else:
-        act_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float32) else torch.float32
+        act_dtype = x.dtype if x.dtype in (tt.bfloat16, tt.float32) else tt.float32
         act = x if x.dtype == act_dtype else x.float()
         if act.shape != (tokens, w.k) or not act.is_contiguous():
             act = act.reshape(tokens, w.k).contiguous()
@@ -983,12 +982,12 @@ def moe_grouped_i8(w, x: torch.Tensor, offsets: torch.Tensor,
     # ``out`` 的 dtype 由调用方定，不跟着激活走：int8 输入时可以指定 bf16 目的地
     # （下游核只吃 bf16，而 fp32 会把逐位口径改掉），内核在写回时才窄化。
     if out is None or out.shape != (tokens, w.n) or out.device != x.device \
-            or out.dtype not in (torch.bfloat16, torch.float32):
-        out = torch.empty((tokens, w.n), dtype=act_dtype, device=x.device)
-    if offsets.dtype == torch.int32 and offsets.is_contiguous():
+            or out.dtype not in (tt.bfloat16, tt.float32):
+        out = tt.empty((tokens, w.n), dtype=act_dtype, device=x.device)
+    if offsets.dtype == tt.int32 and offsets.is_contiguous():
         bounds = offsets
     else:
-        bounds = offsets.to(dtype=torch.int32, device=x.device).contiguous()
+        bounds = offsets.to(dtype=tt.int32, device=x.device).contiguous()
     # `w.nk_stack()` 是**零拷贝**（就是盘上那一份），专家栈只剩 nk 一种布局，所以
     # 这里不再有布局开关，也不会有任何整栈转置。
     rc = _moe_ops().shim.grouped_i8(_ptr(xq), _ptr(xs), _ptr(w.nk_stack()), _ptr(w.scale),
@@ -999,12 +998,12 @@ def moe_grouped_i8(w, x: torch.Tensor, offsets: torch.Tensor,
         raise RuntimeError(f"coffin_moe_grouped_i8 rejected the geometry "
                            f"(tokens={tokens} K={w.k} N={w.n} E={len(w)} slices={slices}, "
                            f"code={rc})")
-    return out if x.dtype == torch.int8 else _restore(out, dtype)
+    return out if x.dtype == tt.int8 else _restore(out, dtype)
 
 
-def moe_grouped_i8_expert(w, x: torch.Tensor, offsets: torch.Tensor, slices: int = 0,
-                          scales: torch.Tensor | None = None,
-                          out: torch.Tensor | None = None) -> torch.Tensor:
+def moe_grouped_i8_expert(w, x: tt.Tensor, offsets: tt.Tensor, slices: int = 0,
+                          scales: tt.Tensor | None = None,
+                          out: tt.Tensor | None = None) -> tt.Tensor:
     """按专家分组做 int8 投影，**一个专家一趟**地把它那些行一起算完。
 
     与 :func:`moe_grouped_i8` 的算术逐位相同（int32 部分和、最后一次性乘激活与权重两个
@@ -1040,15 +1039,15 @@ def moe_grouped_i8_expert(w, x: torch.Tensor, offsets: torch.Tensor, slices: int
     tokens = x.shape[0]
     dtype = x.dtype
     if tokens == 0:
-        return torch.empty((0, w.n), dtype=dtype, device=x.device)
+        return tt.empty((0, w.n), dtype=dtype, device=x.device)
 
-    if x.dtype == torch.int8:
+    if x.dtype == tt.int8:
         if scales is None:
             raise ValueError("int8 activations need their per-row scales")
         xq, xs = x, scales
-        act_dtype = torch.float32
+        act_dtype = tt.float32
     else:
-        act_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float32) else torch.float32
+        act_dtype = x.dtype if x.dtype in (tt.bfloat16, tt.float32) else tt.float32
         act = x if x.dtype == act_dtype else x.float()
         if act.shape != (tokens, w.k) or not act.is_contiguous():
             act = act.reshape(tokens, w.k).contiguous()
@@ -1056,23 +1055,23 @@ def moe_grouped_i8_expert(w, x: torch.Tensor, offsets: torch.Tensor, slices: int
         _w8a8_ops().quant_act_i8(act, xq, xs)
 
     if out is None or out.shape != (tokens, w.n) or out.device != x.device \
-            or out.dtype not in (torch.bfloat16, torch.float32):
-        out = torch.empty((tokens, w.n), dtype=act_dtype, device=x.device)
-    if offsets.dtype == torch.int32 and offsets.is_contiguous():
+            or out.dtype not in (tt.bfloat16, tt.float32):
+        out = tt.empty((tokens, w.n), dtype=act_dtype, device=x.device)
+    if offsets.dtype == tt.int32 and offsets.is_contiguous():
         bounds = offsets
     else:
-        bounds = offsets.to(dtype=torch.int32, device=x.device).contiguous()
+        bounds = offsets.to(dtype=tt.int32, device=x.device).contiguous()
     # ``nk_stack()`` 在 nk 原生栈上是零拷贝：直接就是 checkpoint 里那一份。
     _moe_ops().shim.grouped_i8_expert(_ptr(xq), _ptr(xs), _ptr(w.nk_stack()), _ptr(w.scale),
                                        _ptr(bounds), _ptr(out),
-                                       1 if out.dtype == torch.bfloat16 else 0, int(tokens),
+                                       1 if out.dtype == tt.bfloat16 else 0, int(tokens),
                                        int(w.k), int(w.n), len(w), _stream())
-    return out if x.dtype == torch.int8 else _restore(out, dtype)
+    return out if x.dtype == tt.int8 else _restore(out, dtype)
 
 
-def moe_grouped_i8_tcu(w, x: torch.Tensor, offsets: torch.Tensor, slices: int = 0,
-                       scales: torch.Tensor | None = None,
-                       out: torch.Tensor | None = None) -> torch.Tensor:
+def moe_grouped_i8_tcu(w, x: tt.Tensor, offsets: tt.Tensor, slices: int = 0,
+                       scales: tt.Tensor | None = None,
+                       out: tt.Tensor | None = None) -> tt.Tensor:
     """按专家分组、但把专家 GEMM 交给**张量核**的 int8 投影。
 
     与 :func:`moe_grouped_i8_expert` 的算术逐位相同，差别在算力：同一张卡上同一形状
@@ -1110,15 +1109,15 @@ def moe_grouped_i8_tcu(w, x: torch.Tensor, offsets: torch.Tensor, slices: int = 
     tokens = x.shape[0]
     dtype = x.dtype
     if tokens == 0:
-        return torch.empty((0, w.n), dtype=dtype, device=x.device)
+        return tt.empty((0, w.n), dtype=dtype, device=x.device)
 
-    if x.dtype == torch.int8:
+    if x.dtype == tt.int8:
         if scales is None:
             raise ValueError("int8 activations need their per-row scales")
         xq, xs = x, scales
-        act_dtype = torch.float32
+        act_dtype = tt.float32
     else:
-        act_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float32) else torch.float32
+        act_dtype = x.dtype if x.dtype in (tt.bfloat16, tt.float32) else tt.float32
         act = x if x.dtype == act_dtype else x.float()
         if act.shape != (tokens, w.k) or not act.is_contiguous():
             act = act.reshape(tokens, w.k).contiguous()
@@ -1126,12 +1125,12 @@ def moe_grouped_i8_tcu(w, x: torch.Tensor, offsets: torch.Tensor, slices: int = 
         _w8a8_ops().quant_act_i8(act, xq, xs)
 
     if out is None or out.shape != (tokens, w.n) or out.device != x.device \
-            or out.dtype not in (torch.bfloat16, torch.float32):
-        out = torch.empty((tokens, w.n), dtype=act_dtype, device=x.device)
-    if offsets.dtype == torch.int32 and offsets.is_contiguous():
+            or out.dtype not in (tt.bfloat16, tt.float32):
+        out = tt.empty((tokens, w.n), dtype=act_dtype, device=x.device)
+    if offsets.dtype == tt.int32 and offsets.is_contiguous():
         bounds = offsets
     else:
-        bounds = offsets.to(dtype=torch.int32, device=x.device).contiguous()
+        bounds = offsets.to(dtype=tt.int32, device=x.device).contiguous()
     # 复用 ``[k, tokens]`` 转置缓冲，避免预填充每层 2 次 × 40 层重复分配。
     at = _moe_at_scratch(tokens, int(w.k), x.device)
     ops = _moe_ops().shim
@@ -1146,24 +1145,24 @@ def moe_grouped_i8_tcu(w, x: torch.Tensor, offsets: torch.Tensor, slices: int = 
     if rc:
         raise RuntimeError(f"coffin_moe_grouped_i8_tcu rejected the geometry "
                            f"(rows={tokens} K={w.k} N={w.n} E={len(w)}, code={rc})")
-    return out if x.dtype == torch.int8 else _restore(out, dtype)
+    return out if x.dtype == tt.int8 else _restore(out, dtype)
 
 
-def moe_gather_sum(hid: torch.Tensor, slot_pos: torch.Tensor,
-                   weights: torch.Tensor, tokens: int, top_k: int,
-                   out: torch.Tensor | None = None) -> torch.Tensor:
+def moe_gather_sum(hid: tt.Tensor, slot_pos: tt.Tensor,
+                   weights: tt.Tensor, tokens: int, top_k: int,
+                   out: tt.Tensor | None = None) -> tt.Tensor:
     """按槽位收集专家输出、乘路由权重并在 fp32 中定序累加到 ``[tokens, hidden]``。"""
     rows, hidden = int(hid.shape[0]), int(hid.shape[1])
     if out is None or out.shape != (tokens, hidden) or out.device != hid.device \
             or out.dtype != hid.dtype:
-        out = torch.empty((tokens, hidden), dtype=hid.dtype, device=hid.device)
+        out = tt.empty((tokens, hidden), dtype=hid.dtype, device=hid.device)
     if tokens == 0:
         return out
     hid_c = hid if hid.is_contiguous() else hid.contiguous()
-    sp = (slot_pos if slot_pos.dtype == torch.int32 and slot_pos.is_contiguous()
-          else slot_pos.to(dtype=torch.int32, device=hid.device).contiguous())
+    sp = (slot_pos if slot_pos.dtype == tt.int32 and slot_pos.is_contiguous()
+          else slot_pos.to(dtype=tt.int32, device=hid.device).contiguous())
     rw = weights if weights.is_contiguous() else weights.contiguous()
-    if rw.dtype not in (torch.bfloat16, torch.float32):
+    if rw.dtype not in (tt.bfloat16, tt.float32):
         rw = rw.float()
     _moe_ops().shim.moe_gather_sum(_ptr(hid_c), _ptr(sp), _ptr(rw), _ptr(out),
                                    _dcode(hid_c), _dcode(rw), int(tokens), int(top_k),
@@ -1171,9 +1170,9 @@ def moe_gather_sum(hid: torch.Tensor, slot_pos: torch.Tensor,
     return out
 
 
-def gather_quant_i8(x: torch.Tensor, index: torch.Tensor,
-                    out_q: torch.Tensor | None = None,
-                    out_s: torch.Tensor | None = None):
+def gather_quant_i8(x: tt.Tensor, index: tt.Tensor,
+                    out_q: tt.Tensor | None = None,
+                    out_s: tt.Tensor | None = None):
     """按索引表取行，并在同一次启动里完成激活量化。
 
     原本是 ``index_select`` 加 ``quant_act_i8`` 两次发射：前者还要为 ``[rows, K]``
@@ -1196,7 +1195,7 @@ def gather_quant_i8(x: torch.Tensor, index: torch.Tensor,
     """
     if x.dim() != 2 or not x.is_contiguous():
         raise ValueError("gather_quant_i8 expects a contiguous [tokens, K] source")
-    if index.dtype != torch.int32:
+    if index.dtype != tt.int32:
         raise ValueError("gather_quant_i8 needs an int32 index table")
     rows = int(index.numel())
     if out_q is None or out_s is None:
@@ -1205,10 +1204,10 @@ def gather_quant_i8(x: torch.Tensor, index: torch.Tensor,
                                        stream=_stream())
 
 
-def silu_mul_quant(gate: torch.Tensor, up: torch.Tensor,
-                   out: torch.Tensor | None = None,
-                   out_q: torch.Tensor | None = None,
-                   out_s: torch.Tensor | None = None):
+def silu_mul_quant(gate: tt.Tensor, up: tt.Tensor,
+                   out: tt.Tensor | None = None,
+                   out_q: tt.Tensor | None = None,
+                   out_s: tt.Tensor | None = None):
     """``silu(gate) * up`` 落成 bf16，并顺手量化成 int8。
 
     替掉 ``silu_mul`` 加 ``quant_act_i8`` 两次发射：乘积只算一遍，amax 直接在寄存器里
@@ -1234,7 +1233,7 @@ def silu_mul_quant(gate: torch.Tensor, up: torch.Tensor,
         raise ValueError("silu_mul_quant needs two same-shaped [rows, K] inputs")
     rows, width = int(gate.shape[0]), int(gate.shape[1])
     if out is None:
-        out = torch.empty_like(gate)
+        out = tt.empty_like(gate)
     if out_q is None or out_s is None:
         out_q, out_s = _moe_scratch(rows, width, gate.device)
     _attn_ops().shim.silu_mul_quant(_ptr(gate), _ptr(up), _ptr(out), _ptr(out_q),
@@ -1244,9 +1243,9 @@ def silu_mul_quant(gate: torch.Tensor, up: torch.Tensor,
     return out, out_q, out_s
 
 
-def moe_grouped_i8_merge(w, x: torch.Tensor, offsets: torch.Tensor,
-                         row_weight: torch.Tensor,
-                         slices: int = 0) -> torch.Tensor:
+def moe_grouped_i8_merge(w, x: tt.Tensor, offsets: tt.Tensor,
+                         row_weight: tt.Tensor,
+                         slices: int = 0) -> tt.Tensor:
     """按专家分组做 int8 投影，并把各行按路由权重加权累加成一行。
 
     decode 时一个 token 激活 top_k 个专家，调用方要的是它们加权后的和而不是这 top_k
@@ -1272,20 +1271,20 @@ def moe_grouped_i8_merge(w, x: torch.Tensor, offsets: torch.Tensor,
     if int(offsets.numel()) != len(w) + 1:
         raise ValueError("offsets must have " + str(len(w) + 1) + " entries")
     dtype = x.dtype
-    act = x if x.dtype in (torch.bfloat16, torch.float32) else x.float()
+    act = x if x.dtype in (tt.bfloat16, tt.float32) else x.float()
     if act.shape != (rows, w.k) or not act.is_contiguous():
         act = act.reshape(rows, w.k).contiguous()
-    if row_weight.dtype != torch.float32 or not row_weight.is_contiguous():
-        row_weight = row_weight.to(dtype=torch.float32,
+    if row_weight.dtype != tt.float32 or not row_weight.is_contiguous():
+        row_weight = row_weight.to(dtype=tt.float32,
                                    device=act.device).contiguous()
     if int(row_weight.numel()) != rows:
         raise ValueError("row_weight needs one entry per row")
     xq, xs = _moe_scratch(rows, w.k, act.device)
-    if offsets.dtype == torch.int32 and offsets.is_contiguous():
+    if offsets.dtype == tt.int32 and offsets.is_contiguous():
         bounds = offsets
     else:
-        bounds = offsets.to(dtype=torch.int32, device=act.device).contiguous()
-    out = torch.empty((1, w.n), dtype=act.dtype, device=act.device)
+        bounds = offsets.to(dtype=tt.int32, device=act.device).contiguous()
+    out = tt.empty((1, w.n), dtype=act.dtype, device=act.device)
     _w8a8_ops().quant_act_i8(act, xq, xs)
     stack = w.nk_stack()
     rc = _moe_ops().shim.merge(_ptr(xq), _ptr(xs), _ptr(stack), _ptr(w.scale),
@@ -1299,13 +1298,13 @@ def moe_grouped_i8_merge(w, x: torch.Tensor, offsets: torch.Tensor,
     return _restore(out, dtype)
 
 
-def moe_grouped_i8_merge_tokens(w, x: torch.Tensor, offsets: torch.Tensor,
-                                row_weight: torch.Tensor,
-                                slot_pos: torch.Tensor, slot_of_pos: torch.Tensor,
+def moe_grouped_i8_merge_tokens(w, x: tt.Tensor, offsets: tt.Tensor,
+                                row_weight: tt.Tensor,
+                                slot_pos: tt.Tensor, slot_of_pos: tt.Tensor,
                                 tokens: int, top_k: int,
-                                scales: torch.Tensor | None = None,
-                                out: torch.Tensor | None = None,
-                                slices: int = 0) -> torch.Tensor:
+                                scales: tt.Tensor | None = None,
+                                out: tt.Tensor | None = None,
+                                slices: int = 0) -> tt.Tensor:
     """归并形态的多流版本：每个 token 只累加自己那 ``top_k`` 行。
 
     与 :func:`moe_grouped_i8_merge` 是同一个数学，区别在于三件外层原本要先做的事现在
@@ -1348,16 +1347,16 @@ def moe_grouped_i8_merge_tokens(w, x: torch.Tensor, offsets: torch.Tensor,
         raise ValueError("row_weight needs one entry per row")
     if rows == 0:
         n = w.n
-        return out if out is not None else torch.empty(
-            (tokens, n), dtype=torch.float32, device=x.device)
+        return out if out is not None else tt.empty(
+            (tokens, n), dtype=tt.float32, device=x.device)
     dtype = x.dtype
-    if x.dtype == torch.int8:
+    if x.dtype == tt.int8:
         if scales is None:
             raise ValueError("int8 activations need their per-row scales")
         xq, xs = x, scales
-        act_dtype = torch.float32
+        act_dtype = tt.float32
     else:
-        act_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float32) else torch.float32
+        act_dtype = x.dtype if x.dtype in (tt.bfloat16, tt.float32) else tt.float32
         act = x if x.dtype == act_dtype else x.float()
         if not act.is_contiguous():
             act = act.reshape(rows, w.k).contiguous()
@@ -1365,22 +1364,22 @@ def moe_grouped_i8_merge_tokens(w, x: torch.Tensor, offsets: torch.Tensor,
         _w8a8_ops().quant_act_i8(act, xq, xs)
     if not row_weight.is_contiguous():
         row_weight = row_weight.contiguous()
-    if row_weight.dtype not in (torch.bfloat16, torch.float32):
+    if row_weight.dtype not in (tt.bfloat16, tt.float32):
         row_weight = row_weight.float()
-    if offsets.dtype == torch.int32 and offsets.is_contiguous():
+    if offsets.dtype == tt.int32 and offsets.is_contiguous():
         bounds = offsets
     else:
-        bounds = offsets.to(dtype=torch.int32, device=x.device).contiguous()
-    if slot_pos.dtype != torch.int32 or not slot_pos.is_contiguous():
-        slot_pos = slot_pos.to(dtype=torch.int32, device=x.device).contiguous()
-    if slot_of_pos.dtype != torch.int32 or not slot_of_pos.is_contiguous():
-        slot_of_pos = slot_of_pos.to(dtype=torch.int32, device=x.device).contiguous()
+        bounds = offsets.to(dtype=tt.int32, device=x.device).contiguous()
+    if slot_pos.dtype != tt.int32 or not slot_pos.is_contiguous():
+        slot_pos = slot_pos.to(dtype=tt.int32, device=x.device).contiguous()
+    if slot_of_pos.dtype != tt.int32 or not slot_of_pos.is_contiguous():
+        slot_of_pos = slot_of_pos.to(dtype=tt.int32, device=x.device).contiguous()
     # ``out`` 的 dtype 由调用方定，与 :func:`moe_grouped_i8` 同一条理由：int8 输入时
     # 上游给的可能是 bf16 目的地，而 fp32 会一路漏到 EP 的 p2p 归约上（那个核只收
     # bf16，报「p2p combine needs bf16, got torch.float32」）。
     if out is None or out.shape != (tokens, w.n) or out.device != x.device \
-            or out.dtype not in (torch.bfloat16, torch.float32):
-        out = torch.empty((tokens, w.n), dtype=act_dtype, device=x.device)
+            or out.dtype not in (tt.bfloat16, tt.float32):
+        out = tt.empty((tokens, w.n), dtype=act_dtype, device=x.device)
     rc = _moe_ops().shim.merge_tokens(_ptr(xq), _ptr(xs), _ptr(w.nk_stack()), _ptr(w.scale),
                                       _ptr(bounds), _ptr(row_weight), _ptr(slot_pos),
                                       _ptr(slot_of_pos), _ptr(out), _dcode(out), _dcode(row_weight),
@@ -1390,7 +1389,7 @@ def moe_grouped_i8_merge_tokens(w, x: torch.Tensor, offsets: torch.Tensor,
         raise RuntimeError(f"coffin_moe_grouped_i8_merge_tokens rejected the geometry "
                            f"(rows={rows} K={w.k} N={w.n} E={len(w)} tokens={tokens} "
                            f"top_k={top_k} slices={slices}, code={rc})")
-    return out if x.dtype == torch.int8 else _restore(out, dtype)
+    return out if x.dtype == tt.int8 else _restore(out, dtype)
 #: ``(tokens, k, device)`` → ``(xq, xs)`` 的分组 MoE 激活暂存。
 #:
 #: 一步 decode 里 ``moe_grouped`` 被调 96 次（48 层 x gate_up/down），原来每次新建
@@ -1402,7 +1401,7 @@ _MOE_SCRATCH: dict = {}
 _MOE_SCRATCH_MAX = 16
 
 
-def _moe_scratch(tokens: int, k: int, device: torch.device):
+def _moe_scratch(tokens: int, k: int, device: tt.device):
     """取（必要时分配）分组 MoE 的激活暂存。
 
     Args:
@@ -1418,15 +1417,15 @@ def _moe_scratch(tokens: int, k: int, device: torch.device):
     if pair is None:
         if len(_MOE_SCRATCH) >= _MOE_SCRATCH_MAX:
             _MOE_SCRATCH.clear()
-        pair = (torch.empty((tokens, k), dtype=torch.int8, device=device),
-                torch.empty(tokens, dtype=torch.float32, device=device))
+        pair = (tt.empty((tokens, k), dtype=tt.int8, device=device),
+                tt.empty(tokens, dtype=tt.float32, device=device))
         _MOE_SCRATCH[key] = pair
     return pair
 
-def moe_dispatch(expert_idx: torch.Tensor, local_table: torch.Tensor,
+def moe_dispatch(expert_idx: tt.Tensor, local_table: tt.Tensor,
                  slots: int, local_experts: int, num_experts: int,
-                 top_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor,
-                                      torch.Tensor]:
+                 top_k: int) -> tuple[tt.Tensor, tt.Tensor, tt.Tensor,
+                                      tt.Tensor]:
     """一次内核算出 MoE 分组要的 ``(offsets, slot_pos, token_of_pos, slot_of_pos)``。
 
     替掉模型侧原本的一串 torch 小算子。作业 ``q4attrib3`` 按调用点量到，一步 decode
@@ -1455,19 +1454,19 @@ def moe_dispatch(expert_idx: torch.Tensor, local_table: torch.Tensor,
         ValueError: 专家数或槽位数与 ``local_table`` 不自洽。
         RuntimeError: 扩展不可用。
     """
-    if local_table.dtype != torch.int32:
-        local_table = local_table.to(torch.int32)
+    if local_table.dtype != tt.int32:
+        local_table = local_table.to(tt.int32)
     device = expert_idx.device
-    offsets = torch.empty(local_experts + 1, dtype=torch.int32, device=device)
-    slot_pos = torch.empty(slots, dtype=torch.int32, device=device)
-    token_of_pos = torch.empty(slots, dtype=torch.int32, device=device)
-    slot_of_pos = torch.empty(slots, dtype=torch.int32, device=device)
+    offsets = tt.empty(local_experts + 1, dtype=tt.int32, device=device)
+    slot_pos = tt.empty(slots, dtype=tt.int32, device=device)
+    token_of_pos = tt.empty(slots, dtype=tt.int32, device=device)
+    slot_of_pos = tt.empty(slots, dtype=tt.int32, device=device)
     scratch = _disp_scratch(local_experts, device)
     # ``expert_idx`` 不窄化：出口按 dtype 选模板（int32 / int64 各一条），读 int64 与
     # 读 int32 在只有 ``slots`` 个元素的分派核上没有可测差别，而窄化是一次独立发射
     # （实测 11 us/层）。
-    if expert_idx.dtype not in (torch.int32, torch.int64):
-        expert_idx = expert_idx.to(torch.int32)
+    if expert_idx.dtype not in (tt.int32, tt.int64):
+        expert_idx = expert_idx.to(tt.int32)
     _moe_ops().shim.moe_dispatch(_ptr(expert_idx), _ptr(local_table), _ptr(offsets),
                                  _ptr(slot_pos), _ptr(token_of_pos), _ptr(slot_of_pos),
                                  _ptr(scratch), slots, local_experts, num_experts,
@@ -1479,7 +1478,7 @@ def moe_dispatch(expert_idx: torch.Tensor, local_table: torch.Tensor,
 _DISP_SCRATCH: dict = {}
 
 
-def _disp_scratch(local_experts: int, device: torch.device) -> torch.Tensor:
+def _disp_scratch(local_experts: int, device: tt.device) -> tt.Tensor:
     """取（必要时分配）分派内核的逐桶游标暂存。
 
     Args:
@@ -1492,13 +1491,13 @@ def _disp_scratch(local_experts: int, device: torch.device) -> torch.Tensor:
     key = (local_experts, device)
     buf = _DISP_SCRATCH.get(key)
     if buf is None:
-        buf = torch.empty(local_experts, dtype=torch.int32, device=device)
+        buf = tt.empty(local_experts, dtype=tt.int32, device=device)
         _DISP_SCRATCH[key] = buf
     return buf
 
 
-def moe_router(logits: torch.Tensor, top_k: int,
-               normalize: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+def moe_router(logits: tt.Tensor, top_k: int,
+               normalize: bool = True) -> tuple[tt.Tensor, tt.Tensor]:
     """融合的 ``softmax -> top-k -> 归一化``，一次发射写完下标与权重。
 
     替掉 ``models/qwen4exp/moe.py`` 里 ``TopKRouter`` 那条 torch 链
@@ -1544,13 +1543,13 @@ def moe_router(logits: torch.Tensor, top_k: int,
     if top_k <= 0 or top_k > 32 or top_k > experts:
         raise ValueError(
             f"fused router needs 0 < top_k <= min(32, {experts}), got {top_k}.")
-    if logits.dtype not in (torch.bfloat16, torch.float32):
+    if logits.dtype not in (tt.bfloat16, tt.float32):
         raise ValueError(f"fused router needs bf16 or fp32 logits, got {logits.dtype}.")
     if not logits.is_contiguous():
         # 内核按 ``token * experts`` 取行，带行间距的视图会读错行（出口也会拒）。
         logits = logits.contiguous()
-    index = torch.empty((tokens, top_k), dtype=torch.int64, device=logits.device)
-    weight = torch.empty((tokens, top_k), dtype=logits.dtype, device=logits.device)
+    index = tt.empty((tokens, top_k), dtype=tt.int64, device=logits.device)
+    weight = tt.empty((tokens, top_k), dtype=logits.dtype, device=logits.device)
     if tokens == 0:
         return index, weight
     _moe_ops().shim.moe_router(_ptr(logits), _ptr(index), _ptr(weight), tokens, experts,
@@ -1559,8 +1558,8 @@ def moe_router(logits: torch.Tensor, top_k: int,
     return index, weight
 
 
-def moe_router_dispatch(logits: torch.Tensor, index: torch.Tensor,
-                        weight: torch.Tensor, layout: torch.Tensor) -> None:
+def moe_router_dispatch(logits: tt.Tensor, index: tt.Tensor,
+                        weight: tt.Tensor, layout: tt.Tensor) -> None:
     """对一行 logits 做归一化路由，向调用方的连续缓冲写入下标、权重和四张分派表。"""
     if logits.ndim != 2 or logits.shape[0] != 1:
         raise ValueError("moe_router_dispatch expects logits shaped [1, experts]")
@@ -1568,12 +1567,12 @@ def moe_router_dispatch(logits: torch.Tensor, index: torch.Tensor,
     top_k = index.numel()
     if not 0 < top_k <= min(experts, 32) or experts > 1024:
         raise ValueError(f"invalid router geometry: experts={experts}, top_k={top_k}")
-    if logits.dtype not in (torch.bfloat16, torch.float32):
+    if logits.dtype not in (tt.bfloat16, tt.float32):
         raise ValueError(f"router needs bf16 or fp32 logits, got {logits.dtype}")
     if (index.shape != (1, top_k) or weight.shape != index.shape
             or layout.shape != (experts + 1 + 3 * top_k,)
-            or index.dtype != torch.int64 or weight.dtype != logits.dtype
-            or layout.dtype != torch.int32):
+            or index.dtype != tt.int64 or weight.dtype != logits.dtype
+            or layout.dtype != tt.int32):
         raise ValueError("invalid router output shape or dtype")
     if any(t.device != logits.device or not t.is_contiguous() for t in (index, weight, layout)):
         raise ValueError("router outputs must be contiguous and on the logits device")
@@ -1582,10 +1581,10 @@ def moe_router_dispatch(logits: torch.Tensor, index: torch.Tensor,
                                         experts, top_k, _dcode(logits), _stream() or 0)
 
 
-def attn_sparse(q: torch.Tensor, kcache: torch.Tensor, vcache: torch.Tensor,
-                sel_idx: torch.Tensor, sel_len: torch.Tensor,
-                ctx: torch.Tensor, out: torch.Tensor | None = None,
-                scale: float | None = None) -> torch.Tensor:
+def attn_sparse(q: tt.Tensor, kcache: tt.Tensor, vcache: tt.Tensor,
+                sel_idx: tt.Tensor, sel_len: tt.Tensor,
+                ctx: tt.Tensor, out: tt.Tensor | None = None,
+                scale: float | None = None) -> tt.Tensor:
     """QSA 的稀疏注意力：只读 ``sel_idx`` 指出的位置，KV 不物化。
 
     替掉 ``qsa.py`` 里那三段纯 torch（``repeat_kv`` + ``matmul`` + ``softmax`` +
@@ -1615,15 +1614,15 @@ def attn_sparse(q: torch.Tensor, kcache: torch.Tensor, vcache: torch.Tensor,
         raise ValueError("attn_sparse expects q as [rows, nh, hd]")
     rows, nh, hd = q.shape
     if out is None:
-        out = torch.empty((rows, nh, hd), dtype=q.dtype, device=q.device)
+        out = tt.empty((rows, nh, hd), dtype=q.dtype, device=q.device)
     if scale is None:
         scale = hd ** -0.5
-    if sel_idx.dtype != torch.int32:
-        sel_idx = sel_idx.to(torch.int32)
-    if sel_len.dtype != torch.int32:
-        sel_len = sel_len.to(torch.int32)
-    if ctx.dtype != torch.int32:
-        ctx = ctx.to(torch.int32)
+    if sel_idx.dtype != tt.int32:
+        sel_idx = sel_idx.to(tt.int32)
+    if sel_len.dtype != tt.int32:
+        sel_len = sel_len.to(tt.int32)
+    if ctx.dtype != tt.int32:
+        ctx = ctx.to(tt.int32)
     # 几何全给裸指针出口：ABI 面没有形状，``rows`` 只能由调用方从 q 读出来。
     module.attn_sparse(_ptr(q), _ptr(kcache), _ptr(vcache), _ptr(sel_idx), _ptr(sel_len),
                        _ptr(ctx), _ptr(out), float(scale), int(rows), int(nh),
@@ -1632,11 +1631,11 @@ def attn_sparse(q: torch.Tensor, kcache: torch.Tensor, vcache: torch.Tensor,
     return out
 
 
-def qsa_block_keys(flat_keys: torch.Tensor, table: torch.Tensor,
-                   weight: torch.Tensor, flat_cos: torch.Tensor,
-                   flat_sin: torch.Tensor, *, seq: int, tokens: int,
+def qsa_block_keys(flat_keys: tt.Tensor, table: tt.Tensor,
+                   weight: tt.Tensor, flat_cos: tt.Tensor,
+                   flat_sin: tt.Tensor, *, seq: int, tokens: int,
                    rotary_dim: int, eps: float = 1e-6,
-                   out: torch.Tensor | None = None) -> torch.Tensor:
+                   out: tt.Tensor | None = None) -> tt.Tensor:
     """QSA 块 key：gather → 池化 → RMSNorm → partial RoPE，一次启动。
 
     替掉 ``qsa.py`` 的 ``_batched_block_keys`` 那串 torch 算子。作业 ``q4sel1``
@@ -1673,15 +1672,15 @@ def qsa_block_keys(flat_keys: torch.Tensor, table: torch.Tensor,
     rows, max_blocks, _ratio = table.shape
     head_dim = flat_keys.shape[1]
     if out is None:
-        out = torch.empty((rows, max_blocks, head_dim), dtype=flat_keys.dtype,
+        out = tt.empty((rows, max_blocks, head_dim), dtype=flat_keys.dtype,
                           device=flat_keys.device)
-    if table.dtype != torch.int32:
-        table = table.to(torch.int32)
+    if table.dtype != tt.int32:
+        table = table.to(tt.int32)
     # 块行 → query 行 → batch 行。两条都只是 int32 除法，但内核要它们连续。
     blk_total = rows * max_blocks
-    arange = torch.arange(blk_total, device=table.device, dtype=torch.int32)
-    block_row = torch.div(arange, max_blocks, rounding_mode="floor")
-    block_batch = torch.div(block_row, int(seq), rounding_mode="floor")
+    arange = tt.arange(blk_total, device=table.device, dtype=tt.int32)
+    block_row = tt.div(arange, max_blocks, rounding_mode="floor")
+    block_batch = tt.div(block_row, int(seq), rounding_mode="floor")
     module.qsa_block_keys(_ptr(flat_keys), _ptr(table), _ptr(weight), _ptr(flat_cos),
                           _ptr(flat_sin), _ptr(block_row), _ptr(block_batch), _ptr(out),
                           int(rows), int(seq), int(tokens), int(max_blocks), int(_ratio),
@@ -1689,7 +1688,7 @@ def qsa_block_keys(flat_keys: torch.Tensor, table: torch.Tensor,
     return out
 
 
-def _prefill_nk_tcu(w: QWeight, x: torch.Tensor):
+def _prefill_nk_tcu(w: QWeight, x: tt.Tensor):
     """把一个 nk 投影当成「只有一个专家」交给分组张量核 GEMM。
 
     为什么值得单开一条：``linear_prefill`` 原来一律先 ``pack.as_kn(w)``，对 nk 原生的
@@ -1720,14 +1719,14 @@ def _prefill_nk_tcu(w: QWeight, x: torch.Tensor):
         return None
     stack = QWeightMoE(w.wq.unsqueeze(0), w.scale.unsqueeze(0).contiguous(),
                        k=k)
-    bounds = torch.tensor([0, rows], dtype=torch.int32, device=x.device)
+    bounds = tt.tensor([0, rows], dtype=tt.int32, device=x.device)
     try:
         return moe_grouped_i8_tcu(stack, x, bounds)
     except ValueError:
         return None
 
 
-def _w8a8_lib_rows(w: QWeight, act: torch.Tensor) -> torch.Tensor:
+def _w8a8_lib_rows(w: QWeight, act: tt.Tensor) -> tt.Tensor:
     """int8 预填充投影，三步全在 torch 之外：量化 → ``GemmEx`` → epilogue。
 
     权重就是盘上那份 nk 原缓冲 ``[N, K]``，直接按 ``OP_T`` 递进 ``cublasGemmEx``
@@ -1752,9 +1751,9 @@ def _w8a8_lib_rows(w: QWeight, act: torch.Tensor) -> torch.Tensor:
     if int(w.wq.shape[1]) != int(k):
         raise ValueError(f"weight holds K = {w.wq.shape[1]}, activation has {k}")
     stream = _stream()
-    xq = torch.empty((rows, k), dtype=torch.int8, device=act.device)
-    xs = torch.empty(rows, dtype=torch.float32, device=act.device)
-    out = torch.empty((rows, n), dtype=act.dtype, device=act.device)
+    xq = tt.empty((rows, k), dtype=tt.int8, device=act.device)
+    xs = tt.empty(rows, dtype=tt.float32, device=act.device)
+    out = tt.empty((rows, n), dtype=act.dtype, device=act.device)
     w8a8 = _w8a8_ops()
     gemm = _gemm_ops()
     # 一份激活只量化一次：切块只沿 N 做，每块共用同一份 int8 激活和同一份行 scale。
@@ -1765,7 +1764,7 @@ def _w8a8_lib_rows(w: QWeight, act: torch.Tensor) -> torch.Tensor:
         block = w.wq[start:stop]
         if not block.is_contiguous():
             block = block.contiguous()
-        acc = torch.empty((rows, width), dtype=torch.int32, device=act.device)
+        acc = tt.empty((rows, width), dtype=tt.int32, device=act.device)
         gemm.i8_nk(xq, block, acc, stream=stream)
         # 行距传 ``n``：``out`` 的列切片在最内层连续到 ``n``，用块宽当行距会把第二行
         # 写回第一行的尾部。
@@ -1774,7 +1773,7 @@ def _w8a8_lib_rows(w: QWeight, act: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def _gemm_nk_rows(w: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+def _gemm_nk_rows(w: tt.Tensor, act: tt.Tensor) -> tt.Tensor:
     """稠密（bf16/fp32）预填充投影，直接把 ``[N, K]`` 交给库，不再转 ``kn``。
 
     ``torch.matmul([M, K], [K, N])`` 在这里被 ``GemmEx`` 顶掉：``transa = T`` 让
@@ -1797,10 +1796,10 @@ def _gemm_nk_rows(w: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
     if int(w.shape[1]) != int(k):
         raise ValueError(f"weight holds K = {w.shape[1]}, activation has {k}")
     wt = w if w.is_contiguous() else w.contiguous()
-    if wt.dtype not in (torch.bfloat16, torch.float32):
+    if wt.dtype not in (tt.bfloat16, tt.float32):
         # 库的 TN 出口只有 bf16 与 fp32 两个实例。fp16 权重（参考实现那一档的遗留）
         # 先拓宽成 bf16——bf16 的 8 位指数装得下 fp16 的 5 位，这次转换不丢信息。
-        wt = wt.to(torch.bfloat16)
+        wt = wt.to(tt.bfloat16)
     # GEMM 两个操作数必须同一 dtype，与旧路径同一条规矩：由权重决定，激活跟着它。
     lhs = act if act.dtype == wt.dtype else act.to(wt.dtype)
     if not lhs.is_contiguous():
@@ -1810,18 +1809,18 @@ def _gemm_nk_rows(w: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
     # bf16 是被要求「必须做」的那一档：库在 ixblas 下把它按 ``ld`` 转 f16 再走自研
     # fp16 张量核（fp32 累加，39.7 TFLOP/s），厂商那侧 bf16→f32 是 34.8 且算对。
     # fp32 权重（参考实现那一档）走 ``f32_nk``，两者形状契约一样。
-    run = gemm.f32_nk if wt.dtype == torch.float32 else gemm.bf16_nk
+    run = gemm.f32_nk if wt.dtype == tt.float32 else gemm.bf16_nk
     if n < 8:
         # 与 ``torch.matmul`` 那条同样的理由（N < 8 时整 tile 大部分空转，补零到 8 列
         # 再切回是 13.4x，结果逐位相同）：这里补的是**行**——``[8, K]``，因为 nk 布局
         # 下每行才是连续的一整段权重，补列等于转置。
-        pad = torch.zeros((8, k), dtype=wt.dtype, device=wt.device)
+        pad = tt.zeros((8, k), dtype=wt.dtype, device=wt.device)
         pad[:n] = wt
         return run(lhs, pad, stream=stream)[:, :n]
     if n <= pack.LIB_MAX_N:
         return run(lhs, wt, stream=stream)
     out = run(lhs, wt[:pack.LIB_MAX_N], stream=stream)
-    full = torch.empty((rows, n), dtype=out.dtype, device=out.device)
+    full = tt.empty((rows, n), dtype=out.dtype, device=out.device)
     full[:, :pack.LIB_MAX_N] = out
     for start in range(pack.LIB_MAX_N, n, pack.LIB_MAX_N):
         stop = min(n, start + pack.LIB_MAX_N)
@@ -1829,8 +1828,8 @@ def _gemm_nk_rows(w: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
     return full
 
 
-def linear_prefill(w: torch.Tensor | QWeight,
-                   x: torch.Tensor) -> torch.Tensor:
+def linear_prefill(w: tt.Tensor | QWeight,
+                   x: tt.Tensor) -> tt.Tensor:
     """预填充分块投影（大 ``M``），此时 GEMM 胜过流式读权重。
 
     库只用在这张卡已知能算对的宽度内：输出列超过 :data:`pack.LIB_MAX_N` 时它的
@@ -1884,7 +1883,7 @@ def linear_prefill(w: torch.Tensor | QWeight,
 # 归一化
 
 
-def _pitch_rows(x: torch.Tensor, width: int) -> torch.Tensor:
+def _pitch_rows(x: tt.Tensor, width: int) -> tt.Tensor:
     """把 ``x`` 按它自己的行间距看作 ``[rows, width]``，不拷贝。
 
     ``x.reshape(-1, width)`` 是直觉写法，但在这里是错的：更宽缓冲区的一列切片不是
@@ -1900,12 +1899,12 @@ def _pitch_rows(x: torch.Tensor, width: int) -> torch.Tensor:
         reshape 过的（可能已拷贝）张量。
     """
     if x.dim() == 2 and x.stride(-1) == 1:
-        return torch.as_strided(x, (x.shape[0], width), (x.stride(0), 1))
+        return tt.as_strided(x, (x.shape[0], width), (x.stride(0), 1))
     return x.reshape(-1, width)
 
 
-def rms_norm(x: torch.Tensor, w: torch.Tensor, stride: int = 0,
-             eps: float = 1e-6) -> torch.Tensor:
+def rms_norm(x: tt.Tensor, w: tt.Tensor, stride: int = 0,
+             eps: float = 1e-6) -> tt.Tensor:
     """经融合内核做 ``x`` 最后一轴上的零中心 RMSNorm。
 
     Args:
@@ -1933,8 +1932,8 @@ def rms_norm(x: torch.Tensor, w: torch.Tensor, stride: int = 0,
     return _restore(out.view(x.shape), dtype)
 
 
-def rms_norm_gated(x: torch.Tensor, w: torch.Tensor, gate: torch.Tensor,
-                   eps: float = 1e-6) -> torch.Tensor:
+def rms_norm_gated(x: tt.Tensor, w: tt.Tensor, gate: tt.Tensor,
+                   eps: float = 1e-6) -> tt.Tensor:
     """经融合内核做按头的 RMSNorm，再乘 ``silu(gate)``。
 
     Args:
@@ -1963,9 +1962,9 @@ def rms_norm_gated(x: torch.Tensor, w: torch.Tensor, gate: torch.Tensor,
     return _restore(out.view(x.shape), dtype)
 
 
-def add_rms_norm(x: torch.Tensor, add: torch.Tensor, w: torch.Tensor,
-                 out: torch.Tensor, stride: int = 0,
-                 eps: float = 1e-6) -> torch.Tensor:
+def add_rms_norm(x: tt.Tensor, add: tt.Tensor, w: tt.Tensor,
+                 out: tt.Tensor, stride: int = 0,
+                 eps: float = 1e-6) -> tt.Tensor:
     """一次启动内完成「把残差加进 ``x`` 再做零中心 RMSNorm」。
 
     上游写法是两次启动、两遍读残差流；融合掉省下每次调用一次启动（按本卡 5.75 us
@@ -1999,8 +1998,8 @@ def add_rms_norm(x: torch.Tensor, add: torch.Tensor, w: torch.Tensor,
     return out
 
 
-def kv_quant(x: torch.Tensor, out_q: torch.Tensor,
-             out_s: torch.Tensor) -> torch.Tensor:
+def kv_quant(x: tt.Tensor, out_q: tt.Tensor,
+             out_s: tt.Tensor) -> tt.Tensor:
     """对 ``[M, N]`` 做对称 int8 量化，每行一个 fp32 scale，一次启动。
 
     替代 ``_quant`` 用的那条七算子 torch 链：后者每次调用约 82 us，而本卡的启动
@@ -2025,9 +2024,9 @@ def kv_quant(x: torch.Tensor, out_q: torch.Tensor,
     return out_q
 
 
-def kv_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch.Tensor,
-             slot: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor,
-             ksc: torch.Tensor, vsc: torch.Tensor) -> torch.Tensor:
+def kv_store(k: tt.Tensor, v: tt.Tensor, ks: tt.Tensor, vs: tt.Tensor,
+             slot: tt.Tensor, kc: tt.Tensor, vc: tt.Tensor,
+             ksc: tt.Tensor, vsc: tt.Tensor) -> tt.Tensor:
     """一次启动写入 k/v 缓存与它们的每头 scale。
 
     替代 ``FullAttn.__call__`` 里那四次 ``index_copy_``（k、v、kscale、vscale 各一次）：
@@ -2057,13 +2056,13 @@ def kv_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch.Tenso
     max_seq = int(kc.shape[1])
     _attn_ops().shim.kv_store(_ptr(k), _ptr(v), _ptr(ks), _ptr(vs), _ptr(slot), _ptr(kc),
                               _ptr(vc), _ptr(ksc), _ptr(vsc), nkv, hd, max_seq,
-                              1 if slot.dtype == torch.int64 else 0, _stream() or 0)
+                              1 if slot.dtype == tt.int64 else 0, _stream() or 0)
     return kc
 
 
-def kv_pool_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch.Tensor,
-                  slot: torch.Tensor, kc: torch.Tensor, vc: torch.Tensor,
-                  ksc: torch.Tensor, vsc: torch.Tensor, layer: int,
+def kv_pool_store(k: tt.Tensor, v: tt.Tensor, ks: tt.Tensor, vs: tt.Tensor,
+                  slot: tt.Tensor, kc: tt.Tensor, vc: tt.Tensor,
+                  ksc: tt.Tensor, vsc: tt.Tensor, layer: int,
                   head_major: bool) -> bool:
     """一次启动把一层的单行或多行 token 写进 paged k/v 池。
 
@@ -2093,9 +2092,9 @@ def kv_pool_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch.
     Raises:
         RuntimeError: 扩展不可用（此时不会返回 ``False``，而不是静默降级）。
     """
-    if (not k.is_cuda or not kc.is_cuda or k.dtype != torch.int8 or v.dtype != torch.int8
-            or ks.dtype != torch.float32 or vs.dtype != torch.float32
-            or slot.dtype not in (torch.int32, torch.int64)):
+    if (not k.is_cuda or not kc.is_cuda or k.dtype != tt.int8 or v.dtype != tt.int8
+            or ks.dtype != tt.float32 or vs.dtype != tt.float32
+            or slot.dtype not in (tt.int32, tt.int64)):
         return False
     if k.dim() == 2:
         rows, nkv, hd = 1, int(k.shape[0]), int(k.shape[1])
@@ -2115,13 +2114,13 @@ def kv_pool_store(k: torch.Tensor, v: torch.Tensor, ks: torch.Tensor, vs: torch.
     code = _attn_ops().shim.kv_pool_store(_ptr(k), _ptr(v), _ptr(ks), _ptr(vs), _ptr(slot),
                                           _ptr(kc), _ptr(vc), _ptr(ksc), _ptr(vsc), nkv, hd,
                                           nslots, int(layer), 1 if head_major else 0,
-                                          1 if slot.dtype == torch.int64 else 0, rows,
+                                          1 if slot.dtype == tt.int64 else 0, rows,
                                           _stream() or 0)
     return code == 0
 
 
-def silu_mul(gate: torch.Tensor, up: torch.Tensor,
-             out: torch.Tensor) -> torch.Tensor:
+def silu_mul(gate: tt.Tensor, up: tt.Tensor,
+             out: tt.Tensor) -> tt.Tensor:
     """一次启动算 ``out = silu(gate) * up``，即 SwiGLU 乘积。
 
     这里不为了把操作数弄连续而拷贝任何东西，这一条是承重的而不是洁癖。
@@ -2164,9 +2163,9 @@ def silu_mul(gate: torch.Tensor, up: torch.Tensor,
     return out
 
 
-def rope_apply(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor,
-               sin: torch.Tensor, q_out: torch.Tensor, k_out: torch.Tensor,
-               rotary_dim: int) -> torch.Tensor:
+def rope_apply(q: tt.Tensor, k: tt.Tensor, cos: tt.Tensor,
+               sin: tt.Tensor, q_out: tt.Tensor, k_out: tt.Tensor,
+               rotary_dim: int) -> tt.Tensor:
     """一次启动内旋转每个 q/k 头最前面 ``rotary_dim`` 个通道。
 
     Args:
@@ -2194,9 +2193,9 @@ def rope_apply(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor,
 # 注意力
 
 
-def _split_k(part_acc: torch.Tensor | None, part_ml: torch.Tensor | None,
-             shape: tuple[int, ...], like: torch.Tensor) -> tuple[torch.Tensor,
-                                                                  torch.Tensor]:
+def _split_k(part_acc: tt.Tensor | None, part_ml: tt.Tensor | None,
+             shape: tuple[int, ...], like: tt.Tensor) -> tuple[tt.Tensor,
+                                                                  tt.Tensor]:
     """返回 split-K 的暂存，调用方没给就分配。
 
     在这里分配正确但不可被图捕获：捕获路径要求缓冲区地址固定，所以每次重放都新
@@ -2213,21 +2212,21 @@ def _split_k(part_acc: torch.Tensor | None, part_ml: torch.Tensor | None,
     """
     split = caps().attn_split
     if part_acc is None:
-        part_acc = torch.zeros(*shape, split, like.shape[-1], dtype=torch.float32,
+        part_acc = tt.zeros(*shape, split, like.shape[-1], dtype=tt.float32,
                                device=like.device)
     if part_ml is None:
-        part_ml = torch.zeros(*shape, split, 2, dtype=torch.float32, device=like.device)
+        part_ml = tt.zeros(*shape, split, 2, dtype=tt.float32, device=like.device)
     return part_acc, part_ml
 
 
-def _attn_slice_call(q: torch.Tensor, gate: torch.Tensor, kcache: torch.Tensor,
-                     vcache: torch.Tensor, kscale: torch.Tensor, vscale: torch.Tensor,
-                     out: torch.Tensor, part_acc: torch.Tensor, part_ml: torch.Tensor,
+def _attn_slice_call(q: tt.Tensor, gate: tt.Tensor, kcache: tt.Tensor,
+                     vcache: tt.Tensor, kscale: tt.Tensor, vscale: tt.Tensor,
+                     out: tt.Tensor, part_acc: tt.Tensor, part_ml: tt.Tensor,
                      *, flat: int, nh: int, hd: int, rep: int, scale: float, draft: int,
-                     mask: torch.Tensor | None, mask_block: int, stride: int, max_seq: int,
+                     mask: tt.Tensor | None, mask_block: int, stride: int, max_seq: int,
                      stride_head: int, map_rows: int, ctx_anchor: int,
-                     pos2slot: torch.Tensor | None, ctx_lens: torch.Tensor | None,
-                     pos: torch.Tensor | None) -> None:
+                     pos2slot: tt.Tensor | None, ctx_lens: tt.Tensor | None,
+                     pos: tt.Tensor | None) -> None:
     """把一次注意力调用交给 C ABI 出口，几何不合就抛。
 
     四个公开入口只差 ``AttnLayout`` 的那几个数，所以它们在这一个函数里汇合——与设备侧
@@ -2273,11 +2272,11 @@ def _attn_slice_call(q: torch.Tensor, gate: torch.Tensor, kcache: torch.Tensor,
             f"stride={stride}/{stride_head} max_seq={max_seq} code={rc})")
 
 
-def attn_decode(q: torch.Tensor, gate: torch.Tensor, kcache: torch.Tensor,
-                vcache: torch.Tensor, kscale: torch.Tensor, vscale: torch.Tensor,
-                out: torch.Tensor, pos: torch.Tensor, rep: int, scale: float,
-                part_acc: torch.Tensor | None = None,
-                part_ml: torch.Tensor | None = None) -> torch.Tensor:
+def attn_decode(q: tt.Tensor, gate: tt.Tensor, kcache: tt.Tensor,
+                vcache: tt.Tensor, kscale: tt.Tensor, vscale: tt.Tensor,
+                out: tt.Tensor, pos: tt.Tensor, rep: int, scale: float,
+                part_acc: tt.Tensor | None = None,
+                part_ml: tt.Tensor | None = None) -> tt.Tensor:
     """经融合内核在稠密 int8 KV 缓存上算一个解码 token。
 
     Args:
@@ -2311,13 +2310,13 @@ def attn_decode(q: torch.Tensor, gate: torch.Tensor, kcache: torch.Tensor,
     return out
 
 
-def attn_paged(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
-               vpool: torch.Tensor, kscale: torch.Tensor, vscale: torch.Tensor,
-               pos2slot: torch.Tensor, out: torch.Tensor, pos: torch.Tensor,
+def attn_paged(q: tt.Tensor, gate: tt.Tensor, kpool: tt.Tensor,
+               vpool: tt.Tensor, kscale: tt.Tensor, vscale: tt.Tensor,
+               pos2slot: tt.Tensor, out: tt.Tensor, pos: tt.Tensor,
                max_pos: int, rep: int, scale: float,
-               part_acc: torch.Tensor | None = None,
-               part_ml: torch.Tensor | None = None,
-               head_major: bool = False) -> torch.Tensor:
+               part_acc: tt.Tensor | None = None,
+               part_ml: tt.Tensor | None = None,
+               head_major: bool = False) -> tt.Tensor:
     """在某一层的分页 int8 池上算一个解码 token。
 
     Args:
@@ -2358,13 +2357,13 @@ def attn_paged(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
     return out
 
 
-def attn_paged_batch(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
-                     vpool: torch.Tensor, kscale: torch.Tensor, vscale: torch.Tensor,
-                     slots: torch.Tensor, context_lens: torch.Tensor,
-                     out: torch.Tensor, max_seq: int, rep: int, scale: float,
-                     part_acc: torch.Tensor | None = None,
-                     part_ml: torch.Tensor | None = None,
-                     head_major: bool = False) -> torch.Tensor:
+def attn_paged_batch(q: tt.Tensor, gate: tt.Tensor, kpool: tt.Tensor,
+                     vpool: tt.Tensor, kscale: tt.Tensor, vscale: tt.Tensor,
+                     slots: tt.Tensor, context_lens: tt.Tensor,
+                     out: tt.Tensor, max_seq: int, rep: int, scale: float,
+                     part_acc: tt.Tensor | None = None,
+                     part_ml: tt.Tensor | None = None,
+                     head_major: bool = False) -> tt.Tensor:
     """整个桶的行一次启动算一个解码 token。
 
     Args:
@@ -2415,15 +2414,15 @@ def attn_paged_batch(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
     return out
 
 
-def attn_paged_multi_q(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
-                       vpool: torch.Tensor, kscale: torch.Tensor, vscale: torch.Tensor,
-                       slots: torch.Tensor, ctx_lens: torch.Tensor, out: torch.Tensor,
+def attn_paged_multi_q(q: tt.Tensor, gate: tt.Tensor, kpool: tt.Tensor,
+                       vpool: tt.Tensor, kscale: tt.Tensor, vscale: tt.Tensor,
+                       slots: tt.Tensor, ctx_lens: tt.Tensor, out: tt.Tensor,
                        max_seq: int, rep: int, scale: float,
-                       part_acc: torch.Tensor | None = None,
-                       part_ml: torch.Tensor | None = None,
-                       block_mask: torch.Tensor | None = None,
+                       part_acc: tt.Tensor | None = None,
+                       part_ml: tt.Tensor | None = None,
+                       block_mask: tt.Tensor | None = None,
                        mask_block: int = 64,
-                       head_major: bool = False) -> torch.Tensor:
+                       head_major: bool = False) -> tt.Tensor:
     """投机校验：每行 ``c`` 个草稿查询共用一遍历史读取。
 
     Args:
@@ -2477,8 +2476,8 @@ def attn_paged_multi_q(q: torch.Tensor, gate: torch.Tensor, kpool: torch.Tensor,
 # 门控 DeltaNet
 
 
-def conv1d_silu(conv_w: torch.Tensor, x: torch.Tensor, conv_state: torch.Tensor,
-                out: torch.Tensor) -> torch.Tensor:
+def conv1d_silu(conv_w: tt.Tensor, x: tt.Tensor, conv_state: tt.Tensor,
+                out: tt.Tensor) -> tt.Tensor:
     """单 token 的深度卷积（核 4）加 SiLU，同时平移窗口。
 
     Args:
@@ -2498,8 +2497,8 @@ def conv1d_silu(conv_w: torch.Tensor, x: torch.Tensor, conv_state: torch.Tensor,
     return out
 
 
-def conv1d_silu_seq(conv_w: torch.Tensor, x: torch.Tensor,
-                    conv_state: torch.Tensor) -> torch.Tensor:
+def conv1d_silu_seq(conv_w: tt.Tensor, x: tt.Tensor,
+                    conv_state: tt.Tensor) -> tt.Tensor:
     """同一个卷积跑在预填充分块上，窗口跨分块携带。
 
     Args:
@@ -2514,14 +2513,14 @@ def conv1d_silu_seq(conv_w: torch.Tensor, x: torch.Tensor,
         RuntimeError: 扩展不可用。
     """
     tokens, channels = int(x.shape[0]), int(x.shape[1])
-    out = torch.empty((tokens, channels), dtype=torch.float32, device=x.device)
+    out = tt.empty((tokens, channels), dtype=tt.float32, device=x.device)
     _conv_ops().shim.conv1d_silu_seq(_ptr(conv_w), _ptr(x), _ptr(conv_state), _ptr(out),
                                      tokens, channels, int(x.stride(0)), _stream() or 0)
     return out
 
 
-def conv1d_silu_batch(conv_w: torch.Tensor, x: torch.Tensor, conv_state: torch.Tensor,
-                      out: torch.Tensor) -> torch.Tensor:
+def conv1d_silu_batch(conv_w: tt.Tensor, x: tt.Tensor, conv_state: tt.Tensor,
+                      out: tt.Tensor) -> tt.Tensor:
     """批处理的深度因果卷积加 SiLU，每行一个窗口。
 
     Args:
@@ -2543,10 +2542,10 @@ def conv1d_silu_batch(conv_w: torch.Tensor, x: torch.Tensor, conv_state: torch.T
     return out
 
 
-def delta_prologue(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, b: torch.Tensor,
-                   a: torch.Tensor, neg_expA: torch.Tensor, dt_bias: torch.Tensor,
-                   q_out: torch.Tensor, k_out: torch.Tensor, v_out: torch.Tensor,
-                   beta: torch.Tensor, g: torch.Tensor, qscale: float,
+def delta_prologue(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor, b: tt.Tensor,
+                   a: tt.Tensor, neg_expA: tt.Tensor, dt_bias: tt.Tensor,
+                   q_out: tt.Tensor, k_out: tt.Tensor, v_out: tt.Tensor,
+                   beta: tt.Tensor, g: tt.Tensor, qscale: float,
                    rep: int) -> None:
     """单 token 的 q/k 归一化、头扩展与 beta/g 门，融合在一起。
 
@@ -2579,10 +2578,10 @@ def delta_prologue(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, b: torch.T
                                     _stream() or 0)
 
 
-def delta_prologue_batch(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                         b: torch.Tensor, a: torch.Tensor, neg_expA: torch.Tensor,
-                         dt_bias: torch.Tensor, q_out: torch.Tensor, k_out: torch.Tensor,
-                         v_out: torch.Tensor, beta: torch.Tensor, g: torch.Tensor,
+def delta_prologue_batch(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                         b: tt.Tensor, a: tt.Tensor, neg_expA: tt.Tensor,
+                         dt_bias: tt.Tensor, q_out: tt.Tensor, k_out: tt.Tensor,
+                         v_out: tt.Tensor, beta: tt.Tensor, g: tt.Tensor,
                          qscale: float, rep: int) -> None:
     """批处理版的 :func:`delta_prologue`，每个参数多一个前导行维度。
 
@@ -2629,10 +2628,10 @@ def delta_prologue_batch(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                                           _stream() or 0)
 
 
-def delta_prep_seq(qkv: torch.Tensor, b: torch.Tensor, a: torch.Tensor,
-                   neg_expA: torch.Tensor, dt_bias: torch.Tensor, q_out: torch.Tensor,
-                   k_out: torch.Tensor, v_out: torch.Tensor, beta: torch.Tensor,
-                   g: torch.Tensor, qscale: float, rep: int) -> None:
+def delta_prep_seq(qkv: tt.Tensor, b: tt.Tensor, a: tt.Tensor,
+                   neg_expA: tt.Tensor, dt_bias: tt.Tensor, q_out: tt.Tensor,
+                   k_out: tt.Tensor, v_out: tt.Tensor, beta: tt.Tensor,
+                   g: tt.Tensor, qscale: float, rep: int) -> None:
     """预填充的头预处理，写出分块扫描读取的头主序布局。
 
     Args:
@@ -2665,7 +2664,7 @@ def delta_prep_seq(qkv: torch.Tensor, b: torch.Tensor, a: torch.Tensor,
                                     _stream() or 0)
 
 
-def _delta_dims(st: torch.Tensor) -> tuple[int, int, int, int]:
+def _delta_dims(st: tt.Tensor) -> tuple[int, int, int, int]:
     """从状态张量读 ``(rows, heads, dk, dv)``。
 
     单行入口的状态是 ``[heads, dk, dv]``（decode 一行），批处理是 ``[B, heads, dk, dv]``。
@@ -2683,9 +2682,9 @@ def _delta_dims(st: torch.Tensor) -> tuple[int, int, int, int]:
     return 1, shape[0], shape[1], shape[2]
 
 
-def _delta_call(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor,
-                g: torch.Tensor, st: torch.Tensor, out: torch.Tensor,
-                record: torch.Tensor | None, slot: int) -> None:
+def _delta_call(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor, beta: tt.Tensor,
+                g: tt.Tensor, st: tt.Tensor, out: tt.Tensor,
+                record: tt.Tensor | None, slot: int) -> None:
     """把一次门控 delta 步交给 C ABI 出口。
 
     Args:
@@ -2702,8 +2701,8 @@ def _delta_call(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.T
                            _stream() or 0)
 
 
-def delta(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor,
-          g: torch.Tensor, st: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+def delta(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor, beta: tt.Tensor,
+          g: tt.Tensor, st: tt.Tensor, out: tt.Tensor) -> tt.Tensor:
     """门控 delta 的一个解码步，原地更新循环状态。
 
     Args:
@@ -2725,8 +2724,8 @@ def delta(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor,
     return out
 
 
-def delta_batch(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor,
-                g: torch.Tensor, st: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+def delta_batch(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor, beta: tt.Tensor,
+                g: tt.Tensor, st: tt.Tensor, out: tt.Tensor) -> tt.Tensor:
     """批处理的门控 delta 步，每个批条目一行状态。
 
     Args:
@@ -2748,9 +2747,9 @@ def delta_batch(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, beta: torch.T
     return out
 
 
-def delta_record(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                 beta: torch.Tensor, g: torch.Tensor, st: torch.Tensor,
-                 out: torch.Tensor, record: torch.Tensor, slot: int) -> torch.Tensor:
+def delta_record(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                 beta: tt.Tensor, g: tt.Tensor, st: tt.Tensor,
+                 out: tt.Tensor, record: tt.Tensor, slot: int) -> tt.Tensor:
     """推进一条 GDN 状态，并记录可重放的秩一更新。
 
     Args:
@@ -2768,10 +2767,10 @@ def delta_record(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return out
 
 
-def delta_batch_record(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                       beta: torch.Tensor, g: torch.Tensor, st: torch.Tensor,
-                       out: torch.Tensor, record: torch.Tensor,
-                       slot: int) -> torch.Tensor:
+def delta_batch_record(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                       beta: tt.Tensor, g: tt.Tensor, st: tt.Tensor,
+                       out: tt.Tensor, record: tt.Tensor,
+                       slot: int) -> tt.Tensor:
     """批量推进 GDN 状态，并逐行记录可重放的秩一更新。
 
     Args:
@@ -2789,8 +2788,8 @@ def delta_batch_record(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return out
 
 
-def delta_commit(base: torch.Tensor, record: torch.Tensor, st: torch.Tensor,
-                 steps: int) -> torch.Tensor:
+def delta_commit(base: tt.Tensor, record: tt.Tensor, st: tt.Tensor,
+                 steps: int) -> tt.Tensor:
     """从基态按顺序重放若干步 GDN 秩一更新。
 
     Args:
@@ -2811,12 +2810,12 @@ def delta_commit(base: torch.Tensor, record: torch.Tensor, st: torch.Tensor,
     return st
 
 
-def delta_normed(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                 b: torch.Tensor, a: torch.Tensor, neg_expA: torch.Tensor,
-                 dt_bias: torch.Tensor, z: torch.Tensor, nw: torch.Tensor,
-                 st: torch.Tensor, out: torch.Tensor, qscale: float,
-                 rep: int, record: torch.Tensor | None = None,
-                 slot: int = 0) -> torch.Tensor:
+def delta_normed(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                 b: tt.Tensor, a: tt.Tensor, neg_expA: tt.Tensor,
+                 dt_bias: tt.Tensor, z: tt.Tensor, nw: tt.Tensor,
+                 st: tt.Tensor, out: tt.Tensor, qscale: float,
+                 rep: int, record: tt.Tensor | None = None,
+                 slot: int = 0) -> tt.Tensor:
     """单解码 token 的头预处理、递推与门控输出归一化，一次启动。
 
     替代 ``delta_prologue`` -> ``delta`` -> ``rms_norm_gated`` 那条链：它每层每个
@@ -2862,12 +2861,12 @@ def delta_normed(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return out
 
 
-def delta_normed_seq(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                     b: torch.Tensor, a: torch.Tensor, neg_expA: torch.Tensor,
-                     dt_bias: torch.Tensor, z: torch.Tensor, nw: torch.Tensor,
-                     st: torch.Tensor, out: torch.Tensor, qscale: float,
-                     rep: int, record: torch.Tensor | None = None,
-                     slot: int = 0) -> torch.Tensor:
+def delta_normed_seq(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                     b: tt.Tensor, a: tt.Tensor, neg_expA: tt.Tensor,
+                     dt_bias: tt.Tensor, z: tt.Tensor, nw: tt.Tensor,
+                     st: tt.Tensor, out: tt.Tensor, qscale: float,
+                     rep: int, record: tt.Tensor | None = None,
+                     slot: int = 0) -> tt.Tensor:
     """c 个校验 token 的融合链，一次启动跑完整个投机窗口。
 
     算术与逐 token 调用 :func:`delta_normed` 完全相同，只是把 c 步串进同一个内核的
@@ -2923,7 +2922,7 @@ def delta_normed_seq(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
 # ``backends/reference`` 的同名实现。归一化不吃投影权重，所以留在这里。
 
 
-def _hyper_rows(x: torch.Tensor) -> torch.Tensor:
+def _hyper_rows(x: tt.Tensor) -> tt.Tensor:
     """把 ``[..., width]`` 摊平成内核要求的 ``[rows, width]`` 连续张量。
 
     不用 :func:`_pitch_rows`：那个按行间距做 ``as_strided`` 视图，而
@@ -2945,8 +2944,8 @@ def _hyper_rows(x: torch.Tensor) -> torch.Tensor:
     return x.reshape(-1, x.shape[-1])
 
 
-def hyper_norm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor,
-               hidden: int, hc: int, eps: float = 1e-6) -> torch.Tensor:
+def hyper_norm(x: tt.Tensor, w: tt.Tensor, out: tt.Tensor,
+               hidden: int, hc: int, eps: float = 1e-6) -> tt.Tensor:
     """经融合内核做分组零中心 RMSNorm：``hc`` 路流各自在 ``hidden`` 维上归一化。
 
     不复用 :func:`rms_norm`：那个对整条最后一维归一化，用在 4 路残差流上会把各路
@@ -2969,7 +2968,7 @@ def hyper_norm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor,
         ValueError: 某个操作数不是连续布局。
     """
     act = _compute_dtype(x)
-    gain = w if w.dtype == torch.float32 else w.to(torch.float32)
+    gain = w if w.dtype == tt.float32 else w.to(tt.float32)
     a = _hyper_rows(act)
     o = _hyper_rows(out)
     _attn_ops().shim.hyper_norm(_ptr(a), _ptr(gain.contiguous()), _ptr(o), int(a.shape[0]),
@@ -3009,7 +3008,7 @@ def _solve_block(rows: int) -> int:
     return 1
 
 
-def _solve_blocked(lower: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+def _solve_blocked(lower: tt.Tensor, rhs: tt.Tensor) -> tt.Tensor:
     """纯 torch 的块回代，作为 :func:`triangular_solve` 的回退。
 
     只在扩展不可用时使用。留着而不是删掉，因为它完全不需要工具链，所以一个能枚举
@@ -3029,27 +3028,27 @@ def _solve_blocked(lower: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
     """
     bn, rows, cols = rhs.shape
     block = _solve_block(rows)
-    out = torch.empty_like(rhs)
-    eye = torch.eye(block, dtype=rhs.dtype, device=rhs.device)
+    out = tt.empty_like(rhs)
+    eye = tt.eye(block, dtype=rhs.dtype, device=rhs.device)
     for start in range(0, rows, block):
         stop = start + block
         acc = rhs[:, start:stop, :]
         if start:
             # 已经解出的部分每块贡献一次 GEMM，正是它把串行深度从 rows 降到
             # rows/block。
-            acc = acc - torch.bmm(lower[:, start:stop, :start], out[:, :start, :])
+            acc = acc - tt.bmm(lower[:, start:stop, :start], out[:, :start, :])
         diag = lower[:, start:stop, start:stop]
         # ``eye`` 用广播而不是每块实体化：在预填充能到的批大小上，bn 份 256x256
         # fp32 块就是 64 MB。
         inv = eye.expand(bn, block, block)
         twice = 2.0 * inv
         for _ in range(max(1, (block - 1).bit_length())):
-            inv = torch.bmm(inv, twice - torch.bmm(diag, inv))
-        out[:, start:stop, :] = torch.bmm(inv, acc)
+            inv = tt.bmm(inv, twice - tt.bmm(diag, inv))
+        out[:, start:stop, :] = tt.bmm(inv, acc)
     return out
 
 
-def triangular_solve(lower: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+def triangular_solve(lower: tt.Tensor, rhs: tt.Tensor) -> tt.Tensor:
     """为单位下三角 ``A`` 解 ``A X = B``，完全不调库。
 
     ``torch.linalg.solve_triangular`` 和别的 ``linalg`` 求解路径在这个平台上都用
@@ -3247,7 +3246,7 @@ def caps() -> Caps:
         device_name=_device_name(),
         arch=_arch(),
         native=native,
-        act_dtype=torch.bfloat16,
+        act_dtype=tt.bfloat16,
         weight_dtype=pack.WEIGHT_DTYPE,
         graph=_GRAPH_VERIFIED and _DECODE_OPS <= native,
         autotune=True,
@@ -3260,7 +3259,7 @@ def caps() -> Caps:
 
 
 @functools.lru_cache(maxsize=1)
-def _resolve_device() -> torch.device:
+def _resolve_device() -> tt.device:
     """返回本后端所有分配所在的设备。
 
     Returns:
@@ -3305,6 +3304,7 @@ def ops() -> Ops:
     """
     # 先调 ``probe()``：没有卡的主机绝不能走到构建路径，因为一次失败的尝试什么都不会
     # 编出来，却会记忆化一个读起来像工具链问题的错误。
+    from backends import reference                       # noqa: PLC0415 - 惰性：只有缺内核时才需要它
     if not usable():
         return reference.fill(Ops(), caps())
     return reference.fill(_OPS, caps())

@@ -43,7 +43,7 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 #: Qwen3.5 的 ``rope_parameters.mrope_section``：11/11/10，合计
 #: ``rotary_dim/2 = 32``（H 是 11、W 是 10，因为 T 拿走三的倍数，即 32 个
@@ -51,9 +51,9 @@ import torch
 MROPE_SECTION = (11, 11, 10)
 
 
-def mrope_cos_sin(positions: torch.Tensor, inv_freq: torch.Tensor,
+def mrope_cos_sin(positions: tt.Tensor, inv_freq: tt.Tensor,
                   mrope_section: tuple[int, int, int] = MROPE_SECTION
-                  ) -> tuple[torch.Tensor, torch.Tensor]:
+                  ) -> tuple[tt.Tensor, tt.Tensor]:
     """把 ``[3, C]`` 的位置轴合成为图像 prompt 的逐 token cos/sin。
 
     合成方式和参考实现一致：T 填满所有频率，然后 H 覆写
@@ -75,7 +75,7 @@ def mrope_cos_sin(positions: torch.Tensor, inv_freq: torch.Tensor,
     pos = positions
     if pos.dim() == 1:                      # 单个位置三元组
         pos = pos.reshape(3, 1)
-    freqs = pos.to(torch.float32)[..., None] * inv_freq.to(pos.device)
+    freqs = pos.to(tt.float32)[..., None] * inv_freq.to(pos.device)
     # freqs: [3, C, half]；T 是底，H/W 覆写各自交错的位置。
     out = freqs[0].clone()
     for dim, offset in ((1, 1), (2, 2)):
@@ -83,11 +83,11 @@ def mrope_cos_sin(positions: torch.Tensor, inv_freq: torch.Tensor,
         idx = slice(offset, length, 3)
         out[..., idx] = freqs[dim][..., idx]
     c, s = out.cos(), out.sin()
-    return torch.cat([c, c], -1), torch.cat([s, s], -1)
+    return tt.cat([c, c], -1), tt.cat([s, s], -1)
 
 
-def scatter_image_embeds(x: torch.Tensor, embeds: torch.Tensor,
-                         spans: list[tuple[int, int]], start: int, end: int) -> torch.Tensor:
+def scatter_image_embeds(x: tt.Tensor, embeds: tt.Tensor,
+                         spans: list[tuple[int, int]], start: int, end: int) -> tt.Tensor:
     """用视觉塔的嵌入覆写某个预填充分块的图像行。
 
     每个 span 与分块的重叠部分才会被拷贝，而写进 ``embeds`` 的偏移是 span 在

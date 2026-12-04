@@ -51,8 +51,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import torch
-from torch import nn
+from backends import framework as tt
+nn = tt.nn
 
 from models.qwen4exp.blocks import DecoderLayer
 from models.qwen4exp.config import TextConfig
@@ -194,7 +194,7 @@ class MTP(nn.Module):
         )])
         self.hyper_connection_mixer = GatedResidual(config, use_combine=False)
 
-    def embed_projection(self, token_embed: torch.Tensor) -> torch.Tensor:
+    def embed_projection(self, token_embed: tt.Tensor) -> tt.Tensor:
         """把 token 嵌入投影成块输出候选，``[B, S, H]``。
 
         Args:
@@ -212,7 +212,7 @@ class MTP(nn.Module):
                 f"{tuple(token_embed.shape)}.")
         return self.fc_embedding(self.pre_fc_norm_embedding(token_embed))
 
-    def hidden_projection(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def hidden_projection(self, hidden_states: tt.Tensor) -> tt.Tensor:
         """把 4 路残差流投影成草稿层的输入，``[B, S, hc*H]``。
 
         ``pre_fc_norm_hidden`` 是**按整条 10240 维**做一次 RMSNorm（不是按 2560
@@ -239,13 +239,13 @@ class MTP(nn.Module):
         branches = normed.view(*lead, hc, hidden)
         return self.fc_hidden(branches).reshape(*lead, hc * hidden)
 
-    def run(self, token_embed: torch.Tensor, hidden_states: torch.Tensor,
-            position_embeddings, attention_mask: torch.Tensor,
+    def run(self, token_embed: tt.Tensor, hidden_states: tt.Tensor,
+            position_embeddings, attention_mask: tt.Tensor,
             cache: AttentionCache | None = None,
             step: int = 0, add_embedding: bool | None = None,
             index_plan: DraftIndexPlan | None = None,
             combine: callable | None = None
-            ) -> tuple[torch.Tensor, torch.Tensor, AttentionCache]:
+            ) -> tuple[tt.Tensor, tt.Tensor, AttentionCache]:
         """跑 ``S`` 行草稿层，返回 ``(sample, multi, cache)``。
 
         这是唯一的执行入口：预填充（``S = n``，只关心把 KV 建起来）与草稿单步
@@ -302,11 +302,11 @@ class MTP(nn.Module):
             pending["injection_weights"])
         return sample, multi, state["attn_cache"]
 
-    def prefill(self, token_embed: torch.Tensor, hidden_states: torch.Tensor,
-                position_embeddings, attention_mask: torch.Tensor,
+    def prefill(self, token_embed: tt.Tensor, hidden_states: tt.Tensor,
+                position_embeddings, attention_mask: tt.Tensor,
                 cache: AttentionCache | None = None,
                 combine: callable | None = None
-                ) -> tuple[torch.Tensor, AttentionCache]:
+                ) -> tuple[tt.Tensor, AttentionCache]:
         """用主模型在整段 prompt 上的未塌缩状态建起草稿层的 KV。
 
         草稿层在位置 ``p`` 的 query 要看 ``[0, p]`` 上**它自己**算出来的 K/V，而那些
@@ -346,10 +346,10 @@ class MTP(nn.Module):
             cache=cache, step=0, add_embedding=True, combine=combine)
         return sample, cache
 
-    def append(self, token_embed: torch.Tensor, hidden_states: torch.Tensor,
-               position_embeddings, attention_mask: torch.Tensor,
+    def append(self, token_embed: tt.Tensor, hidden_states: tt.Tensor,
+               position_embeddings, attention_mask: tt.Tensor,
                cache: AttentionCache, combine: callable | None = None
-               ) -> tuple[torch.Tensor, AttentionCache]:
+               ) -> tuple[tt.Tensor, AttentionCache]:
         """往已有的草稿缓存尾部追加 ``S`` 个位置，返回末端输出与新缓存。
 
         这是「一轮投机结束后把接受下来的 token 补进草稿层」的那一步。它和

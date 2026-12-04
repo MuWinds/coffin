@@ -34,7 +34,7 @@ import os
 import time
 from pathlib import Path
 
-import torch
+from backends import framework as tt
 
 from backends import device as _device
 from models.qwen35.batch import (MULTI_Q_WIRED, batch_proj, multi_q_ready,
@@ -229,19 +229,19 @@ class Qwen35:
         self._scratch_blocks: list[int] = []
         self._row_tables: dict[int, tuple] = {}
         self._sentinel_token = 0
-        self.pos = torch.zeros(1, dtype=torch.long, device=_device)
+        self.pos = tt.zeros(1, dtype=tt.long, device=_device)
         self.pos1 = self.pos[:1]
-        self.mask_idx = torch.arange(max_seq, dtype=torch.long, device=_device)
+        self.mask_idx = tt.arange(max_seq, dtype=tt.long, device=_device)
         #: 正在解码的请求的逐行 mRoPE 偏移：token ``i`` 的 mRoPE 位置是
         #: ``i + rope_delta``。纯文本请求为 0（三根轴退化成 1 维，这就是恒等），
         #: 含图像的 prompt 之后是恒定的 ``MMInput.rope_delta``——图像块结束于
         #: ``max(h, w) / merge``，而只消耗了 ``h*w/merge**2`` 个 token，所以此后位置
         #: 会跑在 token 下标前面。把它保持成捕获图里的*缓冲区加法*，解码才能仍然只是
         #: 一次重放：只有 cos/sin 那一行动，每个 KV 槽位仍按 token 下标寻址。
-        self.rope_delta = torch.zeros(1, dtype=torch.long, device=_device)
+        self.rope_delta = tt.zeros(1, dtype=tt.long, device=_device)
         self.rope_delta1 = self.rope_delta[:1]
-        self.token_in = torch.zeros(1, dtype=torch.long, device=_device)
-        self.logits_out = torch.zeros(self.vocab, dtype=D, device=_device)
+        self.token_in = tt.zeros(1, dtype=tt.long, device=_device)
+        self.logits_out = tt.zeros(self.vocab, dtype=D, device=_device)
         self.logits_single = self.logits_out
         self._graph = None
 
@@ -264,13 +264,13 @@ class Qwen35:
         # 投机校验的状态；覆盖它的图由 ``capture_verify`` 按 ``verify_c`` 最终定下的
         # 宽度捕获。
         hidden = self.cfg["hidden_size"]
-        self.h_prev = torch.zeros(hidden, dtype=D, device=_device)
+        self.h_prev = tt.zeros(hidden, dtype=D, device=_device)
         self.verify_c = 4
-        self.verify_off = torch.arange(self.verify_c, dtype=torch.long, device=_device)
-        self.verify_toks = torch.zeros(self.verify_c, dtype=torch.long, device=_device)
-        self.verify_pos = torch.zeros(self.verify_c, dtype=torch.long, device=_device)
-        self.verify_hidden = torch.zeros(self.verify_c, hidden, dtype=D, device=_device)
-        self.verify_logits = torch.zeros(self.verify_c, self.vocab, dtype=D, device=_device)
+        self.verify_off = tt.arange(self.verify_c, dtype=tt.long, device=_device)
+        self.verify_toks = tt.zeros(self.verify_c, dtype=tt.long, device=_device)
+        self.verify_pos = tt.zeros(self.verify_c, dtype=tt.long, device=_device)
+        self.verify_hidden = tt.zeros(self.verify_c, hidden, dtype=D, device=_device)
+        self.verify_logits = tt.zeros(self.verify_c, self.vocab, dtype=D, device=_device)
         self._verify_graph = None
 
         # 上一次 ``spec_generate`` 的接受统计，由 ``spec_stats`` 读取。
@@ -311,16 +311,16 @@ class Qwen35:
         self.decode_capacity = capacity - 1
         self.prefill_row = capacity - 1
         self.mtp_prefill = False        # 投机解码只有单流
-        self.pos = torch.zeros(capacity, dtype=torch.long, device=_device)
+        self.pos = tt.zeros(capacity, dtype=tt.long, device=_device)
         self.pos1 = self.pos[self.prefill_row:self.prefill_row + 1]
-        self.rope_delta = torch.zeros(capacity, dtype=torch.long, device=_device)
+        self.rope_delta = tt.zeros(capacity, dtype=tt.long, device=_device)
         self.rope_delta1 = self.rope_delta[self.prefill_row:self.prefill_row + 1]
-        self.token_in = torch.zeros(capacity, dtype=torch.long, device=_device)
-        self.logits_out = torch.zeros(capacity, self.vocab, dtype=D, device=_device)
+        self.token_in = tt.zeros(capacity, dtype=tt.long, device=_device)
+        self.logits_out = tt.zeros(capacity, self.vocab, dtype=D, device=_device)
         self.logits_single = self.logits_out[self.prefill_row]
         # 阶段 3 批处理注意力内核用的逐行注意力窗口长度（``pos+1``）；用 int32 是因为
         # 内核要在设备上读它。
-        self.ctx_lens = torch.ones(capacity, dtype=torch.int32, device=_device)
+        self.ctx_lens = tt.ones(capacity, dtype=tt.int32, device=_device)
         for layer in self.layers:
             layer.mix.enable_batching(capacity, self.prefill_row)
         self._row_tables.clear()
@@ -422,7 +422,7 @@ class Qwen35:
                                       quant=quant, dtype=dtype)
         return self.vision
 
-    def image_embeds(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+    def image_embeds(self, pixel_values: tt.Tensor, grid_thw: tt.Tensor) -> tt.Tensor:
         """把一批图像编码成 LLM token 嵌入 ``[Σtokens, hidden]``。
 
         结果就是 prompt 顺序，恰好是 prompt 里
@@ -447,11 +447,11 @@ class Qwen35:
         if self.vision is None:
             raise RuntimeError("vision tower not enabled (enable_vision())")
         pv = pixel_values.to(device=_device, dtype=WF)
-        gt = grid_thw.to(device=_device, dtype=torch.long)
-        with torch.no_grad():
+        gt = grid_thw.to(device=_device, dtype=tt.long)
+        with tt.no_grad():
             return self.vision(pv, gt).to(D)
 
-    def snapshot_linear_states(self, row: int = 0) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
+    def snapshot_linear_states(self, row: int = 0) -> dict[int, tuple[tt.Tensor, tt.Tensor]]:
         """克隆 ``row`` 那一行上每个线性注意力层的循环状态和卷积状态。
 
         前缀共享需要它：缓存的 KV 前缀只有连同产生它的循环状态一起才能复用，因为
@@ -467,7 +467,7 @@ class Qwen35:
             调用方可以让它们活过下一次预填充。
 
         """
-        out: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        out: dict[int, tuple[tt.Tensor, tt.Tensor]] = {}
         for i, layer in enumerate(self.layers):
             mix = layer.mix
             if isinstance(mix, LinearAttn):
@@ -525,8 +525,8 @@ class Qwen35:
                 mix.conv_state[row].zero_()
         self.rope_delta[row].zero_()
 
-    def _project_logits(self, h: torch.Tensor, out: torch.Tensor | None = None, *,
-                        prefill: bool = False) -> torch.Tensor:
+    def _project_logits(self, h: tt.Tensor, out: tt.Tensor | None = None, *,
+                        prefill: bool = False) -> tt.Tensor:
         """把归一化后的末层隐状态投到完整词表 logits；TP 切分头时自动设备侧拼接。
 
         Args:
@@ -545,14 +545,14 @@ class Qwen35:
             return out
         return local
 
-    def _run_tp4_all_layers(self, x: torch.Tensor, rows: int, is_1d: bool,
-                            row_off: int, pos: torch.Tensor,
-                            ctx_lens: torch.Tensor | None,
-                            rope_delta: torch.Tensor | None,
-                            map_rows: int) -> torch.Tensor | None:
+    def _run_tp4_all_layers(self, x: tt.Tensor, rows: int, is_1d: bool,
+                            row_off: int, pos: tt.Tensor,
+                            ctx_lens: tt.Tensor | None,
+                            rope_delta: tt.Tensor | None,
+                            map_rows: int) -> tt.Tensor | None:
         """单次 C ABI 调用连续执行全部层的 TP4 解码，消除层间 Python 循环与四卡偏斜。"""
         if (self.pipe is not None or not self.layers or rows < 1 or rows > 8
-                or not x.is_cuda or x.dtype != torch.bfloat16):
+                or not x.is_cuda or x.dtype != tt.bfloat16):
             return None
         pool = self.pool
         if pool is None:
@@ -582,8 +582,8 @@ class Qwen35:
                 kinds[i] = 0 if layer.type == "linear_attention" else 1
                 mix_h[i] = layer._tp4_mix_handle
                 moe_h[i] = layer._tp4_moe_handle
-            h_buf = torch.empty((8, self.hidden), dtype=torch.bfloat16, device=x.device)
-            c_buf = torch.empty((8, self.hidden), dtype=torch.bfloat16, device=x.device)
+            h_buf = tt.empty((8, self.hidden), dtype=tt.bfloat16, device=x.device)
+            c_buf = tt.empty((8, self.hidden), dtype=tt.bfloat16, device=x.device)
             plan = (
                 sig,
                 (shim, p2p, stream_fn, n, kinds, mix_h, moe_h,
@@ -742,7 +742,7 @@ class Qwen35:
             self.h_prev_b.zero_()
             self.mtp.b_pos.zero_()
 
-    def logits(self, token: int) -> torch.Tensor:
+    def logits(self, token: int) -> tt.Tensor:
         """让一个 token 走一遍未捕获的前向，返回它的 logits。
 
         捕获解码路径的即时执行参考，``prefill`` 也用它处理短到不值得批处理的 prompt。
@@ -761,11 +761,11 @@ class Qwen35:
         self._forward()
         return self.logits_single
 
-    @torch.no_grad()
+    @tt.no_grad()
     def prefill(self, tokens: list[int], chunk: int = 2048,
                 spec_row: int | None = None,
                 mm: "MMInput | None" = None,
-                need_logits: bool = True) -> torch.Tensor | None:
+                need_logits: bool = True) -> tt.Tensor | None:
         """用批处理 GEMM 处理整个 prompt；返回最后一个 token 的 logits。
 
         ``chunk`` 就是 GEMM 的 M，它很值钱：fp16 上的库 GEMM 在 M=256 时约
@@ -846,7 +846,7 @@ class Qwen35:
                 for t in tokens:
                     lg = self.logits(int(t))
                 return lg
-            toks = torch.tensor(tokens, dtype=torch.long, device=_device)
+            toks = tt.tensor(tokens, dtype=tt.long, device=_device)
             ctx = (self.cos_tbl, self.sin_tbl, self.mask_idx)
             # 块宽按段间载荷定：C 行 hidden 是 C*H*4 字节，C=512 时 4 MB，接收缓冲
             # （32 MB）装得下整批分片，不用等对端边收边放。
@@ -870,7 +870,7 @@ class Qwen35:
                 else:
                     x = self.pipe.await_relay((c1 - c0, self.hidden),
                                               self.pipe.rank - 1, _device, D)
-                positions = torch.arange(pos0 + c0, pos0 + c1, device=_device)
+                positions = tt.arange(pos0 + c0, pos0 + c1, device=_device)
                 _tl = time.perf_counter()
                 for layer in self.layers:
                     x = layer.prefill(x, positions, ctx, None)
@@ -909,7 +909,7 @@ class Qwen35:
                                                  _device, D)
             return self.lm_head(self.norm(last_row))
 
-        toks = torch.tensor(tokens, dtype=torch.long, device=_device)
+        toks = tt.tensor(tokens, dtype=tt.long, device=_device)
         ctx = (self.cos_tbl, self.sin_tbl, self.mask_idx)
         Q = PREFILL_ATTN_TILE
         last = None
@@ -920,7 +920,7 @@ class Qwen35:
             else:
                 x = self.pipe.await_relay((c1 - c0, self.hidden), self.pipe.rank - 1,
                                           _device, D)
-            positions = torch.arange(pos0 + c0, pos0 + c1, device=_device)
+            positions = tt.arange(pos0 + c0, pos0 + c1, device=_device)
             # 因果注意力的查询切块：每块只读到自己的最后一个位置，score 块里被掩掉的那
             # 一半因此根本不会被构造。切块坐标在主机侧算成整数，每层不会多一次设备同步。
             # key 范围和查询范围都是*绝对*位置，缓存切片和 mask_idx 就是按它索引的。
@@ -953,7 +953,7 @@ class Qwen35:
                 m1 = min(c1, n - 1)
                 if m1 > c0:
                     self.mtp.prefill(x[:m1 - c0], toks[c0 + 1:m1 + 1],
-                                     torch.arange(pos0 + c0, pos0 + m1, device=_device),
+                                     tt.arange(pos0 + c0, pos0 + m1, device=_device),
                                      layer_ctx,
                                      rope=None if rope is None
                                      else (rope[0][:m1 - c0], rope[1][:m1 - c0]))
@@ -963,7 +963,7 @@ class Qwen35:
                 if m1 > c0:
                     self.mtp.prefill_row(
                         spec_row, x[:m1 - c0], toks[c0 + 1:m1 + 1],
-                        torch.arange(pos0 + c0, pos0 + m1, device=_device), layer_ctx,
+                        tt.arange(pos0 + c0, pos0 + m1, device=_device), layer_ctx,
                         rope=None if rope is None
                         else (rope[0][:m1 - c0], rope[1][:m1 - c0]))
             last = x[-1]
@@ -984,7 +984,7 @@ class Qwen35:
             raise RuntimeError("pipeline prefill must take the per-token path")
         return self._project_logits(self.norm(last))
 
-    @torch.no_grad()
+    @tt.no_grad()
     def prefill_group(self, seqs: list, snapshot_interval: int | None = None):
         """用一次前向预填充多个 prompt。
 
@@ -1105,7 +1105,7 @@ class Qwen35:
             if tail:
                 plans.append(tail)
 
-        last_hidden: list[torch.Tensor | None] = [None] * n
+        last_hidden: list[tt.Tensor | None] = [None] * n
         Q = PREFILL_ATTN_TILE
         # 流水线：只有首段做嵌入，其余段从上一段收 hidden；每个分块跑完本段的层之后
         # 立刻把 hidden 转发给下一段。这与单序列 ``prefill`` 的收尾是同一套约定，
@@ -1116,8 +1116,8 @@ class Qwen35:
         world = 1 if pipe is None else pipe.world_size
         first = stage == 0
         for chunk in plans:
-            parts: list[torch.Tensor] = []
-            positions: list[torch.Tensor] = []
+            parts: list[tt.Tensor] = []
+            positions: list[tt.Tensor] = []
             ropes: list[tuple | None] = []
             tiles: list[list | None] = []
             starts = [0]
@@ -1127,8 +1127,8 @@ class Qwen35:
                 mm_i = mm_list[i]
                 if first:
                     ids = list(seqs[i].token_ids[base:base + length])
-                    emb = self.embed.lookup(torch.as_tensor(
-                        ids, dtype=torch.long, device=_device))
+                    emb = self.embed.lookup(tt.as_tensor(
+                        ids, dtype=tt.long, device=_device))
                     if mm_i is not None:
                         emb = scatter_image_embeds(emb, mm_i.embeds, mm_i.spans,
                                                    base, base + length)
@@ -1139,8 +1139,8 @@ class Qwen35:
                     parts.append(emb)
                 else:
                     ropes.append(None)
-                positions.append(torch.arange(base, base + length,
-                                              dtype=torch.long, device=_device))
+                positions.append(tt.arange(base, base + length,
+                                              dtype=tt.long, device=_device))
                 # 绝对 key 范围：始终提供切块坐标，消除短分块在 FullAttn 里的 D2H 同步。
                 tiles.append(
                     [(q0, min(q0 + Q, length), base, base + min(q0 + Q, length))
@@ -1148,7 +1148,7 @@ class Qwen35:
                 starts.append(starts[-1] + length)
             total = starts[-1]
             if first:
-                x = torch.cat(parts, dim=0)
+                x = tt.cat(parts, dim=0)
             else:
                 x = pipe.await_relay((total, self.hidden), stage - 1, _device, D)
 
@@ -1165,7 +1165,7 @@ class Qwen35:
                     ctx_k = ctx if ropes[k] is None else ctx + (ropes[k],)
                     pieces.append(layer.prefill_group_state(
                         mix, proj_k, positions[k], ctx_k, tiles[k], rows[i]))
-                out = layer.prefill_group_out(mix, torch.cat(pieces, dim=0))
+                out = layer.prefill_group_out(mix, tt.cat(pieces, dim=0))
                 x = x + layer.mlp.prefill(layer.norm_after_add(x, out))
 
             if stage + 1 < world:
@@ -1181,11 +1181,11 @@ class Qwen35:
                     length = c1 - c0
                     if length > 1:
                         h = x[starts[k]:starts[k + 1] - 1]
-                        nxt = torch.as_tensor(
+                        nxt = tt.as_tensor(
                             list(seqs[i].token_ids[base + 1:base + length]),
-                            dtype=torch.long, device=_device)
-                        pos = torch.arange(base, base + length - 1,
-                                           dtype=torch.long, device=_device)
+                            dtype=tt.long, device=_device)
+                        pos = tt.arange(base, base + length - 1,
+                                           dtype=tt.long, device=_device)
                         self.mtp.prefill_row(rows[i], h, nxt, pos, ctx)
                     if c1 == suffix[i]:
                         self.h_prev_b[rows[i]].copy_(x[starts[k + 1] - 1])
@@ -1205,7 +1205,7 @@ class Qwen35:
             # 矩阵算出来的 logits 形状完全正确、内容却是另一份矩阵——而单条请求走
             # ``logits()`` 不会经过这里，所以这个错只在两条以上并发请求被分组预填充
             # 时才现形。绑定模型上 ``lm_head is embed``，改成它不改变任何数值。
-            last = torch.stack([self.norm(h) for h in last_hidden])
+            last = tt.stack([self.norm(h) for h in last_hidden])
             if n in (2, 4, 8):
                 logits = self._project_logits(last, prefill=True)
                 return [logits[i] for i in range(n)], states_at
@@ -1213,7 +1213,7 @@ class Qwen35:
         # 流水线：末段算完把每条序列的最后一个 hidden 回传给其余各段，各段用自己那份
         # ``lm_head`` 算 logits —— 与单序列 ``prefill`` 的收尾同一套约定。这样每段
         # 返回的 logits 一致，非首段也不需要 ``embed``（它在这些段上是 None）。
-        last = torch.stack([h for h in last_hidden])
+        last = tt.stack([h for h in last_hidden])
         if stage == world - 1:
             for dst in range(world - 1):
                 pipe.relay(last, dst)
@@ -1255,7 +1255,7 @@ class Qwen35:
             self.mtp.capture_draft((self.cos_tbl, self.sin_tbl, self.mask_idx))
             self.reset()
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def set_rows(self, tokens, positions, slot_rows=None, row_indices=None) -> None:
         """为活跃序列铺好一个解码步。
 
@@ -1294,12 +1294,12 @@ class Qwen35:
         if any(r < 0 or r >= self.decode_capacity for r in rows):
             raise ValueError(f"row out of 0..{self.decode_capacity - 1}: {rows}")
         if rows == list(range(n)):
-            self.token_in[:n].copy_(torch.as_tensor(tokens, dtype=torch.long, device=_device))
-            pos_t = torch.as_tensor(positions, dtype=torch.long, device=_device)
+            self.token_in[:n].copy_(tt.as_tensor(tokens, dtype=tt.long, device=_device))
+            pos_t = tt.as_tensor(positions, dtype=tt.long, device=_device)
             self.pos[:n].copy_(pos_t)
             # 绝对位置 P 意味着位置 0..P 都存在，也就是 P+1 个 key：批处理注意力内核
             # 只在自己这一行的窗口上循环。
-            self.ctx_lens[:n].copy_(pos_t.to(torch.int32).add_(1))
+            self.ctx_lens[:n].copy_(pos_t.to(tt.int32).add_(1))
         else:
             for r, tok, pos in zip(rows, tokens, positions):
                 self.token_in[r] = tok
@@ -1397,8 +1397,8 @@ class Qwen35:
             if self.ctx_lens is not None:
                 self.ctx_lens[row] = 1
 
-    @torch.inference_mode()
-    def decode_batch(self, rows: int, bucket: int, pad_rows=()) -> torch.Tensor:
+    @tt.inference_mode()
+    def decode_batch(self, rows: int, bucket: int, pad_rows=()) -> tt.Tensor:
         """重放 ``bucket`` 对应的图；返回全部 ``bucket`` 行的 logits。
 
         runner 让每个序列待在固定的解码行上，所以一个 bucket 的活行不必连续；
@@ -1431,8 +1431,8 @@ class Qwen35:
         graph.replay()
         return self.logits_out[:bucket]
 
-    @torch.inference_mode()
-    def decode_batch_eager(self, rows: int, bucket: int, pad_rows=()) -> torch.Tensor:
+    @tt.inference_mode()
+    def decode_batch_eager(self, rows: int, bucket: int, pad_rows=()) -> tt.Tensor:
         """即时执行 ``bucket`` 行的批处理解码，不用捕获图。
 
         给那些绝不能捕获的后端用的入口：SCOW 的驱动把图重放搞坏到能损坏显卡，所以
@@ -1570,13 +1570,13 @@ class Qwen35:
         self.spec_buckets = buckets
         hidden = self.cfg["hidden_size"]
         vocab = self.vocab
-        self.verify_toks_b = torch.zeros(cap, width, dtype=torch.long, device=_device)
-        self.verify_pos_b = torch.zeros(cap, width, dtype=torch.long, device=_device)
-        self.verify_hidden_b = torch.zeros(cap, width, hidden, dtype=D, device=_device)
-        self.verify_logits_b = torch.zeros(cap, width, vocab, dtype=D, device=_device)
-        self.spec_toks_b = torch.zeros(cap, width, dtype=torch.long, device=_device)
-        self.spec_logits_b = torch.zeros(cap, vocab, dtype=D, device=_device)
-        self.h_prev_b = torch.zeros(cap, hidden, dtype=D, device=_device)
+        self.verify_toks_b = tt.zeros(cap, width, dtype=tt.long, device=_device)
+        self.verify_pos_b = tt.zeros(cap, width, dtype=tt.long, device=_device)
+        self.verify_hidden_b = tt.zeros(cap, width, hidden, dtype=D, device=_device)
+        self.verify_logits_b = tt.zeros(cap, width, vocab, dtype=D, device=_device)
+        self.spec_toks_b = tt.zeros(cap, width, dtype=tt.long, device=_device)
+        self.spec_logits_b = tt.zeros(cap, vocab, dtype=D, device=_device)
+        self.h_prev_b = tt.zeros(cap, hidden, dtype=D, device=_device)
         bs = int(block_size or self.pool.bs)
         self.mtp.enable_spec_batch(
             self.batch_capacity, buckets,
@@ -1663,7 +1663,7 @@ class Qwen35:
                 pieces = [mix.verify_batch_step(qkv[:, j], z[:, j], b[:, j], a[:, j], j)
                           for j in range(c)]
                 out = wide_proj(mix.out_proj,
-                                torch.stack(pieces, dim=1).reshape(total, -1))
+                                tt.stack(pieces, dim=1).reshape(total, -1))
                 if s is not None:
                     lap("recur", s)
                     s = runtime.Event()
@@ -1686,7 +1686,7 @@ class Qwen35:
                     pieces = [mix.verify_batch_step(qg[:, j], k[:, j], v[:, j],
                                                     poss[:, j], ctx)
                               for j in range(c)]
-                    out = torch.stack(pieces, dim=1).reshape(total, -1)
+                    out = tt.stack(pieces, dim=1).reshape(total, -1)
                 if s is not None:
                     lap("attn", s)
                     s = runtime.Event()
@@ -1727,7 +1727,7 @@ class Qwen35:
         for j in range(c):
             toks = self.verify_toks_b[:rows, j]
             poss = self.verify_pos_b[:rows, j]
-            self.ctx_lens[:rows].copy_(poss.to(torch.int32).add_(1))
+            self.ctx_lens[:rows].copy_(poss.to(tt.int32).add_(1))
             x = self.embed.lookup(toks)
             carry = None
             for layer in self.layers:
@@ -1779,11 +1779,11 @@ class Qwen35:
             impl = lambda b=b: body(b)
             self._verify_batch_graphs[b] = runtime.capture(impl, warmup, handle)
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def spec_step_batch(self, tokens: list[int], positions: list[int],
                         slot_rows: list[list[int]], bucket: int, K: int,
                         row_indices=None,
-                        pad_rows=()) -> tuple[list[list[int]], list[torch.Tensor], list[int]]:
+                        pad_rows=()) -> tuple[list[list[int]], list[tt.Tensor], list[int]]:
         """在 ``tokens``/``positions`` 上做一个批量投机步。
 
         Args:
@@ -1861,11 +1861,11 @@ class Qwen35:
         self.verify_toks_b[:bucket, :width].copy_(self.spec_toks_b[:bucket, :width])
         for i, row in enumerate(active_rows):
             self.verify_pos_b[row, :width].copy_(
-                torch.arange(int(positions[i]), int(positions[i]) + width,
+                tt.arange(int(positions[i]), int(positions[i]) + width,
                              device=_device))
         for row in sorted(pad):
             self.verify_pos_b[row, :width].copy_(
-                torch.arange(width, device=_device))
+                tt.arange(width, device=_device))
         self._verify_batch_graphs[bucket].replay()
 
         # 逐活行判断接受：logits[j].argmax() 必须等于下一份草稿。
@@ -1873,7 +1873,7 @@ class Qwen35:
         match = (pred == self.verify_toks_b[:bucket, 1:width]).tolist()
         accepted_tokens: list[list[int]] = []
         accepted_counts: list[int] = []
-        logits_next: list[torch.Tensor] = []
+        logits_next: list[tt.Tensor] = []
         for row in active_rows:
             j = 0
             while j < K and match[row][j]:
@@ -1948,11 +1948,11 @@ class Qwen35:
             raise ValueError(f"verify width must be 2, 4 or 8 (got {c})")
         self.verify_c = c
         hidden = self.cfg["hidden_size"]
-        self.verify_off = torch.arange(c, dtype=torch.long, device=_device)
-        self.verify_toks = torch.zeros(c, dtype=torch.long, device=_device)
+        self.verify_off = tt.arange(c, dtype=tt.long, device=_device)
+        self.verify_toks = tt.zeros(c, dtype=tt.long, device=_device)
         self.verify_pos = self.verify_off.clone()
-        self.verify_hidden = torch.zeros(c, hidden, dtype=D, device=_device)
-        self.verify_logits = torch.zeros(c, self.vocab, dtype=D, device=_device)
+        self.verify_hidden = tt.zeros(c, hidden, dtype=D, device=_device)
+        self.verify_logits = tt.zeros(c, self.vocab, dtype=D, device=_device)
         if self.pool is not None and multi_q_ready() and MULTI_Q_WIRED:
             for layer in self.layers:
                 if isinstance(layer.mix, FullAttn):
@@ -1960,9 +1960,9 @@ class Qwen35:
         self._verify_graph = runtime.capture(self._verify_impl, warmup, reset=self.reset)
         self.reset()
 
-    @torch.inference_mode()
-    def spec_step(self, logits_prev: torch.Tensor, K: int,
-                  draft_tokens: list[int] | None = None) -> tuple[list[int], torch.Tensor]:
+    @tt.inference_mode()
+    def spec_step(self, logits_prev: tt.Tensor, K: int,
+                  draft_tokens: list[int] | None = None) -> tuple[list[int], tt.Tensor]:
         """草拟 K 个 token，一次校验全部 K+1 个，接受匹配的前缀并把循环状态倒回
         到那里。
 
@@ -2013,7 +2013,7 @@ class Qwen35:
                                  f"but K={K}")
             self.verify_toks[0].copy_(t0)
             self.verify_toks[1:K + 1].copy_(
-                torch.tensor(draft_tokens, dtype=torch.long, device=t0.device))
+                tt.tensor(draft_tokens, dtype=tt.long, device=t0.device))
 
         # 校验：重放一次 c token 的图
         self.verify_pos.copy_(self.verify_off).add_(self.pos1)
@@ -2041,7 +2041,7 @@ class Qwen35:
                 mix.restore_verify(j, commit_state=commit_state)
         return toks, self.verify_logits[j]
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def spec_generate(self, prompt: list[int], max_new: int, K: int = 3,
                       eos: set[int] | None = None) -> list[int]:
         """贪心投机解码；返回最多 ``max_new`` 个新 token id。
@@ -2102,7 +2102,7 @@ class Qwen35:
             "tokens_per_step": round(tokens / steps, 3),
         }
 
-    def greedy_logits(self) -> torch.Tensor:
+    def greedy_logits(self) -> tt.Tensor:
         """把上一步 logits 的 argmax 在设备上写回输入，再走一遍 eager 前向。
 
         与 ``logits(token)`` 的唯一区别是 token 不过主机：argmax 与写回都是设备上的
@@ -2117,7 +2117,7 @@ class Qwen35:
         self._forward()
         return self.logits_single
 
-    def _argmax_token(self) -> torch.Tensor:
+    def _argmax_token(self) -> tt.Tensor:
         """把当前 logits 的 argmax 落到一个常驻的设备标量上。
 
         Returns:
@@ -2125,12 +2125,12 @@ class Qwen35:
         """
         buf = getattr(self, "_tok_scalar", None)
         if buf is None:
-            buf = torch.zeros(1, dtype=torch.long, device=_device)
+            buf = tt.zeros(1, dtype=tt.long, device=_device)
             self._tok_scalar = buf
         buf.copy_(self.logits_single.argmax().reshape(1))
         return buf
 
-    def decode_step(self, token: int | None = None) -> torch.Tensor:
+    def decode_step(self, token: int | None = None) -> tt.Tensor:
         """把一个 token 喂给捕获的单流图，返回它的 logits。
 
         Args:

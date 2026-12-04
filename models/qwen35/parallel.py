@@ -24,8 +24,8 @@ import re
 import time
 from pathlib import Path
 
-import torch
-import torch.distributed as dist
+from backends import framework as tt
+dist = tt.dist
 
 from int8_weights import QWeight, QWeightMoE
 
@@ -53,10 +53,10 @@ def _densify(value, rows: int = _DENSIFY_ROWS):
     if not isinstance(value, QWeight):
         return value
     n, k = value.n, value.k
-    out = torch.empty((n, k), dtype=torch.bfloat16, device=value.wq.device)
+    out = tt.empty((n, k), dtype=tt.bfloat16, device=value.wq.device)
     for i in range(0, n, rows):
         j = min(i + rows, n)
-        out[i:j] = (value.wq[i:j].float() * value.scale[i:j, None]).to(torch.bfloat16)
+        out[i:j] = (value.wq[i:j].float() * value.scale[i:j, None]).to(tt.bfloat16)
     return out
 
 
@@ -185,19 +185,19 @@ class ParallelContext:
             # （切分 lm_head），并把双缓冲奇偶半区预热一遍；任一卡异常立刻暴露在装载期。
             probe_val = float(self.rank + 1)
             expect = float(self.world_size * (self.world_size + 1) // 2)
-            p1 = torch.full((1, int(hidden)), probe_val, dtype=torch.bfloat16, device="cuda")
+            p1 = tt.full((1, int(hidden)), probe_val, dtype=tt.bfloat16, device="cuda")
             o1 = p2p.all_reduce_sum(p1)
-            p2 = torch.full((min(64, max_rows), int(hidden)), probe_val,
-                            dtype=torch.bfloat16, device="cuda")
+            p2 = tt.full((min(64, max_rows), int(hidden)), probe_val,
+                            dtype=tt.bfloat16, device="cuda")
             o2 = p2p.all_reduce_sum(p2)
-            ag_in = torch.full((2, 1024), probe_val, dtype=torch.bfloat16, device="cuda")
+            ag_in = tt.full((2, 1024), probe_val, dtype=tt.bfloat16, device="cuda")
             ag_out = p2p.all_gather_bf16(ag_in)
-            torch.cuda.synchronize()
+            tt.cuda.synchronize()
             ab = p2p.abort_round()
             err1 = float((o1.float() - expect).abs().max())
             err2 = float((o2.float() - expect).abs().max())
-            ag_expect = torch.cat([
-                torch.full((2, 1024), float(r + 1), dtype=torch.float32, device="cuda")
+            ag_expect = tt.cat([
+                tt.full((2, 1024), float(r + 1), dtype=tt.float32, device="cuda")
                 for r in range(self.world_size)
             ], dim=-1)
             err3 = float((ag_out.float() - ag_expect).abs().max())
@@ -220,8 +220,8 @@ class ParallelContext:
                   f"hidden={hidden} (double-buffered bf16 IPC, self-test ok)",
                   flush=True)
 
-    def reduce_sum(self, tensor: torch.Tensor,
-                   add: torch.Tensor | None = None) -> torch.Tensor:
+    def reduce_sum(self, tensor: tt.Tensor,
+                   add: tt.Tensor | None = None) -> tt.Tensor:
         """跨 rank 求和（可选先加同形本地张量 ``add``），优先走设备侧 P2P。
 
         Args:
@@ -233,7 +233,7 @@ class ParallelContext:
             与 ``tensor`` 同形状、同 dtype、同设备的跨 rank 求和结果。
         """
         p2p = self._p2p
-        if (p2p is not None and tensor.is_cuda and tensor.dtype == torch.bfloat16
+        if (p2p is not None and tensor.is_cuda and tensor.dtype == tt.bfloat16
                 and int(tensor.shape[-1]) == p2p.hidden):
             rows = 1 if tensor.dim() == 1 else int(tensor.shape[0])
             if rows <= p2p.rows:
@@ -244,7 +244,7 @@ class ParallelContext:
                     # 「小载荷单阶段」的成熟路径上，代价是多几次发射。
                     add_c = None if add is None else (
                         add if add.is_contiguous() else add.reshape(tensor.shape).contiguous())
-                    out = torch.empty_like(tensor)
+                    out = tt.empty_like(tensor)
                     for r0 in range(0, rows, _REDUCE_TILE):
                         r1 = min(r0 + _REDUCE_TILE, rows)
                         out[r0:r1] = p2p.all_reduce_sum(
@@ -255,8 +255,8 @@ class ParallelContext:
         src = tensor if add is None else (tensor + add.reshape(tensor.shape))
         return self.reduce(src.float()).to(tensor.dtype)
 
-    def all_gather_vocab(self, local: torch.Tensor,
-                         out: torch.Tensor | None = None) -> torch.Tensor:
+    def all_gather_vocab(self, local: tt.Tensor,
+                         out: tt.Tensor | None = None) -> tt.Tensor:
         """把各 rank 局部词表 logits 沿最后一维拼回完整词表，优先走设备侧 P2P。
 
         Args:
@@ -267,27 +267,27 @@ class ParallelContext:
             完整词表 logits，形状 ``[..., vocab]``，与 ``local`` 同设备、同 dtype。
         """
         p2p = self._p2p
-        if p2p is not None and local.is_cuda and local.dtype == torch.bfloat16:
+        if p2p is not None and local.is_cuda and local.dtype == tt.bfloat16:
             rows = 1 if local.dim() == 1 else int(local.shape[0])
             if rows * int(local.shape[-1]) <= p2p._max_elems:
                 self.sum_calls += 1
                 return p2p.all_gather_bf16(local, out=out)
         # 无设备侧 P2P 时走 CPU Gloo；Gloo 不认 bf16，借 int16 视图按原位宽无损透传。
         src = local.contiguous()
-        is_bf16 = src.dtype == torch.bfloat16
-        host = src.view(torch.int16).cpu() if is_bf16 else src.cpu()
-        parts = [torch.empty_like(host) for _ in range(self.world_size)]
+        is_bf16 = src.dtype == tt.bfloat16
+        host = src.view(tt.int16).cpu() if is_bf16 else src.cpu()
+        parts = [tt.empty_like(host) for _ in range(self.world_size)]
         dist.all_gather(parts, host)
-        merged = torch.cat(parts, dim=-1)
+        merged = tt.cat(parts, dim=-1)
         if is_bf16:
-            merged = merged.view(torch.bfloat16)
+            merged = merged.view(tt.bfloat16)
         self.sum_calls += 1
         if out is not None:
             out.copy_(merged)
             return out
         return merged.to(local.device)
 
-    def reduce(self, tensor: torch.Tensor, *, maximum: bool = False) -> torch.Tensor:
+    def reduce(self, tensor: tt.Tensor, *, maximum: bool = False) -> tt.Tensor:
         """在 CPU 上以 fp32 做全归约，回传本 rank 当前流。
 
         Args:
@@ -302,7 +302,7 @@ class ParallelContext:
         if entry is None:
             if len(self._buffers) >= 4:
                 self._buffers.popitem(last=False)
-            entry = torch.empty(tensor.shape, dtype=torch.float32, pin_memory=True)
+            entry = tt.empty(tensor.shape, dtype=tt.float32, pin_memory=True)
         self._buffers[key] = entry
         host = entry
         host.copy_(tensor)
@@ -314,7 +314,7 @@ class ParallelContext:
             self.sum_calls += 1
         return result
 
-    def relay(self, tensor: torch.Tensor, dst: int) -> None:
+    def relay(self, tensor: tt.Tensor, dst: int) -> None:
         """把一块激活原样送到下一个流水段。
 
         gloo 只认 CPU 张量，而且不支持 bf16，所以这里经一次 fp32 主机中转。代价是
@@ -330,17 +330,17 @@ class ParallelContext:
             # 之后必须显式同步当前流，否则读到的是没搬完的旧内容。
             host = self._host_buffer(tensor.numel(), _wire_dtype(tensor.dtype))
             host.copy_(tensor.reshape(-1), non_blocking=True)
-            torch.cuda.current_stream().synchronize()
+            tt.cuda.current_stream().synchronize()
             self.link.send(host, dst)
             return
         # 非流水路径（gloo）只认 CPU 张量、且不支持 bf16，仍经 fp32 中转。
-        host = tensor.detach().to(torch.float32).cpu().contiguous()
+        host = tensor.detach().to(tt.float32).cpu().contiguous()
         t0 = time.perf_counter()
         dist.send(host, dst=dst)
         self.comm_s += time.perf_counter() - t0
         self.comm_calls += 1
 
-    def _host_buffer(self, numel: int, dtype: torch.dtype) -> torch.Tensor:
+    def _host_buffer(self, numel: int, dtype: tt.dtype) -> tt.Tensor:
         """取一块长度为 ``numel``、dtype 为 ``dtype`` 的主机中转缓冲（复用）。
 
         主机内存在这里按 ``(numel, dtype)`` 缓存：一层要发 4 次，每次新分配
@@ -360,11 +360,11 @@ class ParallelContext:
                 self._relay_hosts.popitem(last=False)
             if self._pinned_ok is None:
                 self._pinned_ok = _pin_probe()
-            entry = torch.empty(numel, dtype=dtype, pin_memory=self._pinned_ok)
+            entry = tt.empty(numel, dtype=dtype, pin_memory=self._pinned_ok)
         self._relay_hosts[key] = entry
         return entry
 
-    def await_relay(self, shape: tuple, src: int, device, dtype) -> torch.Tensor:
+    def await_relay(self, shape: tuple, src: int, device, dtype) -> tt.Tensor:
         """从上一段/末段收一块激活并送进设备。
 
         Args:
@@ -382,7 +382,7 @@ class ParallelContext:
             return self.link.recv(tuple(shape), src, _wire_dtype(dtype)).to(
                 device=device, dtype=dtype)
         t0 = time.perf_counter()
-        host = torch.empty(tuple(shape), dtype=torch.float32)
+        host = tt.empty(tuple(shape), dtype=tt.float32)
         dist.recv(host, src=src)
         out = host.to(device=device, dtype=dtype)
         self.comm_s += time.perf_counter() - t0
@@ -430,7 +430,7 @@ class ParallelContext:
         begin = self.rank * size + min(self.rank, extra)
         return begin, begin + size + (1 if self.rank < extra else 0)
 
-    def combine(self, value: torch.Tensor) -> torch.Tensor:
+    def combine(self, value: tt.Tensor) -> tt.Tensor:
         """专家并行下把各 rank 的部分和加起来。
 
         每个 rank 只算自己那 1/4 专家命中的槽位，未命中的槽位是零行，所以这里必须是
@@ -468,7 +468,7 @@ class ParallelContext:
         if self._mapped is not None:
             return self._mapped.all_reduce_sum(value)
         if self._ep_group is not None:
-            acc = value.to(torch.float32)
+            acc = value.to(tt.float32)
             dist.all_reduce(acc, op=dist.ReduceOp.SUM, group=self._ep_group)
             return acc.to(value.dtype)
         if self.ep is None:
@@ -699,7 +699,7 @@ class PipeLink:
         """
         self._take(b"A")
 
-    def send(self, host: torch.Tensor, dst: int) -> None:
+    def send(self, host: tt.Tensor, dst: int) -> None:
         """把一块**主机侧** float32 连续张量切成若干数据报送出。
 
         分块预填充的 hidden 是 ``[C, H]``，C=512 就是 4 MB，而单个 UDP 载荷上限是 65507 B，
@@ -713,7 +713,7 @@ class PipeLink:
         """
         # 走 ``uint8`` 视图而不是 ``host.numpy()``：numpy 没有 bf16，直接
         # ``numpy()`` 会抛 TypeError；视图是按字节发送，与 dtype 无关。
-        payload = host.view(torch.uint8).numpy().tobytes()
+        payload = host.view(tt.uint8).numpy().tobytes()
         addr = self._addr[dst]
         t0 = time.perf_counter()
         # 每条报文带一个类型字节：``H`` 头、``D`` 数据、``A`` 应答。多块预填充时
@@ -736,7 +736,7 @@ class PipeLink:
         self._owner.comm_s += time.perf_counter() - t0
         self._owner.comm_calls += 1
 
-    def recv(self, shape: tuple, src: int, dtype=torch.float32) -> torch.Tensor:
+    def recv(self, shape: tuple, src: int, dtype=tt.float32) -> tt.Tensor:
         """收一块已知形状的张量。
 
         Args:
@@ -762,18 +762,18 @@ class PipeLink:
         if len(payload) != abs(count):
             raise RuntimeError(
                 f"pipe link: got {len(payload)} bytes, header said {abs(count)}")
-        width = int(torch.empty((), dtype=dtype).element_size())
-        expected = width * int(torch.tensor(shape).prod()) if shape else width
+        width = int(tt.empty((), dtype=dtype).element_size())
+        expected = width * int(tt.tensor(shape).prod()) if shape else width
         if abs(count) != expected:
             raise RuntimeError(
                 f"pipe link: payload {abs(count)} bytes, expected {expected}")
         self.sock.sendto(b"A", self._addr[src])
         self._owner.comm_s += time.perf_counter() - t0
         self._owner.comm_calls += 1
-        buf = torch.frombuffer(bytearray(payload), dtype=torch.uint8).view(dtype)
+        buf = tt.frombuffer(bytearray(payload), dtype=tt.uint8).view(dtype)
         return buf.reshape(tuple(shape))
 
-def _wire_dtype(dtype: torch.dtype) -> torch.dtype:
+def _wire_dtype(dtype: tt.dtype) -> tt.dtype:
     """流水载荷在线上使用的 dtype。
 
     默认就是模型 dtype（bf16），载荷字节比 fp32 少一半、也不需要一次设备侧
@@ -787,7 +787,7 @@ def _wire_dtype(dtype: torch.dtype) -> torch.dtype:
         线上 dtype。
     """
     if os.environ.get("COFFIN_PP_RELAY_F32") == "1":
-        return torch.float32
+        return tt.float32
     return dtype
 
 
@@ -802,7 +802,7 @@ def _pin_probe() -> bool:
         可用为 ``True``。
     """
     try:
-        probe = torch.empty(8, dtype=torch.bfloat16, pin_memory=True)
+        probe = tt.empty(8, dtype=tt.bfloat16, pin_memory=True)
         probe.zero_()
         return bool(probe.is_pinned())
     except Exception:
@@ -1001,9 +1001,9 @@ def shard_weight(key: str, value, cfg: dict, rank: int, world_size: int):
             # 「gate 与 up」都不是同一批通道，``chunk(2)`` 之后 SwiGLU 相乘的是两个
             # 不同通道门，输出看着像话、数值全错。所以逐段切再按原顺序拼。
             segs = _ranges([width // 2, width // 2], rank, world_size)
-            wq = torch.cat([src.narrow(axis, a, b - a) for a, b in segs],
+            wq = tt.cat([src.narrow(axis, a, b - a) for a, b in segs],
                            dim=axis).contiguous()
-            scale = torch.cat([value.scale.narrow(1, a, b - a)
+            scale = tt.cat([value.scale.narrow(1, a, b - a)
                                for a, b in segs], dim=1).contiguous()
             return QWeightMoE(wq, scale, k=value.k)
         if width % world_size:
@@ -1032,16 +1032,16 @@ def shard_weight(key: str, value, cfg: dict, rank: int, world_size: int):
         # 8192 -> 512 而不是 2048），单卡``world_size=1`` 时 ``ranges[0]`` 恰好是全长
         # 所以 4B 一直没暴露；Occamy 四卡第一次解码就撞在卷积状态的形状上。
         if axis == 0:
-            wq = torch.cat([value.wq.narrow(0, a, b - a)
+            wq = tt.cat([value.wq.narrow(0, a, b - a)
                             for a, b in ranges], dim=0).contiguous()
-            scale = torch.cat([value.scale.narrow(0, a, b - a)
+            scale = tt.cat([value.scale.narrow(0, a, b - a)
                                for a, b in ranges], dim=0).contiguous()
             return QWeight(wq, scale)
         lo, hi = ranges[0]
         return QWeight(value.wq.narrow(1, lo, hi - lo).contiguous(), value.scale)
-    if not isinstance(value, torch.Tensor):
+    if not isinstance(value, tt.Tensor):
         return value
-    return torch.cat([value.narrow(axis, a, b - a) for a, b in ranges], dim=axis).contiguous()
+    return tt.cat([value.narrow(axis, a, b - a) for a, b in ranges], dim=axis).contiguous()
 
 
 def pipe_keeps(key: str, cfg: dict, parallel: "ParallelContext",
@@ -1082,7 +1082,7 @@ def pipe_keeps(key: str, cfg: dict, parallel: "ParallelContext",
     return True
 
 
-def load_weights(model_dir: str | Path, device: torch.device,
+def load_weights(model_dir: str | Path, device: tt.device,
                  parallel: ParallelContext, vision: bool | None = None) -> dict:
     """逐项读取离线量化权重，只把本 rank 的那一份搬到设备。
 
@@ -1223,7 +1223,7 @@ class RowParallelProjection:
         self.proj, self.w, self.N, self.K = projection, projection.w, projection.N, projection.K
         self.parallel = parallel
 
-    def _slice_k(self, x: torch.Tensor) -> torch.Tensor:
+    def _slice_k(self, x: tt.Tensor) -> tt.Tensor:
         """核对形状并在收到全局宽度时切出本 rank 对应的 K 段。"""
         if x.dim() not in (1, 2):
             raise ValueError("row parallel activation shape mismatch")
@@ -1234,17 +1234,17 @@ class RowParallelProjection:
             x = x[..., start:start + self.K].contiguous()
         return x
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor) -> tt.Tensor:
         """切出本 rank 的 K 段、算局部点积，跨 rank 以 fp32 求和后窄化。"""
         partial = self.proj(self._slice_k(x))
         return self.parallel.reduce_sum(partial)
 
-    def linear_m(self, x: torch.Tensor) -> torch.Tensor:
+    def linear_m(self, x: tt.Tensor) -> tt.Tensor:
         """批处理（多行）走 ``proj.linear_m`` 再归约。"""
         partial = self.proj.linear_m(self._slice_k(x))
         return self.parallel.reduce_sum(partial)
 
-    def prefill(self, x: torch.Tensor) -> torch.Tensor:
+    def prefill(self, x: tt.Tensor) -> tt.Tensor:
         """预填充走 ``proj.prefill``（大 M 走库 GEMM 而非逐 8 行 GEMV）再归约。"""
         partial = self.proj.prefill(self._slice_k(x))
         return self.parallel.reduce_sum(partial)

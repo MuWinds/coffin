@@ -52,9 +52,9 @@ from __future__ import annotations
 import os
 import sys
 
-import torch
-import torch.nn.functional as F
-from torch import nn
+from backends import framework as tt
+F = tt.F
+nn = tt.nn
 
 from backends import caps as _caps
 from backends import ops as bops
@@ -95,8 +95,8 @@ _DECODE_FUSED_VERIFIED = True
 
 
 
-def solve_triangular(lower: torch.Tensor, rhs: torch.Tensor,
-                     unitriangular: bool = True) -> torch.Tensor:
+def solve_triangular(lower: tt.Tensor, rhs: tt.Tensor,
+                     unitriangular: bool = True) -> tt.Tensor:
     """为单位下三角 ``lower`` 解 ``lower @ X = rhs``。
 
     优先走 CoreX 的 ``triangular_solve`` 内核。本卡的 torch wheel 在每条
@@ -144,11 +144,11 @@ def solve_triangular(lower: torch.Tensor, rhs: torch.Tensor,
             if os.environ.get("COFFIN_Q4_SOLVE_DEBUG"):
                 print(f"[solve_triangular] kernel unavailable: "
                       f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-    return torch.linalg.solve_triangular(lower, rhs, upper=False,
+    return tt.linalg.solve_triangular(lower, rhs, upper=False,
                                          unitriangular=unitriangular)
 
 
-def _expand_heads(x: torch.Tensor, rep: int) -> torch.Tensor:
+def _expand_heads(x: tt.Tensor, rep: int) -> tt.Tensor:
     """把 ``[B, S, H, D]`` 的每个头连续复制 ``rep`` 份，得到 ``[B, S, H*rep, D]``。
 
     与 ``torch.repeat_interleave(x, rep, dim=2)`` 的输出逐位相同，但走一次连续的
@@ -169,7 +169,7 @@ def _expand_heads(x: torch.Tensor, rep: int) -> torch.Tensor:
         batch, seq, heads * rep, dim)
 
 
-def l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
+def l2norm(x: tt.Tensor, dim: int = -1, eps: float = 1e-6) -> tt.Tensor:
     """L2 归一化。
 
     Args:
@@ -180,15 +180,15 @@ def l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
     Returns:
         与 ``x`` 同形状。
     """
-    inv_norm = torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
+    inv_norm = tt.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
     return x * inv_norm
 
 
-def recurrent_gated_delta_rule(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
-                               g: torch.Tensor, beta: torch.Tensor,
-                               initial_state: torch.Tensor | None = None,
+def recurrent_gated_delta_rule(query: tt.Tensor, key: tt.Tensor, value: tt.Tensor,
+                               g: tt.Tensor, beta: tt.Tensor,
+                               initial_state: tt.Tensor | None = None,
                                use_qk_l2norm: bool = True
-                               ) -> tuple[torch.Tensor, torch.Tensor]:
+                               ) -> tuple[tt.Tensor, tt.Tensor]:
     """逐 token 的 gated delta 规则（解码路径）。
 
     Args:
@@ -217,7 +217,7 @@ def recurrent_gated_delta_rule(query: torch.Tensor, key: torch.Tensor, value: to
 
     # 整个循环在 fp32 里跑：状态跨很多步累积，bf16 会在几千 token 后发散。
     query, key, value, beta, decay = [
-        x.transpose(1, 2).to(torch.float32, memory_format=torch.contiguous_format)
+        x.transpose(1, 2).to(tt.float32, memory_format=tt.contiguous_format)
         for x in (query, key, value, beta, g)
     ]
     if use_qk_l2norm:
@@ -227,11 +227,11 @@ def recurrent_gated_delta_rule(query: torch.Tensor, key: torch.Tensor, value: to
     query = query / (query.shape[-1] ** 0.5)
 
     if initial_state is None:
-        state = torch.zeros((batch, num_v_heads, k_head_dim, v_head_dim),
+        state = tt.zeros((batch, num_v_heads, k_head_dim, v_head_dim),
                             dtype=value.dtype, device=value.device)
     else:
         state = initial_state.to(value)
-    out = torch.zeros_like(value)
+    out = tt.zeros_like(value)
 
     for index in range(seq):
         q_t, k_t, v_t = query[:, :, index], key[:, :, index], value[:, :, index]
@@ -249,11 +249,11 @@ def recurrent_gated_delta_rule(query: torch.Tensor, key: torch.Tensor, value: to
     return out, state
 
 
-def chunk_gated_delta_rule(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
-                           g: torch.Tensor, beta: torch.Tensor, chunk_size: int = 64,
-                           initial_state: torch.Tensor | None = None,
+def chunk_gated_delta_rule(query: tt.Tensor, key: tt.Tensor, value: tt.Tensor,
+                           g: tt.Tensor, beta: tt.Tensor, chunk_size: int = 64,
+                           initial_state: tt.Tensor | None = None,
                            use_qk_l2norm: bool = True
-                           ) -> tuple[torch.Tensor, torch.Tensor]:
+                           ) -> tuple[tt.Tensor, tt.Tensor]:
     """分块形式的 gated delta 规则（预填充路径）。
 
     两阶段：块内量（衰减矩阵、UT 系统、两次三角求解、衰减后的 q/k）对全部分块
@@ -284,7 +284,7 @@ def chunk_gated_delta_rule(query: torch.Tensor, key: torch.Tensor, value: torch.
             f"g must be [B, S, H]=[{batch}, {seq}, {num_v_heads}], got {tuple(g.shape)}.")
 
     query, key, value, beta, decay = [
-        x.transpose(1, 2).to(torch.float32, memory_format=torch.contiguous_format)
+        x.transpose(1, 2).to(tt.float32, memory_format=tt.contiguous_format)
         for x in (query, key, value, beta, g)
     ]
     if use_qk_l2norm:
@@ -308,7 +308,7 @@ def chunk_gated_delta_rule(query: torch.Tensor, key: torch.Tensor, value: torch.
     ]
     decay = decay.reshape(decay.shape[0], decay.shape[1], -1, chunk_size)
     # 严格上三角：因果分块里每个 token 看不到自己之后的位置。
-    strictly_upper = torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device).triu(1)
+    strictly_upper = tt.ones(chunk_size, chunk_size, dtype=tt.bool, device=query.device).triu(1)
     cum_decay = decay.cumsum(dim=3)
 
     # pairwise_decay[i, j] = exp(cum_i - cum_j)：位置 j 到 i 之间累积的衰减。
@@ -331,7 +331,7 @@ def chunk_gated_delta_rule(query: torch.Tensor, key: torch.Tensor, value: torch.
     k_cumdecay = solve_triangular(ut_system, decayed_k_beta, unitriangular=True)
 
     if initial_state is None:
-        state = torch.zeros((batch, num_v_heads, k_head_dim, v_head_dim),
+        state = tt.zeros((batch, num_v_heads, k_head_dim, v_head_dim),
                             dtype=new_values.dtype, device=new_values.device)
     else:
         state = initial_state.to(new_values)
@@ -344,7 +344,7 @@ def chunk_gated_delta_rule(query: torch.Tensor, key: torch.Tensor, value: torch.
     # 安全前提是「只写不读」：本函数里 ``out`` 在循环之后才被读取，且读的是 ``[:seq]``
     # 前缀，而前缀所在的块也已被赋值。若将来有人在循环里插入对 ``out`` 的读，
     # 必须改回 ``zeros_like``。
-    out = torch.empty_like(new_values)
+    out = tt.empty_like(new_values)
 
     # 衰减只应用一次，而不是每块各乘一遍；这两步必须在 intra_chunk_attn 之后，
     # 否则块内注意力会"提前衰减一次"。
@@ -360,7 +360,7 @@ def chunk_gated_delta_rule(query: torch.Tensor, key: torch.Tensor, value: torch.
         state = state * chunk_decay[:, :, index] + key[:, :, index].transpose(-1, -2) @ v_new
 
     out = out.reshape(batch, num_v_heads, -1, v_head_dim)[:, :, :seq]
-    out = out.transpose(1, 2).to(initial_dtype, memory_format=torch.contiguous_format)
+    out = out.transpose(1, 2).to(initial_dtype, memory_format=tt.contiguous_format)
     return out, state
 
 
@@ -441,8 +441,8 @@ class GatedDeltaNet(nn.Module):
         self._conv_cache: tuple | None = None
         # dt_bias 初始化为 1、A_log = log(uniform(0.01, 16))：下限远离 0 是为了
         # 让 log(A) 永远不变 -inf。两者都保持 fp32，被逐元素内核消费。
-        self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads))
-        self.A_log = nn.Parameter(torch.zeros(self.num_v_heads))
+        self.dt_bias = nn.Parameter(tt.ones(self.num_v_heads))
+        self.A_log = nn.Parameter(tt.zeros(self.num_v_heads))
         self.norm = RMSNormGated(
             self.head_v_dim, eps=self.layer_norm_epsilon,
             activation=config.output_gate_type or config.hidden_act)
@@ -522,7 +522,7 @@ class GatedDeltaNet(nn.Module):
         merged = cat_output(weights)
         total_out = sum(module.out_features for module in parts)
 
-        def project(hidden: torch.Tensor) -> torch.Tensor:
+        def project(hidden: tt.Tensor) -> tt.Tensor:
             """一次投影出四段拼接的结果。
 
             Args:
@@ -541,8 +541,8 @@ class GatedDeltaNet(nn.Module):
         self._fused_in_cache = (tuple(id(w) for w in weights), project)
         return project
 
-    def _decode_scratch(self, rows: int, device: torch.device,
-                        dtype: torch.dtype) -> dict:
+    def _decode_scratch(self, rows: int, device: tt.device,
+                        dtype: tt.dtype) -> dict:
         """取（必要时分配）融合解码步的 fp32 中间缓冲区。
 
         按 ``(rows, device, dtype)`` 缓存，命中的条件是三者全等：``dtype`` 也在键里，
@@ -568,25 +568,25 @@ class GatedDeltaNet(nn.Module):
         # 两者重数不同。共用一块缓冲区就等于让一个 block 的写入踩掉另一个 block 还没
         # 读的输入，而结果看起来仍然"像个激活"。
         buf = {
-            "q_in": torch.empty(rows, nk, dk, dtype=torch.float32, device=device),
-            "k_in": torch.empty(rows, nk, dk, dtype=torch.float32, device=device),
-            "v_in": torch.empty(rows, nv, dv, dtype=torch.float32, device=device),
-            "q": torch.empty(rows, nv, dk, dtype=torch.float32, device=device),
-            "k": torch.empty(rows, nv, dk, dtype=torch.float32, device=device),
-            "v": torch.empty(rows, nv, dv, dtype=torch.float32, device=device),
-            "beta": torch.empty(rows, nv, dtype=torch.float32, device=device),
-            "g": torch.empty(rows, nv, dtype=torch.float32, device=device),
-            "out": torch.empty(rows, nv, dv, dtype=torch.float32, device=device),
-            "state": torch.empty(rows, nv, dk, dv, dtype=torch.float32, device=device),
+            "q_in": tt.empty(rows, nk, dk, dtype=tt.float32, device=device),
+            "k_in": tt.empty(rows, nk, dk, dtype=tt.float32, device=device),
+            "v_in": tt.empty(rows, nv, dv, dtype=tt.float32, device=device),
+            "q": tt.empty(rows, nv, dk, dtype=tt.float32, device=device),
+            "k": tt.empty(rows, nv, dk, dtype=tt.float32, device=device),
+            "v": tt.empty(rows, nv, dv, dtype=tt.float32, device=device),
+            "beta": tt.empty(rows, nv, dtype=tt.float32, device=device),
+            "g": tt.empty(rows, nv, dtype=tt.float32, device=device),
+            "out": tt.empty(rows, nv, dv, dtype=tt.float32, device=device),
+            "state": tt.empty(rows, nv, dk, dv, dtype=tt.float32, device=device),
         }
         self._decode_bufs[key] = buf
         return buf
 
-    def _fused_decode(self, query: torch.Tensor, key: torch.Tensor,
-                      value: torch.Tensor, b: torch.Tensor, a: torch.Tensor,
-                      recurrent_state: torch.Tensor | None, rows: int,
-                      device: torch.device, dtype: torch.dtype
-                      ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _fused_decode(self, query: tt.Tensor, key: tt.Tensor,
+                      value: tt.Tensor, b: tt.Tensor, a: tt.Tensor,
+                      recurrent_state: tt.Tensor | None, rows: int,
+                      device: tt.device, dtype: tt.dtype
+                      ) -> tuple[tt.Tensor, tt.Tensor]:
         """用融合核跑一个解码 token，原地推进递推状态。
 
         ``query``/``key``/``value`` 是**未经 L2 归一化、未做头扩展**的原始投影切片，
@@ -618,7 +618,7 @@ class GatedDeltaNet(nn.Module):
                 报错文案里看不出是"哪个上游把 dtype 提宽了"。在这里拦下并带上
                 ``hidden`` 侧的信息，下一次能直接看出该往哪一层找。
         """
-        if b.dtype != torch.bfloat16 or a.dtype != torch.bfloat16:
+        if b.dtype != tt.bfloat16 or a.dtype != tt.bfloat16:
             raise ValueError(
                 "fused decode needs bf16 beta/decay logits, got "
                 f"b={b.dtype} a={a.dtype}. ``b`` is ``in_proj_b(hidden_states)`` and "
@@ -658,8 +658,8 @@ class GatedDeltaNet(nn.Module):
         # bf16」——当时的理由是逐位一致，现在多一条：它还决定 dtype 契约。
         return buf["out"].to(dtype).unsqueeze(1), state
 
-    def _decay_constants(self, device: torch.device
-                         ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _decay_constants(self, device: tt.device
+                         ) -> tuple[tt.Tensor, tt.Tensor]:
         """返回内核要的两个**常数**张量：``-exp(A_log)`` 和 ``dt_bias``，都是 fp32。
 
         缓存是必须的，不是优化：这两个常数由 checkpoint 决定、步骤之间不变，而不带
@@ -685,7 +685,7 @@ class GatedDeltaNet(nn.Module):
         self._decay_cache = (version, neg_expA, dt_bias)
         return neg_expA, dt_bias
 
-    def _conv_weight(self, dtype: torch.dtype) -> torch.Tensor:
+    def _conv_weight(self, dtype: tt.dtype) -> tt.Tensor:
         """给出 ``dtype`` 版本的卷积抽头，权重变了就重取。
 
         `causal_depthwise_conv` 第一件事是 ``x.to(weight.dtype)``。权重是 fp32 时那一步
@@ -710,10 +710,10 @@ class GatedDeltaNet(nn.Module):
         self._conv_cache = (version, cached)
         return cached
 
-    def forward(self, hidden_states: torch.Tensor, conv_mask: torch.Tensor | None = None,
-                conv_state: torch.Tensor | None = None,
-                recurrent_state: torch.Tensor | None = None
-                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, hidden_states: tt.Tensor, conv_mask: tt.Tensor | None = None,
+                conv_state: tt.Tensor | None = None,
+                recurrent_state: tt.Tensor | None = None
+                ) -> tuple[tt.Tensor, tt.Tensor, tt.Tensor]:
         """跑一次线性注意力。
 
         Args:
@@ -794,13 +794,13 @@ class GatedDeltaNet(nn.Module):
         else:
             # 比窗口还短（decode 每步 1 个 token）：历史要留后几个再拼上本步。
             keep = conv_state[..., seq:] if seq else conv_state
-            new_conv_state = torch.cat([keep, mixed_qkv], dim=-1).contiguous()
+            new_conv_state = tt.cat([keep, mixed_qkv], dim=-1).contiguous()
         convolved = causal_depthwise_conv(mixed_qkv, conv_weight,
                                          history=conv_state, dilation=1,
                                          activation=self.activation)
 
         convolved = convolved.transpose(1, 2)
-        query, key, value = torch.split(
+        query, key, value = tt.split(
             convolved, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
         # 融合解码步接手头的归一化/扩展/beta-g，所以它要的是 split 之后的原始切片，
         # 不能再走下面那套 repeat_interleave。

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 
-import torch
+from backends import framework as tt
 
 
 class HostAllReduce:
@@ -31,7 +31,7 @@ class HostAllReduce:
         """
         if not devices or len(set(devices)) != len(devices) or cache_entries < 1:
             raise ValueError("distinct devices and positive cache_entries required")
-        self.devices = tuple(torch.device("cuda", d) for d in devices)
+        self.devices = tuple(tt.device("cuda", d) for d in devices)
         self.cache_entries = cache_entries
         self._cache = OrderedDict()
 
@@ -42,8 +42,8 @@ class HostAllReduce:
             event.synchronize()
         entry["uploaded"].clear()
 
-    def all_reduce(self, tensors: list[torch.Tensor],
-                   out: list[torch.Tensor] | None = None) -> list[torch.Tensor]:
+    def all_reduce(self, tensors: list[tt.Tensor],
+                   out: list[tt.Tensor] | None = None) -> list[tt.Tensor]:
         """求各 rank 的和，结果排在每张卡调用时的当前流上。
 
         Args:
@@ -59,14 +59,14 @@ class HostAllReduce:
         if len(tensors) != len(self.devices):
             raise ValueError("one tensor per rank required")
         first = tensors[0]
-        if first.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        if first.dtype not in (tt.bfloat16, tt.float16, tt.float32):
             raise ValueError("floating point reduction required")
         for device, tensor in zip(self.devices, tensors):
             if (tensor.device != device or tensor.shape != first.shape
                     or tensor.dtype != first.dtype):
                 raise ValueError("rank device, shape or dtype mismatch")
         if out is None:
-            out = [torch.empty_like(t) for t in tensors]
+            out = [tt.empty_like(t) for t in tensors]
         if len(out) != len(tensors) or any(
                 o.shape != t.shape or o.dtype != t.dtype or o.device != t.device
                 for o, t in zip(out, tensors)):
@@ -78,20 +78,20 @@ class HostAllReduce:
                 _, old = self._cache.popitem(last=False)
                 self._wait_uploads(old)
             entry = {
-                "incoming": [torch.empty(first.shape, dtype=first.dtype, pin_memory=True)
+                "incoming": [tt.empty(first.shape, dtype=first.dtype, pin_memory=True)
                              for _ in tensors],
-                "sum": torch.empty(first.shape, dtype=torch.float32, pin_memory=True),
-                "result": torch.empty(first.shape, dtype=first.dtype, pin_memory=True),
+                "sum": tt.empty(first.shape, dtype=tt.float32, pin_memory=True),
+                "result": tt.empty(first.shape, dtype=first.dtype, pin_memory=True),
                 "uploaded": [],
             }
         self._cache[key] = entry
         self._wait_uploads(entry)
         downloaded = []
         for device, tensor, host in zip(self.devices, tensors, entry["incoming"]):
-            with torch.cuda.device(device):
+            with tt.cuda.device(device):
                 host.copy_(tensor, non_blocking=True)
-                event = torch.cuda.Event()
-                event.record(torch.cuda.current_stream(device))
+                event = tt.cuda.Event()
+                event.record(tt.cuda.current_stream(device))
                 downloaded.append(event)
         for event in downloaded:
             event.synchronize()
@@ -101,10 +101,10 @@ class HostAllReduce:
             total.add_(host)
         entry["result"].copy_(total)
         for device, target in zip(self.devices, out):
-            with torch.cuda.device(device):
+            with tt.cuda.device(device):
                 target.copy_(entry["result"], non_blocking=True)
-                event = torch.cuda.Event()
-                event.record(torch.cuda.current_stream(device))
+                event = tt.cuda.Event()
+                event.record(tt.cuda.current_stream(device))
                 entry["uploaded"].append(event)
         return out
 

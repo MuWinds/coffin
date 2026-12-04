@@ -22,10 +22,10 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 
-def make_inv_freq(head_dim: int, rotary_dim: int, theta: float, device) -> torch.Tensor:
+def make_inv_freq(head_dim: int, rotary_dim: int, theta: float, device) -> tt.Tensor:
     """构建 ``[rotary_dim/2]`` 的 fp32 每位置角度轴。
 
     频率轴只有这一个来源：下面的一维表和 :mod:`ops.mrope` 里的三维 mRoPE 表
@@ -43,14 +43,14 @@ def make_inv_freq(head_dim: int, rotary_dim: int, theta: float, device) -> torch
         角频率，偶数 ``j`` 对应 ``1/theta**(j/(rotary_dim/2))``，从 ``1.0``
         向 ``1/theta`` 递减。
     """
-    return 1.0 / (theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32,
+    return 1.0 / (theta ** (tt.arange(0, rotary_dim, 2, dtype=tt.float32,
                                          device=device) / rotary_dim))
 
 
 def make_rope_tables(head_dim: int, rotary_dim: int, theta: float,
                      max_seq: int, device,
-                     inv_freq: torch.Tensor | None = None
-                     ) -> tuple[torch.Tensor, torch.Tensor]:
+                     inv_freq: tt.Tensor | None = None
+                     ) -> tuple[tt.Tensor, tt.Tensor]:
     """预先算好按位置索引的 ``[max_seq, rotary_dim]`` cos/sin 表。
 
     Args:
@@ -69,13 +69,13 @@ def make_rope_tables(head_dim: int, rotary_dim: int, theta: float,
     """
     if inv_freq is None:
         inv_freq = make_inv_freq(head_dim, rotary_dim, theta, device)
-    t = torch.arange(max_seq, dtype=torch.float32, device=device)
+    t = tt.arange(max_seq, dtype=tt.float32, device=device)
     f = t[:, None] * inv_freq[None, :]                     # [S, rotary_dim/2]
-    c, s = torch.cos(f), torch.sin(f)
-    return (torch.cat([c, c], -1).contiguous(), torch.cat([s, s], -1).contiguous())
+    c, s = tt.cos(f), tt.sin(f)
+    return (tt.cat([c, c], -1).contiguous(), tt.cat([s, s], -1).contiguous())
 
 
-def rotate_half(x: torch.Tensor) -> torch.Tensor:
+def rotate_half(x: tt.Tensor) -> tt.Tensor:
     """把头部的前后两半相对旋转，供 RoPE 使用。
 
     后半区取负，这样 ``x * cos + rotate_half(x) * sin`` 就能复现参考实现施加的
@@ -90,11 +90,11 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
         与 ``x`` 同形状，按最后一维的一半完成旋转。
     """
     h = x.shape[-1] // 2
-    return torch.cat([-x[..., h:], x[..., :h]], dim=-1)
+    return tt.cat([-x[..., h:], x[..., :h]], dim=-1)
 
 
-def apply_rope(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
-               rotary_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+def apply_rope(q: tt.Tensor, k: tt.Tensor, cos: tt.Tensor, sin: tt.Tensor,
+               rotary_dim: int) -> tuple[tt.Tensor, tt.Tensor]:
     """旋转每个 q/k 头最前面的 ``rotary_dim`` 个通道。
 
     q 和 k 在一次调用里一起处理，两者就不可能漂到不同的表上去：那里一旦
@@ -117,4 +117,4 @@ def apply_rope(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.T
     kr, kp = k[..., :rotary_dim], k[..., rotary_dim:]
     qr = qr * cos + rotate_half(qr) * sin
     kr = kr * cos + rotate_half(kr) * sin
-    return torch.cat([qr, qp], dim=-1), torch.cat([kr, kp], dim=-1)
+    return tt.cat([qr, qp], dim=-1), tt.cat([kr, kp], dim=-1)

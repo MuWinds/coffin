@@ -25,7 +25,7 @@ import time
 import traceback
 from pathlib import Path
 
-import torch
+from backends import framework as tt
 
 if os.environ.get("COFFIN_CPY_TRACE"):
     from . import cpy_trace  # noqa: F401  一次性拷贝溯源（不带环境变量时根本不 import）
@@ -421,7 +421,7 @@ class RuntimeGenerationMixin:
             return self.pc.last_matched
         return int(getattr(self.engine, "last_matched", 0))
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def _generate(self, prompt_ids: list[int], max_new: int, temperature: float,
                   deadline: float = 0.0, mm=None,
                   on_submitted=None, space: dict | None = None) -> tuple[list[int], float, float]:
@@ -444,7 +444,7 @@ class RuntimeGenerationMixin:
         return self._blocking_generate(prompt_ids, max_new, temperature, deadline,
                                        mm=mm, on_submitted=on_submitted, space=space)
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def _spec_generate(self, prompt_ids: list[int], max_new: int, k: int,
                        deadline: float = 0.0,
                        mm=None) -> tuple[list[int], float, float]:
@@ -860,7 +860,7 @@ class RuntimeChatMixin:
         mm_ids, mm = self._prepare_mm(images, prompt)
         return mm_ids, prompt, mm
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def stream_chat(self, req: dict, on_submitted=None):
         """把 ``chat`` 做成生成器：每步一行回复，供 SSE 客户端使用。
 
@@ -1015,7 +1015,7 @@ class RuntimeChatMixin:
                 self._paused = False
                 self._cv.notify_all()
 
-    def _decode_one(self, logits: torch.Tensor) -> torch.Tensor:
+    def _decode_one(self, logits: tt.Tensor) -> tt.Tensor:
         """走一次贪心解码步，返回下一步的 logits。
 
         它的 token 回填不走主机：``argmax`` 与写回都是设备上的小内核，一次 D2H 都不
@@ -1231,7 +1231,7 @@ class RuntimeChatMixin:
             for _ in range(3):
                 logits = self._decode_one(logits)
             sync()
-            with torch.profiler.profile(
+            with tt.profiler.profile(
                     activities=profiler_activities(device=True)) as prof:
                 for _ in range(n):
                     logits = self._decode_one(logits)
@@ -1260,7 +1260,7 @@ class RuntimeChatMixin:
             ids = self.tok.encode(req.get("prompt") or "The quick brown fox")
             self.model.reset()
             tok = int(self.model.prefill(ids).argmax())
-            with torch.inference_mode(), torch.profiler.profile(
+            with tt.inference_mode(), tt.profiler.profile(
                     activities=profiler_activities(device=True)) as prof:
                 for _ in range(n):
                     self.model.logits(tok)
@@ -1313,7 +1313,7 @@ class RuntimeChatMixin:
         # ``pc.prefill``，所以它同时含「算」和「等对端」两段——两者的比例正是要看的东西。
         prof = None
         if req.get("profile"):
-            prof = torch.profiler.profile(
+            prof = tt.profiler.profile(
                 activities=profiler_activities(device=True))
             prof.start()
         # 预填充就是一条路：prompt 多长就按多长跑，不做补齐、不做拒绝。
@@ -1346,18 +1346,19 @@ class RuntimeChatMixin:
         t1 = time.time()
         state = pc.export_state()
         path = Path(out_dir) / f"rank{rank}.pt"
-        torch.save(state, path)
+        tt.save(state, path)
         if rank == 0:
             # 各段的 logits 是同一个张量的同一次重放（末段把 hidden 回给各段），
             # 只存一份就够；解码端每轮都要它当第一步的起点。
-            torch.save({"logits": logits.detach().to("cpu").contiguous()},
+            tt.save({"logits": logits.detach().to("cpu").contiguous()},
                        Path(out_dir) / "logits.pt")
         t_exp = time.time() - t1
         sync()
         if int(os.environ.get("WORLD_SIZE", 1)) > 1:
             # 别让 rank 0 先回：解码端会立刻去读所有 rank 的文件，晚到的 rank 还没
             # 落盘就会被读成半截 zip。
-            import torch.distributed as dist
+            from backends import framework as tt
+            dist = tt.dist
 
             dist.barrier()
         return {"ok": True, "rank": rank, "n_tokens": int(state["n_tokens"]),
@@ -1406,9 +1407,9 @@ class RuntimeChatMixin:
         if _pd_trace:
             print(f"[pd] rank={rank} enter pos_tokens={len(tokens)} "
                   f"max_new={max_new} dir={out_dir}", flush=True)
-        parts = [torch.load(str(p), map_location="cpu")
+        parts = [tt.load(str(p), map_location="cpu")
                  for p in sorted(Path(out_dir).glob("rank*.pt"))]
-        logits = torch.load(str(Path(out_dir) / "logits.pt"),
+        logits = tt.load(str(Path(out_dir) / "logits.pt"),
                             map_location="cpu")["logits"]
         t_load = time.time() - t0
         if _pd_trace:
@@ -1498,9 +1499,9 @@ class RuntimeChatMixin:
             tokens = list(it.get("tokens") or [])
             if not out_dir or not tokens:
                 return {"ok": False, "error": f"item {i} needs dir and tokens"}
-            parts = [torch.load(str(p), map_location="cpu")
+            parts = [tt.load(str(p), map_location="cpu")
                      for p in sorted(Path(out_dir).glob("rank*.pt"))]
-            logits = torch.load(str(Path(out_dir) / "logits.pt"),
+            logits = tt.load(str(Path(out_dir) / "logits.pt"),
                                 map_location="cpu")["logits"]
             pos, linear, kv, rope_delta = merge_parts(parts, tokens, model, pool)
             n_new = max(1, int(it.get("max_new", max_new)))
@@ -1522,7 +1523,7 @@ class RuntimeChatMixin:
             # 会认为「表没变」而跳过重建——池和缓存指向两张不同的表，解码读到
             # 的是上一个序列的槽位。这一步不是优化，是正确性。
             model._assign_row_table(row, seq.block_table)
-            slots = pool.slots_for(torch.arange(pos, device=pool.pos2slot.device),
+            slots = pool.slots_for(tt.arange(pos, device=pool.pos2slot.device),
                                    row=row)
             for idx, (k, v, sk, sv) in kv.items():
                 # 与单流同一条契约：导出是 [nkv, pos, hd]，池要 [pos, nkv, hd]。
@@ -1560,7 +1561,7 @@ class RuntimeChatMixin:
         # 付 profiler 的钱。
         prof = None
         if req.get("profile"):
-            prof = torch.profiler.profile(
+            prof = tt.profiler.profile(
                 activities=profiler_activities(device=True))
             prof.__enter__()
         steps = 0
@@ -1698,7 +1699,7 @@ class RuntimeChatMixin:
             base = int(m.pos1)
             tok = int(logits.argmax())
             m.verify_toks.fill_(tok)
-            m.verify_pos.copy_(torch.arange(base, base + c, dtype=m.verify_pos.dtype,
+            m.verify_pos.copy_(tt.arange(base, base + c, dtype=m.verify_pos.dtype,
                                             device=m.verify_pos.device))
 
         def replay(chain_on: bool) -> None:
@@ -1712,7 +1713,7 @@ class RuntimeChatMixin:
             replay(chain_on)
             sync()
             outs[chain_on] = (m.verify_logits.clone(), m.verify_hidden.clone())
-        same_logits = bool(torch.equal(outs[False][0], outs[True][0]))
+        same_logits = bool(tt.equal(outs[False][0], outs[True][0]))
         maxdiff = float((outs[False][0].float() - outs[True][0].float()).abs().max())
 
         def timeit(chain_on: bool) -> tuple[float, float]:
@@ -1735,7 +1736,7 @@ class RuntimeChatMixin:
             """
             replay(chain_on)
             sync()
-            with torch.profiler.profile(
+            with tt.profiler.profile(
                     activities=profiler_activities(device=True),
                     with_stack=False) as prof:
                 for _ in range(steps):

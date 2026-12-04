@@ -19,7 +19,7 @@ import base64
 import io
 import os
 
-import torch
+from backends import framework as tt
 
 MODEL = os.environ.get("ENGINE_MODEL", "/root/private_data/models/Qwen3.5-4B")
 SOCK = os.environ.get("ENGINE_SOCK", "/tmp/qwen35.sock")
@@ -50,7 +50,7 @@ def device_runtime():
     caps = backends.caps()
     if caps.device == "cpu":
         return None
-    runtime = getattr(torch, caps.device, None)
+    runtime = getattr(tt, caps.device, None)
     if runtime is None:
         return None
     probe = getattr(runtime, "is_available", None)
@@ -141,9 +141,9 @@ def profiler_activities(*, device: bool = False) -> list:
         这个枚举成员在每个 torch 构建里都存在，CPU 主机也会照单全收然后什么都不
         报——所以要问后端，而不是看符号在不在。
     """
-    activities = [torch.profiler.ProfilerActivity.CPU]
+    activities = [tt.profiler.ProfilerActivity.CPU]
     if device and device_runtime() is not None:
-        activities.append(torch.profiler.ProfilerActivity.CUDA)
+        activities.append(tt.profiler.ProfilerActivity.CUDA)
     return activities
 
 

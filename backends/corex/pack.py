@@ -19,11 +19,11 @@ Constraints:
 """
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 #: 打包权重的存储 dtype。必须与本后端的 ``Caps.weight_dtype`` 一致；内核按
 #: （权重 dtype，bf16 激活）这一对编译。
-WEIGHT_DTYPE = torch.bfloat16
+WEIGHT_DTYPE = tt.bfloat16
 
 #: 能交给库 GEMM 的最大 ``N``。本卡实测：``N = 131072`` 正确，
 #: ``N = 196608`` 和 ``N = 248320``（``lm_head``）返回 NaN。预填充路径按这个

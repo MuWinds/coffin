@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-import torch
+from backends import framework as tt
 
 from models.qwen4exp.config import TextConfig
 
@@ -81,7 +81,7 @@ class TensorSource(Protocol):
     def keys(self) -> Iterable[str]:
         """列出源里所有可用的张量名（checkpoint 布局，带 ``model.`` 前缀）。"""
 
-    def get(self, name: str) -> torch.Tensor:
+    def get(self, name: str) -> tt.Tensor:
         """取出一个张量。
 
         Args:
@@ -100,7 +100,7 @@ class DictSource:
     加上前缀，让它与 checkpoint 布局一致。
     """
 
-    def __init__(self, tensors: dict[str, torch.Tensor], prefix: str = "") -> None:
+    def __init__(self, tensors: dict[str, tt.Tensor], prefix: str = "") -> None:
         """包住一个字典。
 
         Args:
@@ -113,7 +113,7 @@ class DictSource:
         """返回所有名字。"""
         return self._tensors.keys()
 
-    def get(self, name: str) -> torch.Tensor:
+    def get(self, name: str) -> tt.Tensor:
         """按名取张量。
 
         Args:
@@ -313,7 +313,7 @@ def plan(source: TensorSource, config: TextConfig,
     return result
 
 
-def verify(plan_result: LoadPlan, state_dict: dict[str, torch.Tensor],
+def verify(plan_result: LoadPlan, state_dict: dict[str, tt.Tensor],
            subtree: str | None = None, skip_experts: bool = False,
            provided: frozenset[str] = frozenset()) -> list[str]:
     """核对计划覆盖了模型的每一个参数。
@@ -362,7 +362,7 @@ def verify(plan_result: LoadPlan, state_dict: dict[str, torch.Tensor],
     return problems
 
 
-def quantized_param_keys(model: torch.nn.Module) -> frozenset[str]:
+def quantized_param_keys(model: tt.nn.Module) -> frozenset[str]:
     """列出由量化权重提供的参数名
 
     量化路径下 ``proj.Proj`` / ``proj.QuantizedEmbedding`` 的 bf16 占位权重在模型
@@ -391,8 +391,8 @@ def quantized_param_keys(model: torch.nn.Module) -> frozenset[str]:
     return frozenset(keys)
 
 
-def slice_experts(tensor: torch.Tensor, local_experts: Sequence[int] | None,
-                  total_experts: int) -> torch.Tensor:
+def slice_experts(tensor: tt.Tensor, local_experts: Sequence[int] | None,
+                  total_experts: int) -> tt.Tensor:
     """按全局专家号切出本 rank 的那几行。
 
     沿第 0 维切，因为 ``gate_up_proj`` / ``down_proj`` 的第 0 维是专家号。
@@ -425,11 +425,11 @@ def slice_experts(tensor: torch.Tensor, local_experts: Sequence[int] | None,
     # 索引必须跟着张量走。``StreamingSource(device=...)`` 读出来的张量在卡上，
     # 而 ``torch.tensor(indices)`` 默认落在 CPU，``index_select`` 会报"张量在两个
     # 设备上"——这一步就是 GPU 装载时最先撞到的那个错。
-    index = torch.tensor(indices, dtype=torch.long, device=tensor.device)
+    index = tt.tensor(indices, dtype=tt.long, device=tensor.device)
     return tensor.index_select(0, index)
 
 
-def load_into(model: torch.nn.Module, source: TensorSource, config: TextConfig,
+def load_into(model: tt.nn.Module, source: TensorSource, config: TextConfig,
               local_experts: Sequence[int] | None = None,
               prepare: callable | None = None,
               with_lm_head: bool = True,
@@ -483,7 +483,7 @@ def load_into(model: torch.nn.Module, source: TensorSource, config: TextConfig,
         raise KeyError("; ".join(problems))
 
     loaded = 0
-    with torch.no_grad():
+    with tt.no_grad():
         for name, checkpoint_key in plan_result.assignments.items():
             tensor = source.get(checkpoint_key)
             # 先切专家再比形状：源里是**全局**的 3D 融合张量，模型里只有本 rank
@@ -524,7 +524,7 @@ def load_into(model: torch.nn.Module, source: TensorSource, config: TextConfig,
 
 
 def _gather_ngram(source: TensorSource,
-                  shards: list[tuple[str, int]]) -> torch.Tensor:
+                  shards: list[tuple[str, int]]) -> tt.Tensor:
     """按 ``k`` 顺序把 n-gram 分片拼成一张表。
 
     Args:
@@ -539,7 +539,7 @@ def _gather_ngram(source: TensorSource,
             不一致。
     """
     expected_index = 0
-    parts: list[torch.Tensor] = []
+    parts: list[tt.Tensor] = []
     width = None
     for key, index in shards:
         if index != expected_index:
@@ -555,11 +555,11 @@ def _gather_ngram(source: TensorSource,
         parts.append(part)
     if not parts:
         raise ValueError("no n-gram shards to stitch")
-    return torch.cat(parts, dim=0)
+    return tt.cat(parts, dim=0)
 
 
 def load_host_ngram_table(model_dir: str | Path, config: TextConfig,
-                          device: torch.device | str = "cpu",
+                          device: tt.device | str = "cpu",
                           pin_memory: bool = True,
                           index: ShardIndex | None = None,
                           opener: Callable[..., Any] | None = None

@@ -28,7 +28,7 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 from backends import ops as bops
 from int8_weights import QWeight
@@ -62,7 +62,7 @@ class GEMV:
         #: 调用点永远看不出差别。
         self.w = w
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor) -> tt.Tensor:
         """投影一行或少数几行激活，``[K]`` / ``[C, K]`` -> ``[N]`` / ``[C, N]``。
 
         Args:
@@ -73,7 +73,7 @@ class GEMV:
         """
         return bops.linear(self.w, x)
 
-    def linear_m(self, x: torch.Tensor) -> torch.Tensor:
+    def linear_m(self, x: tt.Tensor) -> tt.Tensor:
         """小批量的每一行共用一次权重读取，``[M, K]`` -> ``[M, N]``。
 
         Args:
@@ -91,7 +91,7 @@ class GEMV:
             return self(x[0]).unsqueeze(0)
         return bops.linear_m(self.w, x)
 
-    def linear_m_verify(self, x: torch.Tensor) -> torch.Tensor:
+    def linear_m_verify(self, x: tt.Tensor) -> tt.Tensor:
         """为投机校验批量投影，允许后端使用校验专用的量化路径。
 
         Args:
@@ -104,7 +104,7 @@ class GEMV:
             return self(x[0]).unsqueeze(0)
         return bops.linear_m_verify(self.w, x)
 
-    def prefill(self, x: torch.Tensor) -> torch.Tensor:
+    def prefill(self, x: tt.Tensor) -> tt.Tensor:
         """投影一个预填充分块，``[C, K]`` -> ``[C, N]``。
 
         小的 ``C`` 走 :meth:`linear_m`，因为那个区间里所有行共用一遍权重读取
@@ -165,8 +165,8 @@ class GEMVGroup:
             self.sizes = [w.n for w in ws]
             k = ws[0].k
             total = sum(self.sizes)
-            wq = torch.empty((total, k), dtype=ws[0].wq.dtype, device=ws[0].wq.device)
-            scale = torch.empty(total, dtype=ws[0].scale.dtype, device=ws[0].scale.device)
+            wq = tt.empty((total, k), dtype=ws[0].wq.dtype, device=ws[0].wq.device)
+            scale = tt.empty(total, dtype=ws[0].scale.dtype, device=ws[0].scale.device)
             row = 0
             for w in ws:
                 wq[row:row + w.n].copy_(w.wq)
@@ -177,7 +177,7 @@ class GEMVGroup:
             self.sizes = [w.shape[0] for w in ws]
             first = ws[0]
             total = sum(self.sizes)
-            buf = torch.empty((total, first.shape[1]), dtype=first.dtype,
+            buf = tt.empty((total, first.shape[1]), dtype=first.dtype,
                               device=first.device)
             row = 0
             for w in ws:
@@ -186,7 +186,7 @@ class GEMVGroup:
             fused = buf
         self.g = GEMV(fused, bench)
 
-    def __call__(self, x: torch.Tensor) -> list[torch.Tensor]:
+    def __call__(self, x: tt.Tensor) -> list[tt.Tensor]:
         """投影共享输入，再把结果按权重切回去。
 
         Args:
@@ -197,7 +197,7 @@ class GEMVGroup:
         """
         return self.g(x).split(self.sizes, dim=0)
 
-    def linear_m(self, x: torch.Tensor) -> list[torch.Tensor]:
+    def linear_m(self, x: tt.Tensor) -> list[tt.Tensor]:
         """:meth:`__call__` 的批处理版本，沿输出轴切分。
 
         Args:
@@ -210,7 +210,7 @@ class GEMVGroup:
             return [part.unsqueeze(0) for part in self(x[0])]
         return self.g.linear_m(x).split(self.sizes, dim=1)
 
-    def linear_m_verify(self, x: torch.Tensor) -> list[torch.Tensor]:
+    def linear_m_verify(self, x: tt.Tensor) -> list[tt.Tensor]:
         """用投机校验专用投影处理融合权重，并按原通道切回各输出。
 
         Args:
@@ -223,7 +223,7 @@ class GEMVGroup:
             return [part.unsqueeze(0) for part in self(x[0])]
         return self.g.linear_m_verify(x).split(self.sizes, dim=1)
 
-    def prefill(self, x: torch.Tensor) -> list[torch.Tensor]:
+    def prefill(self, x: tt.Tensor) -> list[tt.Tensor]:
         """:meth:`__call__` 的预填充分块版本，沿输出轴切分。
 
         Args:

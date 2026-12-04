@@ -18,7 +18,7 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 from backends import ops as bops
 from int8_weights import QWeight, QWeightMoE
@@ -51,7 +51,7 @@ class MLP:
         self.gate_up = _proj(sd, [f"{p}.gate_proj", f"{p}.up_proj"], bench)
         self.down = row_projection(_proj(sd, [f"{p}.down_proj"], bench))
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor) -> tt.Tensor:
         """把块作用在一行或少数几行上（解码路径）。
 
         ``silu(gate) * up`` 作为一个算子直接写进 ``up`` 自己的缓冲区，而不是写成
@@ -70,7 +70,7 @@ class MLP:
         gate, up = self.gate_up(x)
         return self.down(bops.silu_mul(gate, up, up))
 
-    def prefill(self, x: torch.Tensor) -> torch.Tensor:
+    def prefill(self, x: tt.Tensor) -> tt.Tensor:
         """把块作用在一个预填充分块上。
 
         和 :meth:`__call__` 是同一个融合乘积。预填充是计算受限的，launch 占比更小，
@@ -86,7 +86,7 @@ class MLP:
         gate, up = self.gate_up.prefill(x)
         return self.down.prefill(bops.silu_mul(gate, up, up))
 
-    def batch(self, x: torch.Tensor) -> torch.Tensor:
+    def batch(self, x: tt.Tensor) -> tt.Tensor:
         """用逐位精确的批处理 GEMV 路径作用这个块。
 
         Args:
@@ -98,7 +98,7 @@ class MLP:
         gate, up = batch_proj(self.gate_up, x)
         return batch_proj(self.down, bops.silu_mul(gate, up, up))
 
-    def wide(self, x: torch.Tensor) -> torch.Tensor:
+    def wide(self, x: tt.Tensor) -> tt.Tensor:
         """在任意行数下作用这个块（一次前向校验）。
 
         Args:
@@ -151,7 +151,7 @@ class Layer:
         self._tp4_mix_handle = 0
         self._tp4_mix_sig = None
         self._tp4_moe_handle = 0
-        self._tp4_keep: list[torch.Tensor] = []
+        self._tp4_keep: list[tt.Tensor] = []
         self._tp4_disabled = False
 
     def _free_tp4(self) -> None:
@@ -177,7 +177,7 @@ class Layer:
         w = getattr(inner, "w", None)
         return w if isinstance(w, QWeight) else None
 
-    def _pin_contig(self, t: torch.Tensor) -> torch.Tensor:
+    def _pin_contig(self, t: tt.Tensor) -> tt.Tensor:
         """返回连续张量；若新分配了副本则挂入 ``_tp4_keep`` 防止被 GC 导致悬空指针。"""
         if t.is_contiguous():
             return t
@@ -185,8 +185,8 @@ class Layer:
         self._tp4_keep.append(c)
         return c
 
-    def _ensure_tp4(self, cos_tbl: torch.Tensor | None = None,
-                    sin_tbl: torch.Tensor | None = None):
+    def _ensure_tp4(self, cos_tbl: tt.Tensor | None = None,
+                    sin_tbl: tt.Tensor | None = None):
         """按需构建本层的 TP4 融合解码 C ABI 句柄；不满足前提时返回 ``None``。"""
         if self._tp4_disabled:
             return None
@@ -220,7 +220,7 @@ class Layer:
             if (not isinstance(mlp.gate_up, QWeightMoE)
                     or not isinstance(mlp.down, QWeightMoE)
                     or sgu is None or sdn is None
-                    or mlp.router.w.dtype != torch.bfloat16
+                    or mlp.router.w.dtype != tt.bfloat16
                     or mlp.hidden % 128 != 0 or mlp.inter % 128 != 0):
                 self._tp4_disabled = True
                 return None
@@ -308,13 +308,13 @@ class Layer:
                 self._tp4_mix_sig = sig
         return shim, p2p, self._tp4_stream() or 0
 
-    def _run_tp4_decode(self, x: torch.Tensor, carry: torch.Tensor | None,
+    def _run_tp4_decode(self, x: tt.Tensor, carry: tt.Tensor | None,
                         rows: int, is_1d: bool, row_off: int,
-                        cos_tbl: torch.Tensor | None, sin_tbl: torch.Tensor | None,
-                        pos: torch.Tensor | None, ctx_lens: torch.Tensor | None,
-                        rope_delta: torch.Tensor | None, map_rows: int):
+                        cos_tbl: tt.Tensor | None, sin_tbl: tt.Tensor | None,
+                        pos: tt.Tensor | None, ctx_lens: tt.Tensor | None,
+                        rope_delta: tt.Tensor | None, map_rows: int):
         """单层 TP4 融合解码：2 次 ctypes 调用走完本层 mixer + MoE + 2 次 P2P。"""
-        if rows < 1 or rows > 8 or not x.is_cuda or x.dtype != torch.bfloat16:
+        if rows < 1 or rows > 8 or not x.is_cuda or x.dtype != tt.bfloat16:
             return None
         ready = self._ensure_tp4(cos_tbl, sin_tbl)
         if ready is None:
@@ -340,8 +340,8 @@ class Layer:
         p2p.check_abort()
         return x, mlp_out
 
-    def _add_then_norm(self, ln: RMSNorm, x: torch.Tensor, add: torch.Tensor,
-                       out: torch.Tensor) -> torch.Tensor:
+    def _add_then_norm(self, ln: RMSNorm, x: tt.Tensor, add: tt.Tensor,
+                       out: tt.Tensor) -> tt.Tensor:
         """``x += add`` 紧接 ``ln(x)``：折成一次发射，返回归一化后的和。
 
         拆开跑是两次发射、三趟 global（相加读 ``x`` 读 ``add`` 写 ``x``，归一化再
@@ -366,7 +366,7 @@ class Layer:
             return ln(x + add)
         return ln.add_residual(x, add, out)
 
-    def norm_after_add(self, x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    def norm_after_add(self, x: tt.Tensor, h: tt.Tensor) -> tt.Tensor:
         """``x += h`` 紧接 ``post_ln(x)``，归一化写进 ``h`` 本身——相加在写之前
         已经把它读走，于是连缓冲区都不用分配。
 
@@ -382,7 +382,7 @@ class Layer:
         """
         return self._add_then_norm(self.post_ln, x, h, h)
 
-    def step(self, x: torch.Tensor, ctx, carry: torch.Tensor | None = None):
+    def step(self, x: tt.Tensor, ctx, carry: tt.Tensor | None = None):
         """让一个解码步穿过本层，并把跨层的那处残差相加折进本层 ``in_ln``。
 
         层与层之间唯一的相加是上一层的 MLP 输出，而它唯一的消费者是本层的
@@ -423,7 +423,7 @@ class Layer:
                 return x, fused
         return x, self.mlp(self.post_ln.add_residual(x, h, h))
 
-    def __call__(self, x: torch.Tensor, ctx) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor, ctx) -> tt.Tensor:
         """让一个完整解码步穿过本层（自己不持有残差流的调用方用这个）。
 
         Args:
@@ -437,8 +437,8 @@ class Layer:
         x, carry = self.step(x, ctx)
         return x + carry
 
-    def prefill(self, x: torch.Tensor, positions: torch.Tensor, ctx,
-                tiles: list | None = None) -> torch.Tensor:
+    def prefill(self, x: tt.Tensor, positions: tt.Tensor, ctx,
+                tiles: list | None = None) -> tt.Tensor:
         """让一个预填充分块穿过本层，只处理单个序列。
 
         输入投影被提到 :meth:`prefill_state` 外面，这样有状态的那一半可以逐序列
@@ -462,8 +462,8 @@ class Layer:
         stages.done_layer()
         return out
 
-    def prefill_state(self, proj, positions: torch.Tensor, ctx,
-                      tiles: list | None, row: int) -> torch.Tensor:
+    def prefill_state(self, proj, positions: tt.Tensor, ctx,
+                      tiles: list | None, row: int) -> tt.Tensor:
         """在 ``row`` 上为单个序列执行预填充分块的 mixer 半边。
 
         Args:
@@ -486,7 +486,7 @@ class Layer:
 
     # 组预填充：投影是对所有序列 token 的一次 GEMM，有状态的一半逐序列运行、各用
     # 自己的位置 / KV 行 / 递推行，输出投影再对拼接结果做一次批处理。
-    def prefill_group_project(self, x: torch.Tensor):
+    def prefill_group_project(self, x: tt.Tensor):
         """对若干个序列预填充分块的拼接做投影。
 
         Args:
@@ -499,8 +499,8 @@ class Layer:
         mix = self.mix
         return mix, mix.prefill_project(self.in_ln(x))
 
-    def prefill_group_state(self, mix, proj, positions: torch.Tensor, ctx,
-                            tiles: list | None, row: int) -> torch.Tensor:
+    def prefill_group_state(self, mix, proj, positions: tt.Tensor, ctx,
+                            tiles: list | None, row: int) -> tt.Tensor:
         """运行某个序列在组投影里的那一片。
 
         Args:
@@ -519,7 +519,7 @@ class Layer:
             return mix.prefill_state(*proj, row=row)
         return mix.prefill_attend(*proj, positions, ctx, tiles, row)
 
-    def prefill_group_out(self, mix, pre_out: torch.Tensor) -> torch.Tensor:
+    def prefill_group_out(self, mix, pre_out: tt.Tensor) -> tt.Tensor:
         """对所有序列的 mixer 输出一次性施加输出投影。
 
         Args:
@@ -533,8 +533,8 @@ class Layer:
             return mix.out_proj.prefill(pre_out)
         return mix.o_proj.prefill(pre_out)
 
-    def step_verify(self, x: torch.Tensor, positions: torch.Tensor, ctx,
-                    carry: torch.Tensor | None = None):
+    def step_verify(self, x: tt.Tensor, positions: tt.Tensor, ctx,
+                    carry: tt.Tensor | None = None):
         """为一步里的 ``c`` 个投机 token 重放本层，跨层相加折进 ``in_ln``。
 
         与 :meth:`step` 同一条折叠，只是行数是校验窗口宽度 ``c``；残差流同样就地
@@ -559,7 +559,7 @@ class Layer:
             h = self.mix.verify(normed, positions, *ctx)
         return x, self.mlp.prefill(self.post_ln.add_residual(x, h, h))
 
-    def verify(self, x: torch.Tensor, positions: torch.Tensor, ctx) -> torch.Tensor:
+    def verify(self, x: tt.Tensor, positions: tt.Tensor, ctx) -> tt.Tensor:
         """为一步里的 ``c`` 个投机 token 重放本层。
 
         Args:
@@ -574,8 +574,8 @@ class Layer:
         x, carry = self.step_verify(x, positions, ctx)
         return x + carry
 
-    def step_batch(self, x: torch.Tensor, positions: torch.Tensor, ctx,
-                   carry: torch.Tensor | None = None,
+    def step_batch(self, x: tt.Tensor, positions: tt.Tensor, ctx,
+                   carry: tt.Tensor | None = None,
                    verify_slot: int | None = None):
         """为静态批解码步运行本层，跨层相加折进 ``in_ln``。
 
@@ -608,8 +608,8 @@ class Layer:
             h = self.mix.batch(normed, positions, ctx)
         return x, self.mlp.batch(self.post_ln.add_residual(x, h, h))
 
-    def batch(self, x: torch.Tensor, positions: torch.Tensor, ctx,
-              verify_slot: int | None = None) -> torch.Tensor:
+    def batch(self, x: tt.Tensor, positions: tt.Tensor, ctx,
+              verify_slot: int | None = None) -> tt.Tensor:
         """为静态批解码步运行本层。
 
         投影走批处理（所有行共用一次权重读取）；有状态的 mixer 仍跑现有的逐行

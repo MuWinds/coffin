@@ -20,12 +20,12 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 from models.qwen4exp.config import TextConfig, VisionConfig
 
 
-def rotate_half(x: torch.Tensor) -> torch.Tensor:
+def rotate_half(x: tt.Tensor) -> tt.Tensor:
     """把最后一维对半分，返回 ``cat((-x2, x1), -1)``。
 
     参考实现用的是 HF 的分半形式，与"奇数维取负、偶数维平移"的交错形式不是同一
@@ -40,12 +40,12 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
     half = x.shape[-1] // 2
     x1 = x[..., :half]
     x2 = x[..., half:]
-    return torch.cat((-x2, x1), dim=-1)
+    return tt.cat((-x2, x1), dim=-1)
 
 
-def apply_rotary_pos_emb(q: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
-                         k: torch.Tensor | None = None,
-                         unsqueeze_dim: int = 1) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+def apply_rotary_pos_emb(q: tt.Tensor, cos: tt.Tensor, sin: tt.Tensor,
+                         k: tt.Tensor | None = None,
+                         unsqueeze_dim: int = 1) -> tt.Tensor | tuple[tt.Tensor, tt.Tensor]:
     """对 ``q``（以及可选的 ``k``）施加 rotary。
 
     只有前 ``cos.shape[-1]`` 维参与旋转，其余原样拼接——partial rotary 的实现
@@ -80,11 +80,11 @@ def apply_rotary_pos_emb(q: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
     q_rope = (q[..., :rotary_dim] * cos) + (rotate_half(q[..., :rotary_dim]) * sin)
-    q_rotated = torch.cat([q_rope, q[..., rotary_dim:]], dim=-1)
+    q_rotated = tt.cat([q_rope, q[..., rotary_dim:]], dim=-1)
     if k is None:
         return q_rotated
     k_rope = (k[..., :rotary_dim] * cos) + (rotate_half(k[..., :rotary_dim]) * sin)
-    return q_rotated, torch.cat([k_rope, k[..., rotary_dim:]], dim=-1)
+    return q_rotated, tt.cat([k_rope, k[..., rotary_dim:]], dim=-1)
 
 
 class RotaryEmbedding:
@@ -124,10 +124,10 @@ class RotaryEmbedding:
         # 上会在第一次前向时报 ``Cannot copy out of meta tensor``，而报错点在
         # ``cos_sin``，与"频率表没建出来"隔了一层。
         inv_freq = 1.0 / (self.base ** (
-            torch.arange(0, dim, 2, dtype=torch.float32, device="cpu") / dim))
+            tt.arange(0, dim, 2, dtype=tt.float32, device="cpu") / dim))
         self.inv_freq = inv_freq
 
-    def recomposition_frequencies(self, freq: torch.Tensor) -> torch.Tensor:
+    def recomposition_frequencies(self, freq: tt.Tensor) -> tt.Tensor:
         """把 ``(3, B, T, nfreq)`` 的三轴频率按 mrope 分节重组成一轴。
 
         Args:
@@ -143,10 +143,10 @@ class RotaryEmbedding:
             length = self.mrope_section[dim] * 3
             idx = slice(offset, length, 3)
             freqs_thw[..., idx] = freq[dim, ..., idx]
-        return torch.cat((freqs_thw, freqs_thw), dim=-1)
+        return tt.cat((freqs_thw, freqs_thw), dim=-1)
 
-    def cos_sin(self, position_ids: torch.Tensor,
-                dtype: torch.dtype | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def cos_sin(self, position_ids: tt.Tensor,
+                dtype: tt.dtype | None = None) -> tuple[tt.Tensor, tt.Tensor]:
         """按位置表算 (cos, sin)。
 
         Args:
@@ -201,10 +201,10 @@ class VisionRotaryEmbedding:
         self.base = config.rope_theta
         self.attention_scaling = 1.0
         inv_freq = 1.0 / (
-            self.base ** (torch.arange(0, self.spatial_dim, 2, dtype=torch.float32) / self.spatial_dim))
+            self.base ** (tt.arange(0, self.spatial_dim, 2, dtype=tt.float32) / self.spatial_dim))
         self.inv_freq = inv_freq
 
-    def recomposition_frequencies(self, freq: torch.Tensor) -> torch.Tensor:
+    def recomposition_frequencies(self, freq: tt.Tensor) -> tt.Tensor:
         """把 ``(N, 2, nfreq)`` 的 H/W 频率交叠成 ``[N, 4 * nfreq]``。
 
         Args:
@@ -221,11 +221,11 @@ class VisionRotaryEmbedding:
             raise ValueError(
                 f"vision rope expects [N, 2, nfreq] position table, got {tuple(freq.shape)}.")
         freq_h, freq_w = freq[:, 0], freq[:, 1]
-        freq_hw = torch.cat([freq_h, freq_w], dim=-1)
-        return torch.cat([freq_hw, freq_hw], dim=-1)
+        freq_hw = tt.cat([freq_h, freq_w], dim=-1)
+        return tt.cat([freq_hw, freq_hw], dim=-1)
 
-    def cos_sin(self, position_ids: torch.Tensor,
-                dtype: torch.dtype | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    def cos_sin(self, position_ids: tt.Tensor,
+                dtype: tt.dtype | None = None) -> tuple[tt.Tensor, tt.Tensor]:
         """按 ``[N, 2]`` 的 (h, w) 坐标算 (cos, sin)。
 
         Args:

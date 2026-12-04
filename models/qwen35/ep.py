@@ -40,7 +40,7 @@ import os
 import struct
 import time
 
-import torch
+from backends import framework as tt
 
 #: 归约分段的累计秒表，只在 ``COFFIN_EP_TRACE=1`` 时记账、进程退出时打印一次。
 #: 它回答的是「那 428 us/层到底花在 stage、同步、轮询还是 finish 上」——没有这个，
@@ -131,8 +131,8 @@ class EpShmReduce:
         self._round = 0
         self._calls = 0
         self._closed = False
-        self._views: dict[tuple[int, int, int], tuple[torch.Tensor, ...]] = {}
-        self._acc: torch.Tensor | None = None
+        self._views: dict[tuple[int, int, int], tuple[tt.Tensor, ...]] = {}
+        self._acc: tt.Tensor | None = None
 
         try:
             self._fd = os.open(path, os.O_RDWR)
@@ -150,7 +150,7 @@ class EpShmReduce:
         # 头部只取一次视图：自旋里每轮要按 rank 读 world 次，临时切片在这个尺度上是噪声。
         self._head = memoryview(self._mm)[:self.header_bytes]
 
-    def _slot_views(self, slots: int, numel: int, index: int) -> tuple[torch.Tensor, ...]:
+    def _slot_views(self, slots: int, numel: int, index: int) -> tuple[tt.Tensor, ...]:
         """取本轮各 rank 槽位在本进程的零拷贝视图，按 rank 号排。
 
         Args:
@@ -168,7 +168,7 @@ class EpShmReduce:
         slot_bytes = self.payload_bytes // slots
         first = self.header_bytes + index * slot_bytes
         views = tuple(
-            torch.frombuffer(self._mm, dtype=torch.float32, count=numel,
+            tt.frombuffer(self._mm, dtype=tt.float32, count=numel,
                              offset=first + r * self.payload_bytes)
             for r in range(self.world))
         # 槽数被载荷撑开时缓存会无界增长，最多留八组：decode 只会用到一两组。
@@ -177,7 +177,7 @@ class EpShmReduce:
         self._views[key] = views
         return views
 
-    def _accumulator(self, numel: int) -> torch.Tensor:
+    def _accumulator(self, numel: int) -> tt.Tensor:
         """取本进程的 fp32 累加缓冲，不够长就换一条更大的。
 
         Args:
@@ -188,11 +188,11 @@ class EpShmReduce:
         """
         acc = self._acc
         if acc is None or acc.numel() < numel:
-            acc = torch.empty(numel, dtype=torch.float32)
+            acc = tt.empty(numel, dtype=tt.float32)
             self._acc = acc
         return acc[:numel]
 
-    def all_reduce_sum(self, x: torch.Tensor, slots: int | None = None) -> torch.Tensor:
+    def all_reduce_sum(self, x: tt.Tensor, slots: int | None = None) -> tt.Tensor:
         """把所有 rank 的 ``x`` 求和，返回同 dtype / shape / device 的新张量。
 
         Args:
@@ -248,13 +248,13 @@ class EpShmReduce:
         if self.world == 1:
             acc.copy_(views[0])
         else:
-            torch.add(views[0], views[1], out=acc)
+            tt.add(views[0], views[1], out=acc)
             for slot in views[2:]:
                 acc.add_(slot)
         # 第二次 barrier 不是冗余：没有它，跑得快的 rank 会在别人还没读完时写下一轮。
         self.barrier()
 
-        out = torch.empty_like(x)
+        out = tt.empty_like(x)
         out.copy_(acc.view(x.shape))
         return out
 
@@ -400,7 +400,7 @@ class MappedReduce:
                     f"mmap 区映射成设备可寻址的锁页内存时，EP 只能退回主机暂存")
             self._dev.append(int(dev))
         #: 设备侧求和结果，fp32；每步复用，避免每层一次分配。
-        self._out = torch.empty((self.rows, self.hidden), dtype=torch.float32,
+        self._out = tt.empty((self.rows, self.hidden), dtype=tt.float32,
                                 device="cuda")
         self._threads = 256
         self._blocks = max(1, min(512, (self.rows * self.hidden +
@@ -443,7 +443,7 @@ class MappedReduce:
                     f"rank {self.rank} 在轮次 {want} 等不到全部 rank 的到达计数；"
                     f"共享板 {self.fd_name}")
 
-    def all_reduce_sum(self, x: torch.Tensor) -> torch.Tensor:
+    def all_reduce_sum(self, x: tt.Tensor) -> tt.Tensor:
         """把各 rank 的 ``x`` 求和，返回同 dtype/shape/device 的新张量。
 
         Args:
@@ -465,7 +465,7 @@ class MappedReduce:
             raise ValueError(
                 f"mapped combine payload {rows} rows exceeds the {self.rows} the "
                 f"shared board was sized for; raise COFFIN_EP_ROWS")
-        if x.dtype != torch.bfloat16:
+        if x.dtype != tt.bfloat16:
             raise ValueError(f"mapped combine needs bf16, got {x.dtype}")
         from backends.corex import _kernels
 
@@ -487,7 +487,7 @@ class MappedReduce:
             # 下发压在 flush 点上，主机不放手它就不放 kernel 出去）；所以先
             # ``cudaDeviceSynchronize`` 再轮询（那只剩 106 us）。代价是每层清空一次
             # 下发队列——这部分开销见 ``COFFIN_EP_TRACE`` 的分段秒表。
-            torch.cuda.synchronize()
+            tt.cuda.synchronize()
             t2 = time.perf_counter()
             self._await(off, want)
             t3 = time.perf_counter()
@@ -579,7 +579,8 @@ class P2pReduce:
     def __init__(self, rank: int, world: int, rows: int, hidden: int) -> None:
         if int(world) != self.WORLD:
             raise ValueError(f"p2p combine needs world={self.WORLD}, got {world}")
-        import torch.distributed as dist
+        from backends import framework as tt
+        dist = tt.dist
 
         if not dist.is_initialized():
             raise ValueError(
@@ -603,10 +604,10 @@ class P2pReduce:
         #: 解码单行（``rows == 1``）与小批（``rows <= 16``）的四槽输出环：每层最多两次归约，
         #: 四槽保证跨层 ``carry`` 在下一层 ``in_ln`` 消费前绝不被覆写，消除每层 ``torch.empty``。
         self._out_ring = tuple(
-            torch.empty((1, self.hidden), dtype=torch.bfloat16, device="cuda")
+            tt.empty((1, self.hidden), dtype=tt.bfloat16, device="cuda")
             for _ in range(4))
         self._out_ring_1d = tuple(t.view(-1) for t in self._out_ring)
-        self._out_rings: dict[int, tuple[torch.Tensor, ...]] = {}
+        self._out_rings: dict[int, tuple[tt.Tensor, ...]] = {}
         self._slot_ptr = [0] * self.world
         self._flag_ptr = [0] * self.world
         self._slot_ptr[self.rank] = self._shim.alloc(self._slot_bytes)
@@ -632,7 +633,8 @@ class P2pReduce:
         Raises:
             RuntimeError: 收回来的句柄数量不对（进程组配置错位）。
         """
-        import torch.distributed as dist
+        from backends import framework as tt
+        dist = tt.dist
 
         payload: list[bytes | None] = [None] * self.world
         dist.all_gather_object(payload, handle)
@@ -659,7 +661,7 @@ class P2pReduce:
         blocks = max(1, min(16, (total + threads * 8 - 1) // (threads * 8)))
         return blocks, threads
 
-    def _check_payload(self, x: torch.Tensor, rows: int) -> None:
+    def _check_payload(self, x: tt.Tensor, rows: int) -> None:
         """校验本 rank 交上来的载荷是否满足 bf16 与容量约定。
 
         Args:
@@ -677,11 +679,11 @@ class P2pReduce:
             raise ValueError(
                 f"p2p combine payload {rows} rows exceeds the {self.rows} the slot "
                 f"area was sized for; raise COFFIN_EP_ROWS")
-        if x.dtype != torch.bfloat16:
+        if x.dtype != tt.bfloat16:
             raise ValueError(f"p2p combine needs bf16, got {x.dtype}")
 
-    def all_reduce_sum(self, x: torch.Tensor,
-                       add: torch.Tensor | None = None) -> torch.Tensor:
+    def all_reduce_sum(self, x: tt.Tensor,
+                       add: tt.Tensor | None = None) -> tt.Tensor:
         """把各 rank 的贡献（可选先加本地 ``add``）求和并直接返回 bf16 结果。
 
         Args:
@@ -697,7 +699,7 @@ class P2pReduce:
         """
         is_1d = x.dim() == 1
         rows = 1 if is_1d else int(x.shape[0])
-        if rows == 1 and x.is_contiguous() and x.dtype == torch.bfloat16 and int(x.shape[-1]) == self.hidden:
+        if rows == 1 and x.is_contiguous() and x.dtype == tt.bfloat16 and int(x.shape[-1]) == self.hidden:
             src = x
             blocks, threads = 1, 256
         else:
@@ -706,7 +708,7 @@ class P2pReduce:
             blocks, threads = self._grid(rows * self.hidden)
         add_ptr = 0
         if add is not None:
-            if add.dtype != torch.bfloat16 or add.numel() != src.numel():
+            if add.dtype != tt.bfloat16 or add.numel() != src.numel():
                 raise ValueError(
                     f"p2p combine add mismatch: {tuple(add.shape)} {add.dtype} vs "
                     f"{tuple(src.shape)} {src.dtype}")
@@ -720,12 +722,12 @@ class P2pReduce:
             ring = self._out_rings.get(rows)
             if ring is None:
                 ring = tuple(
-                    torch.empty((rows, self.hidden), dtype=torch.bfloat16, device=src.device)
+                    tt.empty((rows, self.hidden), dtype=tt.bfloat16, device=src.device)
                     for _ in range(4))
                 self._out_rings[rows] = ring
             out = ring[self._round & 3]
         else:
-            out = torch.empty_like(src)
+            out = tt.empty_like(src)
         if _EP_TRACE and (self._round <= 4 or self._round % 40 in (0, 1)):
             print(f"[ep] rank={self.rank} round={self._round} rows={rows}",
                   flush=True)
@@ -744,8 +746,8 @@ class P2pReduce:
                     f"on rank {self.rank}: a peer left the barrier")
         return out
 
-    def all_gather_bf16(self, local: torch.Tensor,
-                        out: torch.Tensor | None = None) -> torch.Tensor:
+    def all_gather_bf16(self, local: tt.Tensor,
+                        out: tt.Tensor | None = None) -> tt.Tensor:
         """把各 rank 的局部列分片 ``[rows, local_n]`` 拼回 ``[rows, 4 * local_n]``。
 
         复用同一组 IPC 槽区与单调轮次，供 TP4 切分的 ``lm_head`` 在设备侧直接拼接词表
@@ -761,7 +763,7 @@ class P2pReduce:
         Raises:
             ValueError: dtype、维度或总元素数超出槽区容量。
         """
-        if local.dtype != torch.bfloat16 or local.dim() not in (1, 2):
+        if local.dtype != tt.bfloat16 or local.dim() not in (1, 2):
             raise ValueError(
                 f"p2p all_gather_bf16 expects 1D/2D bf16, got {tuple(local.shape)} {local.dtype}")
         is_1d = local.dim() == 1
@@ -775,8 +777,8 @@ class P2pReduce:
         src = local if local.is_contiguous() else local.contiguous()
         out_shape = (local_n * self.world,) if is_1d else (rows, local_n * self.world)
         if out is None:
-            out = torch.empty(out_shape, dtype=torch.bfloat16, device=src.device)
-        elif tuple(out.shape) != out_shape or out.dtype != torch.bfloat16 or not out.is_contiguous():
+            out = tt.empty(out_shape, dtype=tt.bfloat16, device=src.device)
+        elif tuple(out.shape) != out_shape or out.dtype != tt.bfloat16 or not out.is_contiguous():
             raise ValueError(
                 f"p2p all_gather out mismatch: got {tuple(out.shape)} {out.dtype} "
                 f"(contiguous={out.is_contiguous()}), want {out_shape} bf16")
@@ -797,7 +799,7 @@ class P2pReduce:
                     f"on rank {self.rank}: a peer left the barrier")
         return out
 
-    def next_out(self, rows: int, is_1d: bool = False) -> tuple[int, torch.Tensor]:
+    def next_out(self, rows: int, is_1d: bool = False) -> tuple[int, tt.Tensor]:
         """推进一轮并返回本轮使用的四槽输出环缓冲，供融合 C ABI 层驱动复用。
 
         Args:
@@ -816,7 +818,7 @@ class P2pReduce:
             ring = self._out_rings.get(rows)
             if ring is None:
                 ring = tuple(
-                    torch.empty((rows, self.hidden), dtype=torch.bfloat16, device="cuda")
+                    tt.empty((rows, self.hidden), dtype=tt.bfloat16, device="cuda")
                     for _ in range(4))
                 self._out_rings[rows] = ring
             out = ring[r & 3]

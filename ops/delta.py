@@ -20,8 +20,8 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
-import torch.nn.functional as F
+from backends import framework as tt
+F = tt.F
 
 from ops.dtypes import NEG_INF
 
@@ -31,21 +31,21 @@ from backends import ops as bops
 #: 严格上三角掩码，每个分块长度一份，只建一次而不是每个分块建一次。衰减矩阵
 #: 是分块内累积和的差，上三角必须在 exp 之前干掉；每层每个分块都分配并填充这份
 #: 掩码纯属额外开销。
-_UPPER_MASK: dict[tuple[int, int | None], torch.Tensor] = {}
-_EYE_CACHE: dict[tuple[int, torch.dtype, int | None], torch.Tensor] = {}
+_UPPER_MASK: dict[tuple[int, int | None], tt.Tensor] = {}
+_EYE_CACHE: dict[tuple[int, tt.dtype, int | None], tt.Tensor] = {}
 
 
-def _eye_cached(n: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+def _eye_cached(n: int, dtype: tt.dtype, device: tt.device) -> tt.Tensor:
     """返回缓存的 ``[n, n]`` 单位阵，免去每层分块三角求逆时重复分配。"""
     key = (n, dtype, device.index)
     e = _EYE_CACHE.get(key)
     if e is None:
-        e = torch.eye(n, dtype=dtype, device=device)
+        e = tt.eye(n, dtype=dtype, device=device)
         _EYE_CACHE[key] = e
     return e
 
 
-def _upper_mask(n: int, device: torch.device) -> torch.Tensor:
+def _upper_mask(n: int, device: tt.device) -> tt.Tensor:
     """返回缓存的、位于 ``device`` 上的严格上三角 ``[n, n]`` bool 掩码。
 
     Args:
@@ -60,14 +60,14 @@ def _upper_mask(n: int, device: torch.device) -> torch.Tensor:
     key = (n, device.index)
     m = _UPPER_MASK.get(key)
     if m is None:
-        m = torch.ones(n, n, dtype=torch.bool, device=device).triu(1)
+        m = tt.ones(n, n, dtype=tt.bool, device=device).triu(1)
         _UPPER_MASK[key] = m
     return m
 
 
-def chunked_delta(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor,
-                  beta: torch.Tensor, state: torch.Tensor, out_state: torch.Tensor,
-                  chunk: int = 64) -> torch.Tensor:
+def chunked_delta(q: tt.Tensor, k: tt.Tensor, v: tt.Tensor, g: tt.Tensor,
+                  beta: tt.Tensor, state: tt.Tensor, out_state: tt.Tensor,
+                  chunk: int = 64) -> tt.Tensor:
     """门控 delta 规则的分块形式，供多 token 的预填充使用。
 
     输出是 token 优先的——``[C, H, dv]``，也就是各层存放激活的布局——所以
@@ -146,8 +146,8 @@ def chunked_delta(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Te
     ut2 = ut.reshape(bn, L, L)
     eye = _eye_cached(L, ut.dtype, ut.device).expand(bn, L, L)
     ut_inv = bops.triangular_solve(ut2, eye)
-    nv = torch.bmm(ut_inv, vb.reshape(bn, L, dv)).reshape(H, nc, L, dv)
-    kcd = torch.bmm(ut_inv, dkb.reshape(bn, L, dk)).reshape(H, nc, L, dk)
+    nv = tt.bmm(ut_inv, vb.reshape(bn, L, dv)).reshape(H, nc, L, dv)
+    kcd = tt.bmm(ut_inv, dkb.reshape(bn, L, dk)).reshape(H, nc, L, dk)
 
     q2 = qc * ecum.unsqueeze(-1)
     k2 = kc * (cum[..., -1:] - cum).exp().unsqueeze(-1)
@@ -166,20 +166,20 @@ def chunked_delta(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Te
     # 位于批下标 ``i, nc+i, 2*nc+i, ...``——下面的跨步子切片正是批处理 GEMM 想要
     # 的形态，扫描因此不需要 gather，分块之间也不需要拷贝。
     k2t = k2.transpose(-1, -2).reshape(bn, dk, L)
-    A = torch.bmm(k2t, kcd.reshape(bn, L, dk)).neg_()                  # [bn, dk, dk]
+    A = tt.bmm(k2t, kcd.reshape(bn, L, dk)).neg_()                  # [bn, dk, dk]
     A.diagonal(dim1=-2, dim2=-1).add_(cd.reshape(bn, 1))               # + cd_i * I
-    B = torch.bmm(k2t, nv.reshape(bn, L, dv))                          # [bn, dk, dv]
+    B = tt.bmm(k2t, nv.reshape(bn, L, dv))                          # [bn, dk, dv]
 
-    sts = torch.empty(H, nc, dk, dv, dtype=v.dtype, device=v.device)
+    sts = tt.empty(H, nc, dk, dv, dtype=v.dtype, device=v.device)
     st = state
     for i in range(nc):
         sts[:, i] = st
-        st = torch.baddbmm(B[i::nc], A[i::nc], st)
+        st = tt.baddbmm(B[i::nc], A[i::nc], st)
     out_state.copy_(st)
 
-    v_new = nv - torch.bmm(kcd.reshape(bn, L, dk), sts.reshape(bn, dk, dv)) \
+    v_new = nv - tt.bmm(kcd.reshape(bn, L, dk), sts.reshape(bn, dk, dv)) \
         .reshape(H, nc, L, dv)
-    out = torch.baddbmm(torch.bmm(q2.reshape(bn, L, dk), sts.reshape(bn, dk, dv)),
+    out = tt.baddbmm(tt.bmm(q2.reshape(bn, L, dk), sts.reshape(bn, dk, dv)),
                         ica.reshape(bn, L, L), v_new.reshape(bn, L, dv)) \
         .reshape(H, nc, L, dv)
     # 再把分块填充丢掉；调用方只要真实 token。permute 加 reshape 是本函数里唯一

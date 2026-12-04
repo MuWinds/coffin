@@ -60,7 +60,7 @@ import os
 import struct
 import time
 
-import torch
+from backends import framework as tt
 
 #: 归约的宽度。qwen4_exp 的 ``hidden_size``，MoE 的 combine 归约的就是它。
 HIDDEN = 2560
@@ -124,11 +124,11 @@ class ShmAllReduce:
                                               self.HEADER + (i + 1) * self.slot_bytes]
                        for i in range(world)]
         # 复用一个临时张量承接每个槽位，避免每次归约分配 world 次。
-        self._stage = torch.empty(rows, HIDDEN, dtype=torch.float32)
+        self._stage = tt.empty(rows, HIDDEN, dtype=tt.float32)
         self._stage_view = memoryview(self._stage.numpy()).cast("B")
 
-    def __call__(self, tensor: torch.Tensor, out: torch.Tensor,
-                 *, spin_limit: float = 20.0) -> torch.Tensor:
+    def __call__(self, tensor: tt.Tensor, out: tt.Tensor,
+                 *, spin_limit: float = 20.0) -> tt.Tensor:
         """把各 rank 的 ``tensor`` 求和写进所有 rank 的 ``out``。
 
         Args:
@@ -143,7 +143,7 @@ class ShmAllReduce:
             TimeoutError: 某个 rank 在 ``spin_limit`` 内没有到达。
             ValueError: 形状或 dtype 与构造时不一致。
         """
-        if tensor.shape != (self.rows, HIDDEN) or tensor.dtype != torch.float32:
+        if tensor.shape != (self.rows, HIDDEN) or tensor.dtype != tt.float32:
             raise ValueError(
                 f"expected [{self.rows}, {HIDDEN}] fp32, got {tuple(tensor.shape)} "
                 f"{tensor.dtype}")
@@ -279,7 +279,7 @@ class DecodeShmCombine:
     """
 
     def __init__(self, path: str, rank: int, world: int, dist,
-                 dtype: torch.dtype = torch.bfloat16, shm_rows: int = 0,
+                 dtype: tt.dtype = tt.bfloat16, shm_rows: int = 0,
                  trace_limit: int = 0, spin_limit: float = 20.0,
                  timing_limit: int = 0) -> None:
         """建共享板缓存与锁页中转缓冲，暂不打开任何板。
@@ -355,8 +355,8 @@ class DecodeShmCombine:
         self.millis_shm = 0.0
         self.millis_gloo = 0.0
         self._boards: dict[int, ShmAllReduce] = {}
-        self._pairs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-        self._host = torch.empty((0, HIDDEN), dtype=torch.float32, pin_memory=True)
+        self._pairs: dict[int, tuple[tt.Tensor, tt.Tensor, tt.Tensor]] = {}
+        self._host = tt.empty((0, HIDDEN), dtype=tt.float32, pin_memory=True)
 
     def _setup_mapped(self, rows: int):
         """建（必要时扩容）设备侧归约的共享映射区。
@@ -392,7 +392,7 @@ class DecodeShmCombine:
                         "rows": rows, "bytes": total, "detail": detail}
         return host_base, int(dev_base), total
 
-    def _pinned(self, rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _pinned(self, rows: int) -> tuple[tt.Tensor, tt.Tensor, tt.Tensor]:
         """取（必要时分配）这一档行数的锁页中转：``(stage, out, act)``。
 
         Args:
@@ -405,14 +405,14 @@ class DecodeShmCombine:
         pair = self._pairs.get(rows)
         if pair is None:
             pair = (
-                torch.empty((rows, HIDDEN), dtype=torch.float32, pin_memory=True),
-                torch.empty((rows, HIDDEN), dtype=torch.float32, pin_memory=True),
-                torch.empty((rows, HIDDEN), dtype=self.dtype, pin_memory=True),
+                tt.empty((rows, HIDDEN), dtype=tt.float32, pin_memory=True),
+                tt.empty((rows, HIDDEN), dtype=tt.float32, pin_memory=True),
+                tt.empty((rows, HIDDEN), dtype=self.dtype, pin_memory=True),
             )
             self._pairs[rows] = pair
         return pair
 
-    def _host_for(self, rows: int) -> torch.Tensor:
+    def _host_for(self, rows: int) -> tt.Tensor:
         """取（必要时扩容）gloo 路径的锁页中转。
 
         Args:
@@ -422,7 +422,7 @@ class DecodeShmCombine:
             ``[rows, HIDDEN]`` 的 fp32 锁页张量，视图长度正好是 ``rows``。
         """
         if self._host.shape[0] < rows:
-            self._host = torch.empty((rows, HIDDEN), dtype=torch.float32,
+            self._host = tt.empty((rows, HIDDEN), dtype=tt.float32,
                                      pin_memory=True)
         return self._host[:rows]
 
@@ -455,7 +455,7 @@ class DecodeShmCombine:
         self._boards[rows] = board
         return board
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor) -> tt.Tensor:
         """归约一次，返回同形状、同 dtype、同设备的张量。
 
         Args:
@@ -489,13 +489,13 @@ class DecodeShmCombine:
                 from backends.corex import _kernels
                 kern = _kernels()
                 if self._mapped_out is None or self._mapped_out.shape[0] < rows:
-                    self._mapped_out = torch.empty((rows, HIDDEN), dtype=torch.float32,
+                    self._mapped_out = tt.empty((rows, HIDDEN), dtype=tt.float32,
                                                    device=x.device)
                 self._mapped_round += 1
                 kern.mapped_stage(x, self._mapped["dev"], self.world, self.rank,
                                   256, self._mapped_round)
                 # 轮询到达计数：读的是普通共享内存，没有 CUDA 同步。
-                counts = torch.frombuffer(self._mapped["mm"], dtype=torch.int64,
+                counts = tt.frombuffer(self._mapped["mm"], dtype=tt.int64,
                                           count=self.world,
                                           offset=self.world * rows * HIDDEN * 4)
                 deadline = time.perf_counter() + self.spin_limit

@@ -42,7 +42,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import torch
+from backends import framework as tt
 
 from int8_weights import QWeight, QWeightMoE
 
@@ -166,7 +166,7 @@ def _require_index_layout(index: dict) -> str:
     return layout
 
 
-def _device_arg(device: torch.device | str) -> str:
+def _device_arg(device: tt.device | str) -> str:
     """把设备对象转成 ``safetensors`` 认识的设备串。
 
     Args:
@@ -177,10 +177,10 @@ def _device_arg(device: torch.device | str) -> str:
         设备，省掉一次主机内存往返；按 CPU 中转再拷贝，在 4.4 GB 上是几百毫秒的
         差别。
     """
-    return str(torch.device(device))
+    return str(tt.device(device))
 
 
-def _check_q8(key: str, wt: torch.Tensor, scale: torch.Tensor, meta: dict) -> QWeight:
+def _check_q8(key: str, wt: tt.Tensor, scale: tt.Tensor, meta: dict) -> QWeight:
     """校验一组 int8 张量和它的索引，再包成 :class:`QWeight`。
 
     索引里的 ``N``/``K`` 与张量形状必须对得上，而且必须是同一次写入的产物：只对上一
@@ -199,7 +199,7 @@ def _check_q8(key: str, wt: torch.Tensor, scale: torch.Tensor, meta: dict) -> QW
         ValueError: 形状、dtype 或 scale 长度与索引不符，或者 scale 不是 fp32。
             这些都会拿错元素算出看着合理的数，所以必须在装配前拒绝。
     """
-    if wt.dim() != 2 or wt.dtype != torch.int8:
+    if wt.dim() != 2 or wt.dtype != tt.int8:
         raise ValueError(f"{key}: expected a 2-D int8 weight, got "
                          f"{tuple(wt.shape)} {wt.dtype}")
     n, k = int(wt.shape[0]), int(wt.shape[1])
@@ -209,7 +209,7 @@ def _check_q8(key: str, wt: torch.Tensor, scale: torch.Tensor, meta: dict) -> QW
     if int(meta.get("n", n)) != n or int(meta.get("k", k)) != k:
         raise ValueError(f"{key}: index says N={meta.get('n')} K={meta.get('k')}, "
                          f"shard holds N={n} K={k}")
-    if scale.dim() != 1 or scale.dtype != torch.float32 or int(scale.numel()) != n:
+    if scale.dim() != 1 or scale.dtype != tt.float32 or int(scale.numel()) != n:
         raise ValueError(f"{key}: scale must be fp32 [{n}] (one per output row), got "
                          f"{tuple(scale.shape)} {scale.dtype}")
     if not wt.is_contiguous():
@@ -218,8 +218,8 @@ def _check_q8(key: str, wt: torch.Tensor, scale: torch.Tensor, meta: dict) -> QW
     return QWeight(wt, scale)
 
 
-def load(model_dir: str | Path, *, device: torch.device, quant: bool = True,
-         prefix: str = DEFAULT_PREFIX, weight_dtype: torch.dtype | None = None,
+def load(model_dir: str | Path, *, device: tt.device, quant: bool = True,
+         prefix: str = DEFAULT_PREFIX, weight_dtype: tt.dtype | None = None,
          vision: bool | None = None, vision_quant: bool = False,
          keep: "callable | None" = None) -> dict:
     """把预量化目录里的张量读成 state dict。
@@ -406,7 +406,7 @@ class _Shard:
         return self._handle.get_tensor(name)
 
 
-def _name_of(dtype: torch.dtype) -> str:
+def _name_of(dtype: tt.dtype) -> str:
     """返回写进索引的 dtype 名字。
 
     Args:
@@ -418,7 +418,7 @@ def _name_of(dtype: torch.dtype) -> str:
     return str(dtype).split(".")[-1]
 
 
-def _dtype_from_name(name: str | None) -> torch.dtype:
+def _dtype_from_name(name: str | None) -> tt.dtype:
     """把索引里的 dtype 名字解析回 torch dtype。
 
     Args:
@@ -431,8 +431,8 @@ def _dtype_from_name(name: str | None) -> torch.dtype:
         ValueError: 名字不认识。猜一个 dtype 会让反量化在错误的精度上做，而这种
             错误只在精度报告里才看得出来。
     """
-    table = {"bfloat16": torch.bfloat16, "float16": torch.float16,
-             "float32": torch.float32}
+    table = {"bfloat16": tt.bfloat16, "float16": tt.float16,
+             "float32": tt.float32}
     if name not in table:
         raise ValueError(f"quant index records dtype {name!r}, which this loader does "
                          f"not know how to dequantise to")

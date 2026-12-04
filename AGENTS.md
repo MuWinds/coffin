@@ -36,10 +36,14 @@ cache / utils ←  engine/*  ←  serving/ ← entrypoints/cli/
 ```
 
 - `ops/` 不许 import `models/`，模型族可以 import `ops/`。
-- `cxrt/` 不许 import `torch`，也不许 import `backends`：`backends/__init__.py` 在
-  import 期就解析后端并装载 `reference`，而它直接 `import torch`。住进
-  `backends` 的任何模块因此都不可能 torch-free。它只按路径去编
-  `backends/corex/kernels` 里的内核源码，不 import 那个包。
+- **链路里只允许一条拿到张量库的路：`from backends import framework as tt`。**
+  `framework` 在 import 时定一次：有真 torch 且没有 `COFFIN_NO_TORCH=1` 就给 torch，
+  否则给 `cxrt.tt`（底层 `cxrt.xt`，不含 numpy）。模型/引擎/服务/cache/ops/corex
+  一律走这条路，**不再写 `import torch`**；审计 `tools/audit_no_torch.py` 会拦住回潮。
+- `cxrt/` 不许 import `torch`，也不许 import `backends`（`cxrt` 是 `tt` 的底座，
+  反向依赖会成环）。`backends/__init__` 现在不在 import 期解析后端，但这条仍成立。
+- 后端模块自己是否要真 torch 由 `backends/registry._TORCH_ONLY` 声明：去 torch 的
+  进程里它们连 import 都不做，否则 `import backends.hip` 会把 torch 拉回进程。
 - 同一族内的模块互相 import；跨族只通过 `engine_api`。
 - 只有 `engine_api.py` 知道“有哪些模型族”。
 - `engine/sequence.py` / `engine/config.py` 不 import 其它引擎模块；
@@ -81,7 +85,7 @@ cache / utils ←  engine/*  ←  serving/ ← entrypoints/cli/
 | `ENGINE_MODEL` / `--model` | checkpoint 目录；架构由它的 `config.json` 决定，启动日志会打印 `模型名 (架构族) at 路径` |
 | `ENGINE_SOCK` / `--sock` | 引擎 socket，默认 `/tmp/qwen35.sock`；跑第二个模型时换一个 |
 | `--served-model-name` | OpenAI 适配器的 `/v1/models` id；默认取引擎报告的目录名 |
-| `COFFIN_NO_TORCH=1` | 进程里装 `cxrt.torchshim` 顶替 `torch`（必须在任何 import 之前生效，`run_chat.py` 已处理）。判据见 `docs/COREX-NO-TORCH.md`；`python3 tools/audit_no_torch.py --runtime` 是这个判定的机器版 |
+| `COFFIN_NO_TORCH=1` | 让 `backends.framework` 把张量族绑到 `cxrt.tt`（本进程**不 import torch**，也不装壳）。判据见 `docs/COREX-NO-TORCH.md` §10；`python3 tools/audit_no_torch.py` 同时断言「进程里没有 torch」与「进程里没有 numpy」 |
 
 ## 改完怎么验
 

@@ -25,7 +25,9 @@ Constraints:
 
 from __future__ import annotations
 
-from backends import protocol, reference, registry
+import os
+
+from backends import protocol, registry
 from backends.protocol import Backend, Caps, Ops, make_device
 from backends.registry import (
     ENV_VAR,
@@ -38,14 +40,52 @@ from backends.registry import (
     status,
 )
 
-#: 所选 backend 的完整算子表。现在就解析好，调用点才能在 import 时直接绑定
-#: （``from backends import ops``），解码路径上不必付一次惰性查找的分支。
-#: 每个条目都可调用；backend 没有对应内核的名字由参考实现兜底。
-ops: Ops = backend().ops()
+#. ``ops`` 与 ``device`` 是**惰性**的：本包在 import 期不解析后端，也不 import
+#. 任何一个后端模块。首次读这两个名字时才做一次选择，结果缓存进模块全局。
+#. 这不只是省一点启动时间——``backends.hip`` 自己 ``import torch``，而「本进程
+#. 不许有 torch」是这条链路要证明的口径；import 期就选后端会让任何一句
+#. ``from backends import protocol`` 把 torch 拉进一个本不该有它的进程。
+#.
+#. 但**名字拼错仍然要在 import 期就炸**：那是一条只读字符串的检查，不解析后端，
+#. 也就不会拉进任何模块；而放过它的代价是整条推理路径悄悄降级到参考实现。
 
-#: 所选 backend 的所有分配都应该落在这个 ``torch.device`` 上。它就是要替换掉
-#: ``models/`` 里 173 处 ``device="cuda"`` 字面量的那个值。
-device = backend().device
+_pinned = (os.environ.get(ENV_VAR, "") or "").strip()
+if _pinned and _pinned not in registry.BUILTIN:
+    raise RuntimeError(
+        f"{ENV_VAR}={_pinned!r} is not a known backend; "
+        f"known: {', '.join(registry.BUILTIN)}. Unset it to auto-detect.")
+
+
+def __getattr__(name: str) -> object:
+    """惰性暴露 ``reference`` / ``ops`` / ``device``。
+
+    Args:
+        name: 属性名。
+
+    Returns:
+        ``reference`` 子模块，或首次解析出来的算子表 / 设备。
+
+    Raises:
+        AttributeError: 其它未定义的名字。
+    """
+    if name == "reference":
+        # 先把名字塞进模块全局再返回：``from backends import reference`` 会走
+        # ``_handle_fromlist`` → ``getattr(本包, "reference")``，而第二条 import 语句
+        # 已经让 ``backends.reference`` 进了 ``sys.modules``，于是 ``import_module``
+        # 不再给父包挂属性，``__getattr__`` 就会被同一个名字无限重入。
+        import importlib                                 # noqa: PLC0415 - 只在首次访问
+        module = importlib.import_module("backends.reference")
+        globals()["reference"] = module
+        return module
+    if name == "ops":
+        value = backend().ops()
+        globals()["ops"] = value
+        return value
+    if name == "device":
+        value = backend().device
+        globals()["device"] = value
+        return value
+    raise AttributeError(f"module 'backends' has no attribute {name!r}")
 
 
 def reload() -> None:

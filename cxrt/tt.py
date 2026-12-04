@@ -57,6 +57,7 @@ long = int64
 half = float16
 float_ = float32
 double = xt.F64
+float64 = xt.F64
 
 #: 名字到 dtype 的映射，供 ``to("float32")`` 与配置里读到的字符串使用。
 DTYPES = {d.name: d for d in (float32, float16, bfloat16, int8, int32, int64,
@@ -438,6 +439,11 @@ class Tensor:
     def view_as(self, other: "Tensor") -> "Tensor":
         """按另一个张量的形状 reshape。"""
         return self.reshape(other.shape)
+
+    def as_strided(self, size: Any, stride: Any, storage_offset: int | None = None) -> "Tensor":
+        """按显式形状/步长取视图；``storage_offset`` 省略时沿用本张量的起点。"""
+        return as_strided(self, size, stride,
+                          0 if storage_offset is None else storage_offset)
 
     def flatten(self, start: int = 0, end: int = -1) -> "Tensor":
         """展平一段维度。"""
@@ -1178,6 +1184,54 @@ def linspace(start: Any, end: Any, steps: int, dtype: Any = None,
     return _wrap(out, d, _dev(device))
 
 
+def as_strided(input: Tensor, size: Sequence[int], stride: Sequence[int],
+                storage_offset: int = 0) -> Tensor:
+    """按显式形状/步长在**同一块存储**上取视图（``torch.as_strided`` 的等价）。
+
+    Args:
+        input: 源张量。
+        size: 各维长度。
+        stride: 各维步长，单位是元素，允许 0 与负值。
+        storage_offset: 视图起点相对 ``input`` 起点的元素偏移。
+
+    Returns:
+        与 ``input`` 共享存储的新张量。
+    """
+    base = input.data
+    body = xt.Array(base.storage, tuple(int(s) for s in size),
+                    tuple(int(s) for s in stride), base.dtype,
+                    offset=base.offset + int(storage_offset) * base.dtype.itemsize)
+    return _wrap(body, base.dtype, input.device)
+
+
+def bincount(input: Tensor, weights: Tensor | None = None, minlength: int = 0) -> Tensor:
+    """统计非负整数出现次数（``torch.bincount`` 的等价）。
+
+    Args:
+        input: 1-D 非负整数张量。
+        weights: 可选的同形权重；给了就按权重累加（结果为 fp32）。
+        minlength: 输出至少多长。
+
+    Returns:
+        ``[max(minlength, max(input)+1)]`` 的计数张量；有 ``weights`` 时是 fp32。
+    """
+    values = [int(v) for v in input.reshape(-1).tolist()]
+    top = max(values) + 1 if values else 0
+    count = max(int(minlength), top)
+    d = float32 if weights is not None else int64
+    out = xt.Array.empty((count,), d)
+    acc = [0.0] * count
+    if weights is None:
+        for v in values:
+            acc[v] += 1.0
+    else:
+        for v, w in zip(values, weights.reshape(-1).tolist()):
+            acc[v] += float(w)
+    for i, value in enumerate(acc):
+        d.write(out.mem, i * d.itemsize, value)
+    return _wrap(out, d, input.device)
+
+
 def tensor(data: Any, dtype: Any = None, device: Any = None, **kwargs: Any) -> Tensor:
     """由数据建张量（拷贝）。"""
     src = _arr(data)
@@ -1467,6 +1521,107 @@ class profiler:
         return _NoGrad()
 
 
+class _Stream:
+    """``torch.cuda.Stream`` 的占位：没有异步流，``synchronize`` 是空操作。"""
+
+    def synchronize(self) -> None:
+        """空操作。"""
+        return None
+
+    def wait_event(self, event: Any) -> None:
+        """空操作。"""
+        del event
+        return None
+
+    def wait_stream(self, stream: Any) -> None:
+        """空操作。"""
+        del stream
+        return None
+
+    def record_event(self, event: Any = None) -> Any:
+        """记一个事件（返回传入的那个或新的 ``Event``）。"""
+        return event if event is not None else Event()
+
+
+class Event:
+    """``torch.cuda.Event`` 的占位：计时恒为 0。"""
+
+    def __init__(self, enable_timing: bool = False, blocking: bool = False,
+                 interprocess: bool = False) -> None:
+        self.enable_timing = _builtins.bool(enable_timing)
+        self.blocking = _builtins.bool(blocking)
+        self.interprocess = _builtins.bool(interprocess)
+        self._recorded = False
+
+    def record(self, stream: Any = None) -> None:
+        """记一次（空操作）。"""
+        del stream
+        self._recorded = True
+
+    def synchronize(self) -> None:
+        """空操作。"""
+        return None
+
+    def wait(self, stream: Any = None) -> None:
+        """空操作。"""
+        del stream
+        return None
+
+    def query(self) -> bool:
+        """恒为「已完成」。"""
+        return True
+
+    def elapsed_time(self, end_event: Any) -> float:
+        """两事件间隔：本壳不记账，恒 0.0。"""
+        del end_event
+        return 0.0
+
+
+class _DeviceProps:
+    """``torch.cuda.get_device_properties`` 的返回物：只有日志会用到这些字段。"""
+
+    name = "cxrt-tt"
+    major = 0
+    minor = 0
+    total_memory = 0
+    multi_processor_count = 0
+    max_threads_per_multi_processor = 0
+
+    def __repr__(self) -> str:
+        return f"_DeviceProps(name={self.name!r}, total_memory={self.total_memory})"
+
+
+class _DeviceCtx:
+    """``torch.cuda.device(i)`` 的上下文：空操作。"""
+
+    def __init__(self, index: Any = None) -> None:
+        self.index = index
+
+    def __enter__(self) -> "_DeviceCtx":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+
+class _NoGraph:
+    """``torch.cuda.graph`` 的占位：进入即报错（本壳不捕获图）。"""
+
+    def __enter__(self) -> "_NoGraph":
+        raise RuntimeError("cxrt.tt 没有 CUDA graph 捕获；caps.graph 恒为 False，"
+                           "调用方不应走到这里")
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+    def __call__(self, fn: Any) -> Any:
+        """当装饰器用。"""
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            with self:
+                return fn(*args, **kwargs)
+        return wrapped
+
+
 class cuda:
     """``torch.cuda`` 的壳；真正是否在卡上由 ``cxrt`` 的运行时决定。"""
 
@@ -1499,6 +1654,48 @@ class cuda:
     def empty_cache() -> None:
         """无操作。"""
         return None
+
+    @staticmethod
+    def current_stream(device: Any = None) -> "_Stream":
+        """"当前流"：本壳没有异步流，给一个可 ``synchronize`` 的占位。"""
+        del device
+        return _Stream()
+
+    @staticmethod
+    def default_stream(device: Any = None) -> "_Stream":
+        """默认流。"""
+        del device
+        return _Stream()
+
+    @staticmethod
+    def get_device_name(device: Any = None) -> str:
+        """设备名：本壳不做真实探测，给一个明确的占位字串。"""
+        del device
+        return "cxrt-tt"
+
+    @staticmethod
+    def get_device_properties(device: Any = None) -> "_DeviceProps":
+        """设备属性：容量报 0，调用方只能拿它做日志。"""
+        del device
+        return _DeviceProps()
+
+    @staticmethod
+    def get_device_capability(device: Any = None) -> tuple[int, int]:
+        """算力档：本壳没有。"""
+        del device
+        return (0, 0)
+
+    @staticmethod
+    def device(device: Any = None) -> "_DeviceCtx":
+        """``with torch.cuda.device(i):`` 的等价（空操作上下文）。"""
+        del device
+        return _DeviceCtx()
+
+    @staticmethod
+    def graph(*args: Any, **kwargs: Any) -> "_NoGraph":
+        """``torch.cuda.graph``：本壳不捕获图，进入即报错。"""
+        del args, kwargs
+        return _NoGraph()
 
 
 class cpu:

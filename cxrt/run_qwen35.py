@@ -44,9 +44,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="只折这么多 GiB（形状探针用）")
     args = parser.parse_args(argv)
 
-    import cxrt.install as inst
-    inst.install()
-    import torch  # noqa: F401 - 取的就是壳
+    from backends import framework as tt
 
     from tokenizers import Tokenizer
 

@@ -28,7 +28,7 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 from backends import device as _device
 from models.qwen35.batch import batch_proj
@@ -75,20 +75,20 @@ class MTP:
         self.post_ln = RMSNorm(sd[f"{p}.layers.0.post_attention_layernorm.weight"])
         self.mlp = MLP(sd, f"{p}.layers.0.mlp", bench)
         self.norm = RMSNorm(sd[f"{p}.norm.weight"])
-        self.pos = torch.zeros(1, dtype=torch.long, device=_device)
+        self.pos = tt.zeros(1, dtype=tt.long, device=_device)
         #: 正在草拟的请求的 mRoPE 偏移，与 ``Qwen35.rope_delta`` 对应：草稿器的旋转
         #: 读 ``pos + rope_delta``，而 ``pos`` 继续寻址 KV 槽位。调用方
         #: （``Qwen35.spec_step`` / ``spec_step_batch``）在草稿前把该行的值拷进来，
         #: 因为捕获的草稿图只能加一个缓冲区，不能按它分支。
-        self.rope_delta = torch.zeros(1, dtype=torch.long, device=_device)
+        self.rope_delta = tt.zeros(1, dtype=tt.long, device=_device)
 
         # 草稿过程是一张捕获图。链 (h, token) -> (h', token') 完全活在这些设备
         # 缓冲区里，所以 K 份草稿就是 K 次重放，没有主机往返、也没有逐算子 launch
         # 开销；链式 argmax 在重放之间于设备上解析。
         hidden = cfg["hidden_size"]
-        self.tok_in = torch.zeros(1, dtype=torch.long, device=_device)
-        self.h_in = torch.zeros(hidden, dtype=D, device=_device)
-        self.logits_out = torch.zeros(self.embed.shape[0], dtype=D, device=_device)
+        self.tok_in = tt.zeros(1, dtype=tt.long, device=_device)
+        self.h_in = tt.zeros(hidden, dtype=D, device=_device)
+        self.logits_out = tt.zeros(self.embed.shape[0], dtype=D, device=_device)
         self._ctx = None
         self._graph: runtime.Capture | None = None
 
@@ -130,7 +130,7 @@ class MTP:
         """
         cos_tbl, sin_tbl, mask_idx = self._ctx[0], self._ctx[1], self._ctx[2]
         e = self.embed.lookup(self.tok_in).view(-1)
-        x = self.fc(torch.cat([self.pre_norm_emb(e), self.pre_norm_hid(self.h_in)], dim=-1))
+        x = self.fc(tt.cat([self.pre_norm_emb(e), self.pre_norm_hid(self.h_in)], dim=-1))
         h = x + self.attn(self.in_ln(x), self.pos, cos_tbl, sin_tbl, mask_idx,
                           self.rope_delta)
         h = h + self.mlp(self.post_ln(h))
@@ -157,8 +157,8 @@ class MTP:
         self._graph = runtime.capture(self._draft_impl, warmup)
         self.reset()
 
-    def draft(self, h_prev: torch.Tensor, tok0: torch.Tensor, K: int,
-              out_toks: torch.Tensor) -> None:
+    def draft(self, h_prev: tt.Tensor, tok0: tt.Tensor, K: int,
+              out_toks: tt.Tensor) -> None:
         """从 ``(h_prev, tok0)`` 串出 ``K`` 份草稿；把 K+1 个 id 写进 ``out_toks``。
 
         ``self.pos`` 必须已经停在 ``h_prev`` 对应的位置上。
@@ -185,7 +185,7 @@ class MTP:
             self.tok_in.copy_(self.logits_out.argmax())
             out_toks[i:i + 1].copy_(self.tok_in)
 
-    def step(self, h_prev: torch.Tensor, tok: torch.Tensor, ctx) -> tuple[torch.Tensor, torch.Tensor]:
+    def step(self, h_prev: tt.Tensor, tok: tt.Tensor, ctx) -> tuple[tt.Tensor, tt.Tensor]:
         """在 ``self.pos`` 处做一步即时执行的草稿；返回 (h', logits) 并推进 pos。
 
         ``ctx`` 是主模型的 ``(cos_tbl, sin_tbl, mask_idx)``（可选的第四项被忽略）；
@@ -203,7 +203,7 @@ class MTP:
         """
         cos_tbl, sin_tbl, mask_idx = ctx[0], ctx[1], ctx[2]
         e = self.embed.lookup(tok.reshape(1)).view(-1)
-        x = self.fc(torch.cat([self.pre_norm_emb(e), self.pre_norm_hid(h_prev)], dim=-1))
+        x = self.fc(tt.cat([self.pre_norm_emb(e), self.pre_norm_hid(h_prev)], dim=-1))
         h = x + self.attn(self.in_ln(x), self.pos, cos_tbl, sin_tbl, mask_idx,
                           self.rope_delta)
         h = h + self.mlp(self.post_ln(h))
@@ -211,7 +211,7 @@ class MTP:
         self.pos.add_(1)
         return h, self.embed(h)
 
-    def prefill(self, H: torch.Tensor, next_toks: torch.Tensor, positions: torch.Tensor,
+    def prefill(self, H: tt.Tensor, next_toks: tt.Tensor, positions: tt.Tensor,
                 ctx, rope=None) -> None:
         """在一段 prompt 位置上填充 MTP 的 KV 缓存。
 
@@ -249,7 +249,7 @@ class MTP:
         e = self.embed.lookup(next_toks[:n])
         # ``fc`` 必须走批处理路径：融合入口只吃单个 [K] 向量，用 [n, 2*hidden]
         # 调它只会静默读到第 0 行。
-        x = self.fc.prefill(torch.cat([self.pre_norm_emb(e), self.pre_norm_hid(H[:n])],
+        x = self.fc.prefill(tt.cat([self.pre_norm_emb(e), self.pre_norm_hid(H[:n])],
                                       dim=-1))
         Q = PREFILL_ATTN_TILE
         for c0 in range(0, n, PREFILL_MTP_CHUNK):
@@ -323,16 +323,16 @@ class MTP:
                                self._bench, self.batch_len, paged=True)
         self.attn_b.attach_pool(self.pool, 0)
         self.attn_b.enable_batching(capacity, 0)
-        self.b_pos = torch.zeros(capacity, dtype=torch.long, device=_device)
-        self.b_tok = torch.zeros(capacity, dtype=torch.long, device=_device)
-        self.b_h = torch.zeros(capacity, hidden, dtype=D, device=_device)
-        self.b_h_prev = torch.zeros(capacity, hidden, dtype=D, device=_device)
-        self.b_logits = torch.zeros(capacity, self.embed.shape[0], dtype=D, device=_device)
-        self._ctx_lens = torch.ones(capacity, dtype=torch.int32, device=_device)
+        self.b_pos = tt.zeros(capacity, dtype=tt.long, device=_device)
+        self.b_tok = tt.zeros(capacity, dtype=tt.long, device=_device)
+        self.b_h = tt.zeros(capacity, hidden, dtype=D, device=_device)
+        self.b_h_prev = tt.zeros(capacity, hidden, dtype=D, device=_device)
+        self.b_logits = tt.zeros(capacity, self.embed.shape[0], dtype=D, device=_device)
+        self._ctx_lens = tt.ones(capacity, dtype=tt.int32, device=_device)
         #: 批处理草稿器的逐行 mRoPE 偏移，由调用方（``Qwen35.spec_step_batch``）从
         #: 主模型的 ``rope_delta`` 镜像过来；纯文本 bucket 为 0，默认 bucket 因此
         #: 不变。
-        self.b_rope_delta = torch.zeros(capacity, dtype=torch.long, device=_device)
+        self.b_rope_delta = tt.zeros(capacity, dtype=tt.long, device=_device)
         self.capture_draft_batch()
 
     def check_len(self, max_position: int) -> None:
@@ -363,9 +363,9 @@ class MTP:
         cos_tbl, sin_tbl, mask_idx = self._ctx[0], self._ctx[1], self._ctx[2]
         # 就地 +1：这个入口要的是长度而不是末下标；而且它跑在捕获图里，不能分配。
         self._ctx_lens[:rows].copy_(
-            self.b_pos[:rows].to(torch.int32).add_(1))
+            self.b_pos[:rows].to(tt.int32).add_(1))
         e = self.embed.lookup(self.b_tok[:rows])
-        x = batch_proj(self.fc, torch.cat([self.pre_norm_emb(e),
+        x = batch_proj(self.fc, tt.cat([self.pre_norm_emb(e),
                                            self.pre_norm_hid(self.b_h[:rows])], dim=-1))
         h = x + self.attn_b.batch(self.in_ln(x), self.b_pos[:rows],
                                   (cos_tbl, sin_tbl, mask_idx, self._ctx_lens,
@@ -394,7 +394,7 @@ class MTP:
             self._draft_graphs[b] = runtime.capture(impl, warmup=2)
         self.b_pos.zero_()
 
-    def draft_batch(self, bucket: int, K: int, out_toks: torch.Tensor) -> None:
+    def draft_batch(self, bucket: int, K: int, out_toks: tt.Tensor) -> None:
         """为 ``bucket`` 的每一行串出 ``K`` 份草稿；写出 ``[bucket, K+1]``。
 
         调用方必须先把 ``b_h``/``b_tok``/``b_pos`` 备好；链式 argmax 和单流草稿
@@ -414,9 +414,9 @@ class MTP:
             self.b_tok[:bucket].copy_(self.b_logits[:bucket].argmax(-1))
             out_toks[:, i].copy_(self.b_tok[:bucket])
 
-    @torch.no_grad()
-    def prefill_row(self, row: int, H: torch.Tensor, next_toks: torch.Tensor,
-                    positions: torch.Tensor, ctx, rope=None) -> None:
+    @tt.no_grad()
+    def prefill_row(self, row: int, H: tt.Tensor, next_toks: tt.Tensor,
+                    positions: tt.Tensor, ctx, rope=None) -> None:
         """在一段 prompt 位置上填充某一行的分页草稿器 KV。
 
         数学和 :meth:`prefill` 相同，但注意力读写的是 ``row`` 的槽位表，而不是单流
@@ -454,7 +454,7 @@ class MTP:
         if n <= 0:
             return
         e = self.embed.lookup(next_toks[:n])
-        x = self.fc.prefill(torch.cat([self.pre_norm_emb(e),
+        x = self.fc.prefill(tt.cat([self.pre_norm_emb(e),
                                        self.pre_norm_hid(H[:n])], dim=-1))
         Q = PREFILL_ATTN_TILE
         for c0 in range(0, n, PREFILL_MTP_CHUNK):

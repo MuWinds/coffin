@@ -18,7 +18,7 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 from int8_weights import QWeight
 from ops.dtypes import D
@@ -57,7 +57,7 @@ class TiedEmbedding:
             return self.q.n, self.q.k
         return tuple(self.w.shape)
 
-    def lookup(self, ids: torch.Tensor) -> torch.Tensor:
+    def lookup(self, ids: tt.Tensor) -> tt.Tensor:
         """把 ``[T]`` 个 token id 取成对应的 ``[T, hidden]`` bf16 嵌入。
 
         int8 分支只反量化选中的行：2k token 的预填充只碰到 ``[vocab, hidden]``
@@ -74,7 +74,7 @@ class TiedEmbedding:
         rows, scale = self.q.rows(ids)
         return (rows.float() * scale[:, None]).to(D)
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor) -> tt.Tensor:
         """拿一行激活对绑定矩阵做投影（解码路径）。
 
         Args:
@@ -85,7 +85,7 @@ class TiedEmbedding:
         """
         return self.gemv(x)
 
-    def prefill(self, x: torch.Tensor) -> torch.Tensor:
+    def prefill(self, x: tt.Tensor) -> tt.Tensor:
         """拿多行激活对绑定矩阵做投影（预填充路径）。
 
         Args:

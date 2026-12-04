@@ -46,7 +46,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import torch
+from backends import framework as tt
 
 import quantized_load
 from backends import device as _device
@@ -56,7 +56,7 @@ from ops.dtypes import D, WF
 
 
 def load_weights(model_dir: str | Path, prefix: str = "model.language_model.",
-                 quant: bool = False, weight_dtype: torch.dtype = WF,
+                 quant: bool = False, weight_dtype: tt.dtype = WF,
                  vision: bool | None = None,
                  vision_quant: bool = False) -> dict:
     """把文本模型、MTP 和视觉张量从磁盘读上 GPU。
@@ -118,7 +118,7 @@ def load_weights(model_dir: str | Path, prefix: str = "model.language_model.",
 
 
 def _load_checkpoint(model_dir: Path, prefix: str, quant: bool,
-                     weight_dtype: torch.dtype, vision: bool | None,
+                     weight_dtype: tt.dtype, vision: bool | None,
                      vision_quant: bool) -> dict:
     """从原始 checkpoint 分片读权重，按需在读取过程中量化。
 
@@ -147,7 +147,7 @@ def _load_checkpoint(model_dir: Path, prefix: str, quant: bool,
     # 它没有 ``prefix`` 可挂。漏掉它不会报错，头会悄悄退回用嵌入，那是错误答案而
     # 不是异常，所以两种情况只能按实际存在的张量来分辨。
     prefixes = (prefix, "mtp.", "lm_head.")
-    sd: dict[str, torch.Tensor] = {}
+    sd: dict[str, tt.Tensor] = {}
     n_vision = 0
     for p in sorted(model_dir.glob("*.safetensors")):
         with safe_open(str(p), "pt") as f:

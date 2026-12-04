@@ -28,13 +28,13 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
+from backends import framework as tt
 
 from backends import ops as bops
 from ops.dtypes import D
 
 
-def _rows(x: torch.Tensor) -> torch.Tensor:
+def _rows(x: tt.Tensor) -> tt.Tensor:
     """把 ``[..., n]`` 看成 ``[M, n]``，且不打乱行间距。
 
     Args:
@@ -59,7 +59,7 @@ def _rows(x: torch.Tensor) -> torch.Tensor:
 class RMSNorm:
     """零中心化 RMSNorm，``y = norm(x) * (1 + w)``（Qwen3.5 的约定）。"""
 
-    def __init__(self, w: torch.Tensor) -> None:
+    def __init__(self, w: tt.Tensor) -> None:
         """把 checkpoint 的偏移约定折进去，并以 bf16 保存权重。
 
         ``1 +`` 只在这里加一次，而不是每次调用都加：checkpoint 存的是零中心
@@ -71,7 +71,7 @@ class RMSNorm:
         """
         self.g = (1.0 + w.float()).to(D).contiguous()
 
-    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor) -> tt.Tensor:
         """归一化并缩放 ``x`` 的最后一维。
 
         Args:
@@ -102,8 +102,8 @@ class RMSNorm:
                 self._call_xf = xf
         return bops.rms_norm(xf, self.g, xf.stride(0), 1e-6).view(x.shape)
 
-    def add_residual(self, x: torch.Tensor, add: torch.Tensor,
-                     out: torch.Tensor) -> torch.Tensor:
+    def add_residual(self, x: tt.Tensor, add: tt.Tensor,
+                     out: tt.Tensor) -> tt.Tensor:
         """把残差相加折进这次归一化：先 ``x += add``，再归一化写进 ``out``。
         解码层的 pre-norm 半边是 ``h = mix(norm(x)); x = x + h``，随后 MLP 前
         还要再 ``norm(x)`` 一次。拆成两个算子就是两次 launch、两次读残差行；
@@ -177,7 +177,7 @@ class RMSNorm:
 class RMSNormGated:
     """标准 RMSNorm 再乘以 ``silu(gate)``（Qwen3.5 线性注意力的输出归一化）。"""
 
-    def __init__(self, w: torch.Tensor) -> None:
+    def __init__(self, w: tt.Tensor) -> None:
         """以 bf16 保存权重，不加偏移。
 
         Args:
@@ -186,7 +186,7 @@ class RMSNormGated:
         """
         self.w = w.to(D).contiguous()
 
-    def __call__(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor, gate: tt.Tensor) -> tt.Tensor:
         """归一化 ``x``，再乘上同形状 gate 的 silu。
 
         归一化是按头做的，所以权重是 ``[dv]`` 而不是摊平后的宽度：先摊平就会

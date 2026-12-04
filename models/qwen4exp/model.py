@@ -30,8 +30,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-import torch
-from torch import nn
+from backends import framework as tt
+nn = tt.nn
 
 from models.qwen4exp.blocks import DecoderLayer
 from models.qwen4exp.config import INDEXED_ATTENTION, TextConfig
@@ -58,10 +58,10 @@ class LayerStates:
     """
 
     attn_cache: object | None = None
-    conv_state: torch.Tensor | None = None
-    recurrent_state: torch.Tensor | None = None
-    ple_context: torch.Tensor | None = None
-    ple_conv_state: torch.Tensor | None = None
+    conv_state: tt.Tensor | None = None
+    recurrent_state: tt.Tensor | None = None
+    ple_context: tt.Tensor | None = None
+    ple_conv_state: tt.Tensor | None = None
 
     @classmethod
     def from_dict(cls, state: dict) -> "LayerStates":
@@ -107,7 +107,7 @@ class ModelStates:
     """
 
     layers: list[LayerStates] = field(default_factory=list)
-    position_ids: torch.Tensor | None = None
+    position_ids: tt.Tensor | None = None
 
     @classmethod
     def empty(cls, num_layers: int) -> "ModelStates":
@@ -217,7 +217,7 @@ class ModelStates:
 
 
 def paged_layer_states(config: TextConfig, batch: int, max_seq: int,
-                       device: torch.device, dtype: torch.dtype
+                       device: tt.device, dtype: tt.dtype
                        ) -> "ModelStates":
     """建一份按块预分配 QSA 缓存的初始状态。
 
@@ -328,9 +328,9 @@ class TextModel(nn.Module):
         """
         return release_quantized_placeholders(self)
 
-    def prepare_position_ids(self, position_ids: torch.Tensor | None, batch: int, seq: int,
-                             past_len: int = 0, device: torch.device | None = None
-                             ) -> tuple[torch.Tensor, torch.Tensor]:
+    def prepare_position_ids(self, position_ids: tt.Tensor | None, batch: int, seq: int,
+                             past_len: int = 0, device: tt.device | None = None
+                             ) -> tuple[tt.Tensor, tt.Tensor]:
         """把外部位置表规整成 (文本位置, 三轴 mrope 位置)。
 
         接受参考实现的四种输入形态：``None``（从 ``past_len`` 起 arange）、
@@ -352,7 +352,7 @@ class TextModel(nn.Module):
             ValueError: 位置表的行数既不是 1、3 也不是 4。
         """
         if position_ids is None:
-            base = torch.arange(seq, device=device, dtype=torch.long) + past_len
+            base = tt.arange(seq, device=device, dtype=tt.long) + past_len
             position_ids = base.view(1, 1, -1).expand(4, batch, -1)
         if position_ids.dim() == 2:
             position_ids = position_ids[None, ...].expand(4, position_ids.shape[0], -1)
@@ -367,18 +367,18 @@ class TextModel(nn.Module):
         raise ValueError(
             f"position_ids must have 1, 3 or 4 rows, got {rows}.")
 
-    def forward(self, input_ids: torch.Tensor | None = None,
-                inputs_embeds: torch.Tensor | None = None,
-                attention_mask: torch.Tensor | None = None,
-                conv_mask: torch.Tensor | None = None,
-                position_ids: torch.Tensor | None = None,
-                ple_input_ids: torch.Tensor | None = None,
+    def forward(self, input_ids: tt.Tensor | None = None,
+                inputs_embeds: tt.Tensor | None = None,
+                attention_mask: tt.Tensor | None = None,
+                conv_mask: tt.Tensor | None = None,
+                position_ids: tt.Tensor | None = None,
+                ple_input_ids: tt.Tensor | None = None,
                 states: ModelStates | None = None,
-                ple_tables: dict[int, torch.Tensor] | None = None,
+                ple_tables: dict[int, tt.Tensor] | None = None,
                 use_cache: bool = True,
                 return_multi: bool = False
-                ) -> tuple[torch.Tensor, ModelStates] | tuple[torch.Tensor,
-                                                              torch.Tensor, ModelStates]:
+                ) -> tuple[tt.Tensor, ModelStates] | tuple[tt.Tensor,
+                                                              tt.Tensor, ModelStates]:
         """跑文本塔。
 
         Args:
@@ -433,7 +433,7 @@ class TextModel(nn.Module):
             position_ids, batch, seq, past_len, inputs_embeds.device)
         # 全表：带 cache 时把历史位置接在前面，indexer 算块首旋转角要用。
         if states.position_ids is not None:
-            full_positions = torch.cat([states.position_ids, mrope_positions], dim=-1)
+            full_positions = tt.cat([states.position_ids, mrope_positions], dim=-1)
         else:
             full_positions = mrope_positions
         new_states = ModelStates(layers=list(states.layers),
@@ -526,9 +526,9 @@ class CausalLM(nn.Module):
         #: 用于「复用 vs 不复用」的对拍。
         self.index_reuse = False
 
-    def _mtp_forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor,
+    def _mtp_forward(self, input_ids: tt.Tensor, attention_mask: tt.Tensor,
                      seq: int, states: "ModelStates | None"
-                     ) -> tuple[torch.Tensor, torch.Tensor, "ModelStates"]:
+                     ) -> tuple[tt.Tensor, tt.Tensor, "ModelStates"]:
         """主模型前向，取最后 ``seq`` 行的 logits、未塌缩状态与新状态。
 
         单独成一个方法是为了让 ``spec_generate`` 里两个调用点（prompt 预填充、
@@ -559,8 +559,8 @@ class CausalLM(nn.Module):
             logits_to_keep=seq, return_multi=True)
         return logits, multi[:, rows - seq:, :], new_states
 
-    def _shifted_embed(self, input_ids: torch.Tensor,
-                       next_token: int) -> torch.Tensor:
+    def _shifted_embed(self, input_ids: tt.Tensor,
+                       next_token: int) -> tt.Tensor:
         """右移一位的嵌入：位置 ``i`` 配 token ``i+1``。
 
         MTP 头是按「给定位置 ``i`` 的状态，预测 ``i+1``」训练的，所以草稿层在位置
@@ -586,12 +586,12 @@ class CausalLM(nn.Module):
             raise ValueError(
                 f"shifted embedding needs a non-empty [1, n] token tensor, got "
                 f"{tuple(input_ids.shape)}.")
-        tail = torch.full((input_ids.shape[0], 1), int(next_token),
-                          dtype=torch.long, device=input_ids.device)
-        return self.model.embed_tokens(torch.cat([input_ids[:, 1:], tail], dim=1))
+        tail = tt.full((input_ids.shape[0], 1), int(next_token),
+                          dtype=tt.long, device=input_ids.device)
+        return self.model.embed_tokens(tt.cat([input_ids[:, 1:], tail], dim=1))
 
     def _pos_emb(self, n: int,
-                 past: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+                 past: int = 0) -> tuple[tt.Tensor, tt.Tensor]:
         """``[0, past + n)`` 这段位置的 ``(cos, sin)``。
 
         草稿层的 RoPE 与主干同表（``rope_theta`` 都是 1e7、``partial_rotary_factor``
@@ -609,11 +609,11 @@ class CausalLM(nn.Module):
         """
         if n <= 0:
             raise ValueError(f"position table needs n > 0, got {n}.")
-        base = torch.arange(past, past + n, dtype=torch.long,
+        base = tt.arange(past, past + n, dtype=tt.long,
                             device=self.model.embed_tokens.weight.device)
         return self.model.rotary_emb.cos_sin(base.view(1, 1, -1).expand(3, 1, -1))
 
-    def _pos_emb_at(self, position: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _pos_emb_at(self, position: int) -> tuple[tt.Tensor, tt.Tensor]:
         """:meth:`_pos_emb` 的单位置版本。
 
         Args:
@@ -627,18 +627,18 @@ class CausalLM(nn.Module):
         """
         return self._pos_emb(1, position)
 
-    def forward(self, input_ids: torch.Tensor | None = None,
-                inputs_embeds: torch.Tensor | None = None,
-                attention_mask: torch.Tensor | None = None,
-                conv_mask: torch.Tensor | None = None,
-                position_ids: torch.Tensor | None = None,
-                ple_input_ids: torch.Tensor | None = None,
+    def forward(self, input_ids: tt.Tensor | None = None,
+                inputs_embeds: tt.Tensor | None = None,
+                attention_mask: tt.Tensor | None = None,
+                conv_mask: tt.Tensor | None = None,
+                position_ids: tt.Tensor | None = None,
+                ple_input_ids: tt.Tensor | None = None,
                 states: ModelStates | None = None,
-                ple_tables: dict[int, torch.Tensor] | None = None,
+                ple_tables: dict[int, tt.Tensor] | None = None,
                 logits_to_keep: int = 0,
                 use_cache: bool = True,
                 return_multi: bool = False
-                ) -> tuple[torch.Tensor, ModelStates]:
+                ) -> tuple[tt.Tensor, ModelStates]:
         """跑一次前向并返回 logits。
 
         参考实现在 ``hidden_states`` 与 ``lm_head`` 之间**没有** anything else
@@ -728,7 +728,7 @@ class CausalLM(nn.Module):
 
         device = self.lm_head.weight.device if self.lm_head.weight is not None \
             else next(self.parameters()).device
-        prompt_ids = torch.tensor([prompt], dtype=torch.long, device=device)
+        prompt_ids = tt.tensor([prompt], dtype=tt.long, device=device)
         n_prompt = len(prompt)
         logits, multi, states = self._mtp_forward(
             prompt_ids, causal_mask(1, n_prompt, 0), n_prompt, states=None)
@@ -751,7 +751,7 @@ class CausalLM(nn.Module):
         while len(out) < max_new:
             stats["rounds"] += 1
             plan = DraftIndexPlan(enabled=self.index_reuse)
-            drafts = torch.zeros(K, dtype=torch.long, device=device)
+            drafts = tt.zeros(K, dtype=tt.long, device=device)
             # 本回合的唯一事实来源：``full = prompt + out[:-1]`` 整串重算主模型。
             #
             # ``out[-1]`` 不在 ``full`` 里，因为它是「已采样、还没校验落库」的那个
@@ -765,7 +765,7 @@ class CausalLM(nn.Module):
             # 这与 vLLM 的 ``_update_positions_dependent_metadata`` 是同一件事的两种
             # 写法：上游靠增量推进 KV 元数据，coffin 没有分页池，就直接把整串重算。
             full = list(prompt) + out[:-1]
-            full_ids = torch.tensor([full], dtype=torch.long, device=device)
+            full_ids = tt.tensor([full], dtype=tt.long, device=device)
             _lg, multi_all, states = self._mtp_forward(
                 full_ids, causal_mask(1, len(full), 0), len(full), states=None)
             pending_sample, draft_cache = self.mtp.prefill(
@@ -780,8 +780,8 @@ class CausalLM(nn.Module):
                 else:
                     pool_len = len(full) + (step - 1)
                     sample, h_multi, draft_cache = self.mtp.run(
-                        self.model.embed_tokens(torch.tensor(
-                            [[tok]], dtype=torch.long, device=device)),
+                        self.model.embed_tokens(tt.tensor(
+                            [[tok]], dtype=tt.long, device=device)),
                         h_multi, self._pos_emb(pool_len + 1),
                         causal_mask(1, 1, pool_len), cache=draft_cache, step=step,
                         index_plan=plan)
@@ -793,7 +793,7 @@ class CausalLM(nn.Module):
             # ``ctx_len`` 是 ``out[-1]`` 的位置，也就是它之前已落库的 token 数。
             ctx_len = n_prompt + len(out) - 1
             snapshot = states.snapshot()
-            verify_ids = torch.cat([torch.tensor([out[-1]], dtype=torch.long,
+            verify_ids = tt.cat([tt.tensor([out[-1]], dtype=tt.long,
                                                  device=device), drafts])
             logits, _multi_v, _states_v = self._mtp_forward(
                 verify_ids.view(1, -1), causal_mask(1, K + 1, ctx_len), K + 1,
@@ -818,7 +818,7 @@ class CausalLM(nn.Module):
         return out[:max_new], stats
 
 
-def causal_mask(batch: int, seq: int, past: int) -> torch.Tensor:
+def causal_mask(batch: int, seq: int, past: int) -> tt.Tensor:
     """建 4 维因果掩码，``[B, 1, S, past + S]``。
 
     Args:
@@ -834,8 +834,8 @@ def causal_mask(batch: int, seq: int, past: int) -> torch.Tensor:
     """
     if batch <= 0 or seq <= 0:
         raise ValueError(f"mask needs positive batch/seq, got {batch} and {seq}.")
-    rows = torch.arange(past, past + seq).unsqueeze(1)
-    cols = torch.arange(past + seq).unsqueeze(0)
+    rows = tt.arange(past, past + seq).unsqueeze(1)
+    cols = tt.arange(past + seq).unsqueeze(0)
     return (cols <= rows).expand(batch, -1, -1).unsqueeze(1)
 
 

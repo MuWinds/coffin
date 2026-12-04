@@ -41,7 +41,7 @@ from __future__ import annotations
 import os
 import time
 
-import torch
+from backends import framework as tt
 
 from cache.paged_cache import PagedKVCache, SeqKV
 from .block_manager import BlockManager
@@ -91,14 +91,14 @@ class PrefixCacheEngine:
         self.keep_states = max_state_snapshots
         self.seq: SeqKV | None = None
         #: :meth:`adopt` 装进来的下一 token logits，来自预填充实例。
-        self.pending_logits: torch.Tensor | None = None
+        self.pending_logits: tt.Tensor | None = None
         self.last_matched = 0
         self.n_requests = 0
         self.n_prompt_tokens = 0
         self.n_hit_tokens = 0
 
-    @torch.inference_mode()
-    def prefill(self, tokens: list[int], mm=None) -> torch.Tensor:
+    @tt.inference_mode()
+    def prefill(self, tokens: list[int], mm=None) -> tt.Tensor:
         """沿用一段已缓存前缀，预填充剩下的部分，再把结果插回去。
 
         返回的东西与完整预填充 ``tokens`` 完全一致：下一个 token 的 logits。
@@ -203,7 +203,7 @@ class PrefixCacheEngine:
                   f"total={(_t4 - _t0) * 1e3:.1f}", flush=True)
         return logits
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def export_state(self) -> dict:
         """把当前序列在本 rank 上的状态打包成可以跨进程搬运的纯 CPU 字典。
 
@@ -276,12 +276,12 @@ class PrefixCacheEngine:
             "kv_global": {int(idx): _global_pooled(model, idx) for idx in kv},
         }
         rope = getattr(model, "rope_delta", None)
-        if torch.is_tensor(rope):
+        if tt.is_tensor(rope):
             state["rope_delta"] = rope[0].detach().to("cpu").contiguous()
         return state
 
-    @torch.inference_mode()
-    def adopt(self, state: dict, logits: torch.Tensor, tokens: list[int]) -> None:
+    @tt.inference_mode()
+    def adopt(self, state: dict, logits: tt.Tensor, tokens: list[int]) -> None:
         """把预填充实例交过来的状态装回本引擎，等价于「本地刚预填充完」。
 
         装完之后的 :meth:`decode_iter` 与在同一个实例里 ``prefill`` 完直接解码
@@ -307,7 +307,7 @@ class PrefixCacheEngine:
         model, pool, bm = self.model, self.pool, self.bm
         _check_state(state, model, pool, tokens)
         # logits 也先在动池之前查完：装了一半再抛，引擎停在半个序列上。
-        if not torch.is_tensor(logits) or logits.numel() != model.vocab:
+        if not tt.is_tensor(logits) or logits.numel() != model.vocab:
             raise ValueError(
                 f"logits must hold {model.vocab} values, got "
                 f"{getattr(logits, 'shape', type(logits))}")
@@ -320,7 +320,7 @@ class PrefixCacheEngine:
         blocks = [pool.alloc() for _ in range(n_blocks)]
         pool.assign_table(blocks, 0)
         self.seq = SeqKV(pool, blocks, pos)
-        slots = pool.slots_for(torch.arange(pos, device=pool.pos2slot.device))
+        slots = pool.slots_for(tt.arange(pos, device=pool.pos2slot.device))
         for idx, (k, v, sk, sv) in state["kv"].items():
             # 导出的是 [nkv, pos, hd]，池的写入入口要 [pos, nkv, hd]。头轴的位置
             # 是两套契约里唯一不同的一处；nkv == pos 时写反了不会报错。
@@ -339,8 +339,8 @@ class PrefixCacheEngine:
         self.pending_logits = logits.to(model.pos1.device)
         self.last_matched = 0
 
-    @torch.inference_mode()
-    def adopt_merged(self, parts: list[dict], logits: torch.Tensor,
+    @tt.inference_mode()
+    def adopt_merged(self, parts: list[dict], logits: tt.Tensor,
                      tokens: list[int]) -> None:
         """把来自另一种切法的几份预填充状态拼成一份，装回本引擎。
 
@@ -370,7 +370,7 @@ class PrefixCacheEngine:
         """
         model, pool, bm = self.model, self.pool, self.bm
         pos, linear, kv, rope_delta = merge_parts(parts, tokens, model, pool)
-        if not torch.is_tensor(logits) or logits.numel() != model.vocab:
+        if not tt.is_tensor(logits) or logits.numel() != model.vocab:
             raise ValueError(
                 f"logits must hold {model.vocab} values, got "
                 f"{getattr(logits, 'shape', type(logits))}")
@@ -391,7 +391,7 @@ class PrefixCacheEngine:
         pool.assign_table(blocks, 0)
         self.seq = SeqKV(pool, blocks, pos)
         _say("blocks assigned")
-        slots = pool.slots_for(torch.arange(pos, device=pool.pos2slot.device))
+        slots = pool.slots_for(tt.arange(pos, device=pool.pos2slot.device))
         for idx, (k, v, sk, sv) in kv.items():
             # 与 :meth:`adopt` 同一条契约：导出是 [nkv, pos, hd]，池要
             # [pos, nkv, hd]。
@@ -416,8 +416,8 @@ class PrefixCacheEngine:
         """本进程的张量并行 rank，供 :meth:`adopt_merged` 的追踪用。"""
         return int(os.environ.get("RANK", 0))
 
-    @torch.inference_mode()
-    def decode_iter(self, logits: torch.Tensor, max_new: int,
+    @tt.inference_mode()
+    def decode_iter(self, logits: tt.Tensor, max_new: int,
                     eos: set[int] | None = None, temperature: float = 0.0):
         """逐 token 产出生成的 id（列表形式的 ``decode``）。
 
@@ -444,8 +444,8 @@ class PrefixCacheEngine:
         while out < max_new:
             seq.reserve(1)
             if temperature > 0:
-                p = torch.softmax(logits.float() / temperature, dim=-1)
-                nxt = int(torch.multinomial(p, 1))
+                p = tt.softmax(logits.float() / temperature, dim=-1)
+                nxt = int(tt.multinomial(p, 1))
             else:
                 nxt = int(logits.argmax())
             if nxt in eos:
@@ -459,8 +459,8 @@ class PrefixCacheEngine:
             # 决定的，不是这个循环。
             seq.commit_upto(model.pos1)
 
-    @torch.inference_mode()
-    def decode(self, logits: torch.Tensor, max_new: int, eos: set[int] | None = None,
+    @tt.inference_mode()
+    def decode(self, logits: tt.Tensor, max_new: int, eos: set[int] | None = None,
                spec_k: int = 0) -> list[int]:
         """在当前序列上解码，返回新生成的 token id。
 
@@ -484,7 +484,7 @@ class PrefixCacheEngine:
         n = max(0, int(max_new))
         if n == 0:
             return []
-        ring = torch.empty(n, dtype=torch.long, device=model.logits_single.device)
+        ring = tt.empty(n, dtype=tt.long, device=model.logits_single.device)
         # 两个入口都铺 token 并推进 ``pos1``，选择只在于有没有图可回放。
         step = model.decode_step if self.graph else model.greedy_logits
         for i in range(n):
@@ -500,7 +500,7 @@ class PrefixCacheEngine:
             out.append(t)
         return out
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def generate(self, tokens: list[int], max_new: int, eos: set[int] | None = None,
                  spec_k: int = 0, mm=None) -> dict:
         """一次完整请求，返回生成的 token 以及预填充/解码的耗时拆分。
@@ -741,12 +741,12 @@ def _check_state(state: dict, model, pool, tokens: list[int]) -> None:
         want = model.layers[int(i)].mix
         for name, got, ref in (("state", st, want.state[0]),
                                ("conv", conv, want.conv_state[0])):
-            if (not torch.is_tensor(got) or got.shape != ref.shape
+            if (not tt.is_tensor(got) or got.shape != ref.shape
                     or got.dtype != ref.dtype):
                 raise ValueError(
                     f"linear layer {int(i)} {name} must be {tuple(ref.shape)} "
                     f"{ref.dtype}, got "
-                    f"{tuple(got.shape) if torch.is_tensor(got) else type(got)} "
+                    f"{tuple(got.shape) if tt.is_tensor(got) else type(got)} "
                     f"{getattr(got, 'dtype', None)}")
     if set(map(int, state["kv"])) != set(_pool_layers(model)):
         raise ValueError(
@@ -759,24 +759,24 @@ def _check_state(state: dict, model, pool, tokens: list[int]) -> None:
                 ("v", v, pool.v.dtype, (pool.nkv, n_tokens, pool.hd)),
                 ("kscale", sk, pool.kscale.dtype, (pool.nkv, n_tokens)),
                 ("vscale", sv, pool.vscale.dtype, (pool.nkv, n_tokens))):
-            if (not torch.is_tensor(got) or tuple(got.shape) != want_shape
+            if (not tt.is_tensor(got) or tuple(got.shape) != want_shape
                     or got.dtype != want_dtype):
                 raise ValueError(
                     f"pooled layer {int(idx)} {name} must be {want_shape} "
                     f"{want_dtype}, got "
-                    f"{tuple(got.shape) if torch.is_tensor(got) else type(got)} "
+                    f"{tuple(got.shape) if tt.is_tensor(got) else type(got)} "
                     f"{getattr(got, 'dtype', None)}")
     if "rope_delta" in state:
         rope = getattr(model, "rope_delta", None)
         got = state["rope_delta"]
-        if not torch.is_tensor(rope) or not torch.is_tensor(got) \
+        if not tt.is_tensor(rope) or not tt.is_tensor(got) \
                 or got.shape != rope[0].shape or got.dtype != rope[0].dtype:
             raise ValueError("state carries a rope_delta this model cannot take")
 
 
 def merge_parts(parts: list[dict], tokens: list[int], model, pool
-                ) -> tuple[int, dict[int, tuple[torch.Tensor, torch.Tensor]],
-                           dict[int, tuple[torch.Tensor, ...]], torch.Tensor | None]:
+                ) -> tuple[int, dict[int, tuple[tt.Tensor, tt.Tensor]],
+                           dict[int, tuple[tt.Tensor, ...]], tt.Tensor | None]:
     """把几种切法导出的状态按**全局层号**并成一份，并逐项校验。
 
     单流引擎把它装进自己的池（``adopt_merged``），批处理引擎把它按行装进
@@ -803,8 +803,8 @@ def merge_parts(parts: list[dict], tokens: list[int], model, pool
     if not parts:
         raise ValueError("no prefill states to adopt")
     pos = None
-    linear: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-    kv: dict[int, tuple[torch.Tensor, ...]] = {}
+    linear: dict[int, tuple[tt.Tensor, tt.Tensor]] = {}
+    kv: dict[int, tuple[tt.Tensor, ...]] = {}
     rope_delta = None
     for part in parts:
         missing = [key for key in _PD_REQUIRED if key not in part]
@@ -865,12 +865,12 @@ def merge_parts(parts: list[dict], tokens: list[int], model, pool
         want = model.layers[int(i)].mix
         for name, got, ref in (("state", st, want.state[0]),
                                ("conv", conv, want.conv_state[0])):
-            if (not torch.is_tensor(got) or got.shape != ref.shape
+            if (not tt.is_tensor(got) or got.shape != ref.shape
                     or got.dtype != ref.dtype):
                 raise ValueError(
                     f"linear layer {int(i)} {name} must be {tuple(ref.shape)} "
                     f"{ref.dtype}, got "
-                    f"{tuple(got.shape) if torch.is_tensor(got) else type(got)} "
+                    f"{tuple(got.shape) if tt.is_tensor(got) else type(got)} "
                     f"{getattr(got, 'dtype', None)}")
     if set(kv) != set(_pool_layers(model)):
         raise ValueError(
@@ -882,16 +882,16 @@ def merge_parts(parts: list[dict], tokens: list[int], model, pool
                 ("v", v, pool.v.dtype, (pool.nkv, pos, pool.hd)),
                 ("kscale", sk, pool.kscale.dtype, (pool.nkv, pos)),
                 ("vscale", sv, pool.vscale.dtype, (pool.nkv, pos))):
-            if (not torch.is_tensor(got) or tuple(got.shape) != want_shape
+            if (not tt.is_tensor(got) or tuple(got.shape) != want_shape
                     or got.dtype != want_dtype):
                 raise ValueError(
                     f"pooled layer {int(idx)} {name} must be {want_shape} "
                     f"{want_dtype}, got "
-                    f"{tuple(got.shape) if torch.is_tensor(got) else type(got)} "
+                    f"{tuple(got.shape) if tt.is_tensor(got) else type(got)} "
                     f"{getattr(got, 'dtype', None)}")
     if rope_delta is not None:
         rope = getattr(model, "rope_delta", None)
-        if not torch.is_tensor(rope) or not torch.is_tensor(rope_delta) \
+        if not tt.is_tensor(rope) or not tt.is_tensor(rope_delta) \
                 or rope_delta.shape != rope[0].shape \
                 or rope_delta.dtype != rope[0].dtype:
             raise ValueError("state carries a rope_delta this model cannot take")

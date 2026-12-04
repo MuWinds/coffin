@@ -54,8 +54,8 @@ from __future__ import annotations
 import math
 import os
 
-import torch
-import torch.nn.functional as F
+from backends import framework as tt
+F = tt.F
 
 from backends import caps as _caps
 from backends import device as _device
@@ -81,7 +81,7 @@ _ROPE_TILE = 1024
 _DEQUANT_ROWS = 512
 
 
-def is_vision_quantizable(key: str, w: torch.Tensor) -> bool:
+def is_vision_quantizable(key: str, w: tt.Tensor) -> bool:
     """挑出视觉塔的 GEMM 权重，那是 int8 唯一帮得上忙的部分。
 
     ``pos_embed.weight`` 是按索引读的行 gather 表（不是 GEMM），
@@ -232,9 +232,9 @@ class VisionTower:
     ``compute_dtype=`` 可以显式覆盖这条规则。
     """
 
-    def __init__(self, sd: dict, cfg, dtype: torch.dtype = torch.float16,
+    def __init__(self, sd: dict, cfg, dtype: tt.dtype = tt.float16,
                  device=None, quant: bool = False,
-                 compute_dtype: torch.dtype | None = None) -> None:
+                 compute_dtype: tt.dtype | None = None) -> None:
         """把一个 checkpoint 绑到 ``device`` 上并选定计算 dtype。
 
         Args:
@@ -263,11 +263,11 @@ class VisionTower:
         c = self.cfg
         if device is None:
             device = _device
-        self.device = device if isinstance(device, torch.device) else torch.device(device)
-        packed_fp16 = _caps().weight_dtype == torch.float16
+        self.device = device if isinstance(device, tt.device) else tt.device(device)
+        packed_fp16 = _caps().weight_dtype == tt.float16
         if compute_dtype is None:
-            compute_dtype = (torch.float16
-                             if packed_fp16 and dtype not in (torch.float32, torch.float64)
+            compute_dtype = (tt.float16
+                             if packed_fp16 and dtype not in (tt.float32, tt.float64)
                              else dtype)
         self.compute_dtype = compute_dtype
         self.dtype = dtype
@@ -291,7 +291,7 @@ class VisionTower:
         # fp32 孤岛之一。
         spatial_dim = c.head_dim // 2
         self.inv_freq = 1.0 / (
-            c.rope_theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32,
+            c.rope_theta ** (tt.arange(0, spatial_dim, 2, dtype=tt.float32,
                                           device=self.device) / spatial_dim))
 
         self.blocks: list[_Block] = []
@@ -323,9 +323,9 @@ class VisionTower:
 
         # 以 (h,w) 为键的重采样/rope 表：它们只依赖 patch 网格，和像素无关，所以
         # 服务端每遇到一个新图像尺寸只付一次代价（spec §14.4）。
-        self._pos_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-        self._hw_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-        self._rope_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._pos_cache: dict[tuple[int, int], tuple[tt.Tensor, tt.Tensor]] = {}
+        self._hw_cache: dict[tuple[int, int], tuple[tt.Tensor, tt.Tensor]] = {}
+        self._rope_cache: dict[tuple, tuple[tt.Tensor, tt.Tensor]] = {}
         del self._sd
 
     def _check_keys(self) -> None:
@@ -382,7 +382,7 @@ class VisionTower:
             return q
         return t
 
-    def _dequant(self, q: QWeight) -> torch.Tensor:
+    def _dequant(self, q: QWeight) -> tt.Tensor:
         """按行分块，把一个 int8 矩阵展开成计算 dtype。
 
         分块把峰值临时量压到一个分块加 fp16 结果，而不是整份 fp32 拷贝（见
@@ -397,14 +397,14 @@ class VisionTower:
         """
         if q.n <= _DEQUANT_ROWS:
             return q.dequant(self.compute_dtype)
-        out = torch.empty((q.n, q.k), dtype=self.compute_dtype, device=self.device)
+        out = tt.empty((q.n, q.k), dtype=self.compute_dtype, device=self.device)
         for r0 in range(0, q.n, _DEQUANT_ROWS):
             r1 = min(r0 + _DEQUANT_ROWS, q.n)
-            out[r0:r1] = (q.wq[r0:r1].to(torch.float32)
+            out[r0:r1] = (q.wq[r0:r1].to(tt.float32)
                           * q.scale[r0:r1, None]).to(self.compute_dtype)
         return out
 
-    def _linear(self, x: torch.Tensor, w, b) -> torch.Tensor:
+    def _linear(self, x: tt.Tensor, w, b) -> tt.Tensor:
         """``F.linear``，既接受稠密权重，也接受 int8 ``QWeight``。
 
         Args:
@@ -420,7 +420,7 @@ class VisionTower:
             w = self._dequant(w)
         return F.linear(x, w, b)
 
-    def _ln(self, x: torch.Tensor, w, b) -> torch.Tensor:
+    def _ln(self, x: tt.Tensor, w, b) -> tt.Tensor:
         """用 checkpoint 的 ``layer_norm_eps`` 和 HF 的有偏方差做 LayerNorm。
 
         Args:
@@ -433,7 +433,7 @@ class VisionTower:
         """
         return F.layer_norm(x, (x.shape[-1],), w, b, self.cfg.layer_norm_eps)
 
-    def _pos_taps(self, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _pos_taps(self, h: int, w: int) -> tuple[tt.Tensor, tt.Tensor]:
         """行主序 patch 顺序下的 ``(h*w, 4)`` gather 下标和 fp32 权重。
 
         复现 ``Qwen3VLVisionModel.fast_pos_embed_interpolate``：表是 ``side x side``
@@ -455,21 +455,21 @@ class VisionTower:
         if hit is not None:
             return hit
         side = self.cfg.num_grid_per_side
-        hs = torch.linspace(0, side - 1, h, device=self.device, dtype=torch.float32)
-        ws = torch.linspace(0, side - 1, w, device=self.device, dtype=torch.float32)
-        h0 = hs.to(torch.int64)                       # >= 0，所以截断即下取整
-        w0 = ws.to(torch.int64)
+        hs = tt.linspace(0, side - 1, h, device=self.device, dtype=tt.float32)
+        ws = tt.linspace(0, side - 1, w, device=self.device, dtype=tt.float32)
+        h0 = hs.to(tt.int64)                       # >= 0，所以截断即下取整
+        w0 = ws.to(tt.int64)
         h1 = (h0 + 1).clamp(max=side - 1)
         w1 = (w0 + 1).clamp(max=side - 1)
-        dh = hs - h0.to(torch.float32)
-        dw = ws - w0.to(torch.float32)
-        idx = torch.stack([
+        dh = hs - h0.to(tt.float32)
+        dw = ws - w0.to(tt.float32)
+        idx = tt.stack([
             h0[:, None] * side + w0[None, :],
             h0[:, None] * side + w1[None, :],
             h1[:, None] * side + w0[None, :],
             h1[:, None] * side + w1[None, :],
         ], dim=-1).reshape(-1, 4)
-        wt = torch.stack([
+        wt = tt.stack([
             (1 - dh)[:, None] * (1 - dw)[None, :],
             (1 - dh)[:, None] * dw[None, :],
             dh[:, None] * (1 - dw)[None, :],
@@ -480,7 +480,7 @@ class VisionTower:
         self._pos_cache[(h, w)] = (idx, wt)
         return idx, wt
 
-    def _pos_offsets(self, gt: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    def _pos_offsets(self, gt: tt.Tensor, dtype: tt.dtype) -> tt.Tensor:
         """逐 token 的学到 pos-embed，在 fp32 里求和（spec §14.3），按 token 顺序。
 
         整个抽头求和过程的累加器都保持 fp32，因为 fp16/bf16 的抽头求和会错 1e-2：
@@ -507,9 +507,9 @@ class VisionTower:
             if h % m or w % m:
                 raise ValueError(f"patch grid {h}x{w} is not a multiple of merge {m}")
             idx, wt = self._pos_taps(h, w)
-            acc = torch.zeros(h * w, hidden, dtype=torch.float32, device=self.device)
+            acc = tt.zeros(h * w, hidden, dtype=tt.float32, device=self.device)
             for k in range(4):
-                gathered = self.pos_embed.index_select(0, idx[:, k]).to(torch.float32)
+                gathered = self.pos_embed.index_select(0, idx[:, k]).to(tt.float32)
                 acc.addcmul_(gathered, wt[:, k:k + 1])
                 del gathered
             # 行主序 (h, w) -> merge 块顺序 (block_row, block_col, in_row, in_col)。
@@ -520,10 +520,10 @@ class VisionTower:
             if t > 1:
                 acc = acc.repeat(t, 1)
             parts.append(acc)
-        out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        out = parts[0] if len(parts) == 1 else tt.cat(parts, dim=0)
         return out.to(dtype)
 
-    def _hw_positions(self, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def _hw_positions(self, h: int, w: int) -> tuple[tt.Tensor, tt.Tensor]:
         """每个 token 的 patch 网格 (行, 列)，按 merge 块顺序。
 
         Args:
@@ -540,9 +540,9 @@ class VisionTower:
             return hit
         m = self.cfg.spatial_merge_size
         gh, gw = h // m, w // m
-        block_rows = torch.arange(gh, device=self.device)
-        block_cols = torch.arange(gw, device=self.device)
-        intra = torch.arange(m, device=self.device)
+        block_rows = tt.arange(gh, device=self.device)
+        block_cols = tt.arange(gw, device=self.device)
+        intra = tt.arange(m, device=self.device)
         rows = (block_rows[:, None, None, None] * m
                 + intra[None, None, :, None]).expand(gh, gw, m, m).reshape(-1)
         cols = (block_cols[None, :, None, None] * m
@@ -552,7 +552,7 @@ class VisionTower:
         self._hw_cache[(h, w)] = (rows, cols)
         return rows, cols
 
-    def _rope(self, gt: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _rope(self, gt: tt.Tensor) -> tuple[tt.Tensor, tt.Tensor]:
         """整个批的 fp32 cos/sin ``[N, head_dim]``，按 token 顺序。
 
         布局是 ``[cos_h | cos_w | cos_h | cos_w]``（各 16 个频率）：配合把 ``i`` 与
@@ -574,25 +574,25 @@ class VisionTower:
         cos_parts, sin_parts = [], []
         for t, h, w in gt.tolist():
             rows, cols = self._hw_positions(int(h), int(w))
-            fh = rows.to(torch.float32)[:, None] * self.inv_freq
-            fw = cols.to(torch.float32)[:, None] * self.inv_freq
+            fh = rows.to(tt.float32)[:, None] * self.inv_freq
+            fw = cols.to(tt.float32)[:, None] * self.inv_freq
             ch, sh = fh.cos(), fh.sin()
             cw, sw = fw.cos(), fw.sin()
-            cos = torch.cat([ch, cw, ch, cw], dim=-1)
-            sin = torch.cat([sh, sw, sh, sw], dim=-1)
+            cos = tt.cat([ch, cw, ch, cw], dim=-1)
+            sin = tt.cat([sh, sw, sh, sw], dim=-1)
             if int(t) > 1:
                 cos, sin = cos.repeat(int(t), 1), sin.repeat(int(t), 1)
             cos_parts.append(cos)
             sin_parts.append(sin)
-        out = (cos_parts[0] if len(cos_parts) == 1 else torch.cat(cos_parts, dim=0),
-               sin_parts[0] if len(sin_parts) == 1 else torch.cat(sin_parts, dim=0))
+        out = (cos_parts[0] if len(cos_parts) == 1 else tt.cat(cos_parts, dim=0),
+               sin_parts[0] if len(sin_parts) == 1 else tt.cat(sin_parts, dim=0))
         if len(self._rope_cache) > 16:
             self._rope_cache.clear()
         self._rope_cache[key] = out
         return out
 
     @staticmethod
-    def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    def _rotate_half(x: tt.Tensor) -> tt.Tensor:
         """交换最后一维的前后两半，并给前半变号。
 
         用交错式 rope（``-x2, x1``）替代 HF 的 ``rotate_half`` 变体，得到的仍是
@@ -605,10 +605,10 @@ class VisionTower:
             同形状，半区完成旋转。
         """
         half = x.shape[-1] // 2
-        return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+        return tt.cat((-x[..., half:], x[..., :half]), dim=-1)
 
-    def _apply_rope(self, q: torch.Tensor, k: torch.Tensor,
-                    cos: torch.Tensor, sin: torch.Tensor):
+    def _apply_rope(self, q: tt.Tensor, k: tt.Tensor,
+                    cos: tt.Tensor, sin: tt.Tensor):
         """在 fp32 里旋转 q/k 再转回去——即 HF 的 ``apply_rotary_pos_emb_vision``。
 
         按 token 切块，fp32 拷贝因此维持在约 4 MB，而不是 N*heads*64*4。
@@ -624,22 +624,22 @@ class VisionTower:
             循环因此不会推高峰值。
         """
         q_dtype, k_dtype = q.dtype, k.dtype
-        q_out = torch.empty_like(q)
-        k_out = torch.empty_like(k)
+        q_out = tt.empty_like(q)
+        k_out = tt.empty_like(k)
         for i0 in range(0, q.shape[0], _ROPE_TILE):
             i1 = min(i0 + _ROPE_TILE, q.shape[0])
             # [tile, 1, head_dim]：那个单元素维在头上广播。
             c = cos[i0:i1].unsqueeze(1)
             s = sin[i0:i1].unsqueeze(1)
-            qf = q[i0:i1].to(torch.float32)
+            qf = q[i0:i1].to(tt.float32)
             q_out[i0:i1] = (qf * c + self._rotate_half(qf) * s).to(q_dtype)
             del qf
-            kf = k[i0:i1].to(torch.float32)
+            kf = k[i0:i1].to(tt.float32)
             k_out[i0:i1] = (kf * c + self._rotate_half(kf) * s).to(k_dtype)
             del kf, c, s
         return q_out, k_out
 
-    def _segments(self, gt: torch.Tensor) -> list[tuple[int, int]]:
+    def _segments(self, gt: tt.Tensor) -> list[tuple[int, int]]:
         """每个注意力段的 ``[start, end)``：每图每帧一段。
 
         帧只在自己内部做注意力，所以 2 帧的图像产生两段而不是一段。这些段滑错位会
@@ -660,7 +660,7 @@ class VisionTower:
             off += int(t) * n
         return segs
 
-    def cu_seqlens(self, gt: torch.Tensor) -> torch.Tensor:
+    def cu_seqlens(self, gt: tt.Tensor) -> tt.Tensor:
         """``int32`` 的累积段长（``[0, ..., N]``），FA-varlen 风格。
 
         Args:
@@ -672,10 +672,10 @@ class VisionTower:
             对比检查里上报。
         """
         bounds = [0] + [e for _s, e in self._segments(gt)]
-        return torch.tensor(bounds, dtype=torch.int32, device=self.device)
+        return tt.tensor(bounds, dtype=tt.int32, device=self.device)
 
-    def _attn(self, blk: _Block, x: torch.Tensor, segs: list[tuple[int, int]],
-              cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def _attn(self, blk: _Block, x: tt.Tensor, segs: list[tuple[int, int]],
+              cos: tt.Tensor, sin: tt.Tensor) -> tt.Tensor:
         """打包的非因果注意力，一次处理一个查询切块的 score。
 
         各段靠切片隔离，不用掩码（视觉塔没有掩码输入；一张 ``[N, N]`` 的加性掩码
@@ -709,7 +709,7 @@ class VisionTower:
         q = q.transpose(0, 1).contiguous()
         k = k.transpose(0, 1).contiguous()
         v = v.transpose(0, 1).contiguous()
-        out = torch.empty_like(q)
+        out = tt.empty_like(q)
         tile = max(1, min(Q_TILE, n))
         for s, e in segs:
             # [heads, hd, seg]：每段转置一次，而不是每个切块一次。
@@ -717,9 +717,9 @@ class VisionTower:
             vs = v[:, s:e]
             for q0 in range(s, e, tile):
                 q1 = min(q0 + tile, e)
-                scores = torch.matmul(q[:, q0:q1], kt) * self.scaling
-                p = torch.softmax(scores, dim=-1, dtype=torch.float32)
-                out[:, q0:q1] = torch.matmul(p.to(self.compute_dtype), vs)
+                scores = tt.matmul(q[:, q0:q1], kt) * self.scaling
+                p = tt.softmax(scores, dim=-1, dtype=tt.float32)
+                out[:, q0:q1] = tt.matmul(p.to(self.compute_dtype), vs)
                 del scores, p
             del kt, vs
         del q, k, v
@@ -728,9 +728,9 @@ class VisionTower:
         return self._linear(out.transpose(0, 1).reshape(n, heads * hd),
                             blk.proj_w, blk.proj_b)
 
-    @torch.no_grad()
-    def forward(self, pixel_values: torch.Tensor,
-                grid_thw: torch.Tensor) -> torch.Tensor:
+    @tt.no_grad()
+    def forward(self, pixel_values: tt.Tensor,
+                grid_thw: tt.Tensor) -> tt.Tensor:
         """``pixel_values [N, 1536]`` 加 ``grid_thw [n_img, 3]`` -> ``[N/4, 2560]``。
 
         输出行序就是 prompt 里 ``<|image_pad|>`` 的顺序：图像按 ``grid_thw`` 的行序
@@ -753,7 +753,7 @@ class VisionTower:
                 而不是把一份错位的图像喂给 GEMM。
         """
         c = self.cfg
-        gt = torch.as_tensor(grid_thw, dtype=torch.long, device=self.device)
+        gt = tt.as_tensor(grid_thw, dtype=tt.long, device=self.device)
         if gt.dim() != 2 or gt.shape[1] != 3:
             raise ValueError(f"grid_thw must be [n, 3], got {tuple(gt.shape)}")
         pv = pixel_values.to(device=self.device, dtype=self.compute_dtype)
@@ -791,7 +791,7 @@ class VisionTower:
         y = self._linear(y, self.merger_fc2_w, self.merger_fc2_b)
         return y.to(self.dtype)
 
-    def __call__(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+    def __call__(self, pixel_values: tt.Tensor, grid_thw: tt.Tensor) -> tt.Tensor:
         """:meth:`forward` 的别名，让视觉塔在模型里读起来像一个模块。
 
         Args:

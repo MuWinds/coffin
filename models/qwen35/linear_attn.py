@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import os
 
-import torch
+from backends import framework as tt
 
 from backends import device as _device
 from backends import ops as bops
@@ -94,47 +94,47 @@ class LinearAttn:
         #: 下列缓冲的地方都必须清掉它，否则缓存里会留着已经没人引用的旧张量。
         self._plans: dict[int, tuple] = {}
         rows = 1
-        self.conv_state = torch.zeros(rows, self.conv_dim, self.kernel - 1,
-                                      dtype=torch.float32, device=_device)
-        self.conv_out = torch.zeros(rows, self.conv_dim, dtype=torch.float32,
+        self.conv_state = tt.zeros(rows, self.conv_dim, self.kernel - 1,
+                                      dtype=tt.float32, device=_device)
+        self.conv_out = tt.zeros(rows, self.conv_dim, dtype=tt.float32,
                                     device=_device)
-        self.state = torch.zeros(rows, self.num_v, self.dk, self.dv,
-                                 dtype=torch.float32, device=_device)
-        self.delta_out = torch.zeros(rows, self.num_v, self.dv, dtype=torch.float32,
+        self.state = tt.zeros(rows, self.num_v, self.dk, self.dv,
+                                 dtype=tt.float32, device=_device)
+        self.delta_out = tt.zeros(rows, self.num_v, self.dv, dtype=tt.float32,
                                      device=_device)
 
         # fp32 临时缓冲，由 ``delta_prologue`` 写入、``delta`` 读取。
-        self.q_pro = torch.zeros(rows, self.num_v, self.dk, dtype=torch.float32,
+        self.q_pro = tt.zeros(rows, self.num_v, self.dk, dtype=tt.float32,
                                  device=_device)
-        self.k_pro = torch.zeros(rows, self.num_v, self.dk, dtype=torch.float32,
+        self.k_pro = tt.zeros(rows, self.num_v, self.dk, dtype=tt.float32,
                                  device=_device)
-        self.v_pro = torch.zeros(rows, self.num_v, self.dv, dtype=torch.float32,
+        self.v_pro = tt.zeros(rows, self.num_v, self.dv, dtype=tt.float32,
                                  device=_device)
-        self.beta = torch.zeros(rows, self.num_v, dtype=torch.float32, device=_device)
-        self.g = torch.zeros(rows, self.num_v, dtype=torch.float32, device=_device)
+        self.beta = tt.zeros(rows, self.num_v, dtype=tt.float32, device=_device)
+        self.g = tt.zeros(rows, self.num_v, dtype=tt.float32, device=_device)
         # 融合 prologue+递推+归一化入口的目标缓冲。它和 ``delta_out`` 分开而不是共用，
         # 因为融合入口写的是*归一化后*的结果：``delta_out`` 要留给三算子拼法（以及
         # 校验路径）当归一化前的临时缓冲。
         #
         # bf16，与 ``RMSNormGated`` 的返回以及三算子链里 ``out_proj`` 读入的东西一致。
         # 这里用 fp32 容器会改变到达投影的激活 dtype，即便数值相等也算数值改动。
-        self.normed_out = torch.zeros(rows, self.num_v, self.dv, dtype=D, device=_device)
+        self.normed_out = tt.zeros(rows, self.num_v, self.dv, dtype=D, device=_device)
 
         # 单流校验保留一个基态和每步的秩一更新日志，日志比稠密状态小约 64 倍。
-        self.verify_state_base = torch.empty(self.num_v, self.dk, self.dv,
-                                             dtype=torch.float32, device=_device)
-        self.verify_record = torch.empty(CKPT, self.num_v, self.dk + self.dv + 1,
-                                         dtype=torch.float32, device=_device)
-        self.ckpt_conv = torch.zeros(CKPT, self.conv_dim, self.kernel - 1,
-                                     dtype=torch.float32, device=_device)
+        self.verify_state_base = tt.empty(self.num_v, self.dk, self.dv,
+                                             dtype=tt.float32, device=_device)
+        self.verify_record = tt.empty(CKPT, self.num_v, self.dk + self.dv + 1,
+                                         dtype=tt.float32, device=_device)
+        self.ckpt_conv = tt.zeros(CKPT, self.conv_dim, self.kernel - 1,
+                                     dtype=tt.float32, device=_device)
         #: 校验窗口里 c 个 token 的卷积输出；融合入口按 token 取一行，三算子对照路径
         #: 不读它。逐 token 复用一块 ``conv_out`` 会让融合入口无法一次拿到整个窗口。
-        self.conv_all = torch.empty(CKPT, self.conv_dim, dtype=torch.float32,
+        self.conv_all = tt.empty(CKPT, self.conv_dim, dtype=tt.float32,
                                     device=_device)
         # 批量投机只在启用时分配基态与更新日志；卷积仍保留短窗口快照。
-        self.verify_state_base_b: torch.Tensor | None = None
-        self.verify_record_b: torch.Tensor | None = None
-        self.ckpt_conv_b: torch.Tensor | None = None
+        self.verify_state_base_b: tt.Tensor | None = None
+        self.verify_record_b: tt.Tensor | None = None
+        self.ckpt_conv_b: tt.Tensor | None = None
 
     def enable_verify_batch(self, capacity: int, width: int) -> None:
         """为每个批行的校验基态、更新日志和卷积窗口快照腾出空间。
@@ -151,13 +151,13 @@ class LinearAttn:
                 and self.verify_state_base_b.shape[0] == capacity
                 and self.verify_record_b.shape[:2] == (capacity, width)):
             return
-        self.verify_state_base_b = torch.empty(capacity, self.num_v, self.dk, self.dv,
-                                              dtype=torch.float32, device=_device)
-        self.verify_record_b = torch.empty(capacity, width, self.num_v,
+        self.verify_state_base_b = tt.empty(capacity, self.num_v, self.dk, self.dv,
+                                              dtype=tt.float32, device=_device)
+        self.verify_record_b = tt.empty(capacity, width, self.num_v,
                                            self.dk + self.dv + 1,
-                                           dtype=torch.float32, device=_device)
-        self.ckpt_conv_b = torch.zeros(capacity, width, self.conv_dim, self.kernel - 1,
-                                       dtype=torch.float32, device=_device)
+                                           dtype=tt.float32, device=_device)
+        self.ckpt_conv_b = tt.zeros(capacity, width, self.conv_dim, self.kernel - 1,
+                                       dtype=tt.float32, device=_device)
 
     def snapshot_conv_batch(self, rows: int, slot: int) -> None:
         """保存批量校验位置上的短卷积窗口。
@@ -172,8 +172,8 @@ class LinearAttn:
         """
         self.ckpt_conv_b[:rows, slot].copy_(self.conv_state[:rows])
 
-    def verify_batch_step(self, qkv: torch.Tensor, z: torch.Tensor,
-                          b: torch.Tensor, a: torch.Tensor, slot: int) -> torch.Tensor:
+    def verify_batch_step(self, qkv: tt.Tensor, z: tt.Tensor,
+                          b: tt.Tensor, a: tt.Tensor, slot: int) -> tt.Tensor:
         """从已投影好的 qkv/z/b/a 出发，为 ``B`` 行处理一个校验 token。
 
         跑的是和解码步相同的 conv / prologue / delta 入口（各自一次批处理 launch，
@@ -250,26 +250,26 @@ class LinearAttn:
         self.prefill_row = int(prefill_row)
         # 缓冲即将重建，缓存里的视图全部失效。
         self._plans.clear()
-        self.conv_state = torch.zeros(rows, self.conv_dim, self.kernel - 1,
-                                      dtype=torch.float32, device=_device)
-        self.conv_out = torch.zeros(rows, self.conv_dim, dtype=torch.float32,
+        self.conv_state = tt.zeros(rows, self.conv_dim, self.kernel - 1,
+                                      dtype=tt.float32, device=_device)
+        self.conv_out = tt.zeros(rows, self.conv_dim, dtype=tt.float32,
                                     device=_device)
-        self.state = torch.zeros(rows, self.num_v, self.dk, self.dv,
-                                 dtype=torch.float32, device=_device)
-        self.delta_out = torch.zeros(rows, self.num_v, self.dv,
-                                     dtype=torch.float32, device=_device)
-        self.q_pro = torch.zeros(rows, self.num_v, self.dk, dtype=torch.float32,
+        self.state = tt.zeros(rows, self.num_v, self.dk, self.dv,
+                                 dtype=tt.float32, device=_device)
+        self.delta_out = tt.zeros(rows, self.num_v, self.dv,
+                                     dtype=tt.float32, device=_device)
+        self.q_pro = tt.zeros(rows, self.num_v, self.dk, dtype=tt.float32,
                                  device=_device)
-        self.k_pro = torch.zeros(rows, self.num_v, self.dk, dtype=torch.float32,
+        self.k_pro = tt.zeros(rows, self.num_v, self.dk, dtype=tt.float32,
                                  device=_device)
-        self.v_pro = torch.zeros(rows, self.num_v, self.dv, dtype=torch.float32,
+        self.v_pro = tt.zeros(rows, self.num_v, self.dv, dtype=tt.float32,
                                  device=_device)
-        self.beta = torch.zeros(rows, self.num_v, dtype=torch.float32, device=_device)
-        self.g = torch.zeros(rows, self.num_v, dtype=torch.float32, device=_device)
-        self.normed_out = torch.zeros(rows, self.num_v, self.dv, dtype=D, device=_device)
+        self.beta = tt.zeros(rows, self.num_v, dtype=tt.float32, device=_device)
+        self.g = tt.zeros(rows, self.num_v, dtype=tt.float32, device=_device)
+        self.normed_out = tt.zeros(rows, self.num_v, self.dv, dtype=D, device=_device)
 
-    def batch(self, x: torch.Tensor, *_,
-              record_slot: int | None = None) -> torch.Tensor:
+    def batch(self, x: tt.Tensor, *_,
+              record_slot: int | None = None) -> tt.Tensor:
         """``x`` [B, hidden] -> [B, hidden]：批处理投影，逐行递推。
 
         delta 规则沿位置串行、且按序列有状态，所以递推数学仍是逐行的——但用上批
@@ -350,7 +350,7 @@ class LinearAttn:
         self._plans[pr] = plan
         return plan
 
-    def __call__(self, x: torch.Tensor, *_) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor, *_) -> tt.Tensor:
         """单 token 解码步，状态就地更新。
 
         Args:
@@ -390,7 +390,7 @@ class LinearAttn:
         out = self.norm(out, z).reshape(self.vdim)
         return self.out_proj(out)
 
-    def verify(self, x: torch.Tensor) -> torch.Tensor:
+    def verify(self, x: tt.Tensor) -> tt.Tensor:
         """``x`` [C, hidden] -> [C, hidden]，并逐 token 记录状态更新。
 
         线性层上的数学和 ``prefill`` 相同，但那 C 个 token 走的是解码入口。循环状态
@@ -410,7 +410,7 @@ class LinearAttn:
         qkv, z, b, a = self.qkvzb_a.prefill(x)
         # 递推部分逐 token，但 ``out_proj`` 是一笔权重读取：要批处理它，否则 C 个
         # token 会把投影重读 C 遍。
-        proj_in = torch.empty(C, self.vdim, dtype=D, device=_device)
+        proj_in = tt.empty(C, self.vdim, dtype=D, device=_device)
         pr = self.prefill_row
         conv_state, conv_out = self.conv_state[pr], self.conv_out[pr]
         state = self.state[pr]
@@ -444,9 +444,9 @@ class LinearAttn:
             self.verify_record, 0)
         return self.out_proj.prefill(proj_in)
 
-    def _verify_chain(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                      b_row: torch.Tensor, a_row: torch.Tensor, z_row: torch.Tensor,
-                      state: torch.Tensor, out_row: torch.Tensor, slot: int) -> None:
+    def _verify_chain(self, q: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                      b_row: tt.Tensor, a_row: tt.Tensor, z_row: tt.Tensor,
+                      state: tt.Tensor, out_row: tt.Tensor, slot: int) -> None:
         """用三算子拼法处理一个校验 token，作为融合入口的同二进制对照。
 
         这条链就是 :func:`delta_normed` 融合掉的那条：头预处理、秩一递推、门控
@@ -496,7 +496,7 @@ class LinearAttn:
                               self.state[pr], slot + 1)
         self.conv_state[pr].copy_(self.ckpt_conv[slot])
 
-    def prefill_project(self, x: torch.Tensor):
+    def prefill_project(self, x: tt.Tensor):
         """预填充的投影半边：``[C, hidden]`` -> 原始 ``(qkv, z, b, a)``。
 
         拆出来是为了让组预填充对若干个序列拼接后的 prompt 只跑一次 GEMM，事后再
@@ -511,9 +511,9 @@ class LinearAttn:
         """
         return self.qkvzb_a.prefill(x)
 
-    def prefill_state(self, qkv: torch.Tensor, z: torch.Tensor,
-                      b: torch.Tensor, a: torch.Tensor,
-                      row: int | None = None, chunk: int = 64) -> torch.Tensor:
+    def prefill_state(self, qkv: tt.Tensor, z: tt.Tensor,
+                      b: tt.Tensor, a: tt.Tensor,
+                      row: int | None = None, chunk: int = 64) -> tt.Tensor:
         """预填充的递推半边：原始投影 -> ``[C, vdim]``（out_proj 之前）。
 
         在 ``row`` 的卷积/循环状态上跑因果卷积、融合的头预处理和分块 delta 扫描，
@@ -539,11 +539,11 @@ class LinearAttn:
         # conv 和头预处理是两个算子，而（这也是头预处理值得融合的原因）q/k/v 出来的
         # 时候已经是分块扫描要读的 [H, C, d] 布局，而不是它还得拷贝的转置视图。
         qkv = bops.conv1d_silu_seq(self.conv_w, qkv, conv_state)
-        qt = torch.empty(self.num_v, C, self.dk, dtype=torch.float32, device=_device)
-        kt = torch.empty(self.num_v, C, self.dk, dtype=torch.float32, device=_device)
-        vt = torch.empty(self.num_v, C, self.dv, dtype=torch.float32, device=_device)
-        bt = torch.empty(self.num_v, C, dtype=torch.float32, device=_device)
-        gt = torch.empty(self.num_v, C, dtype=torch.float32, device=_device)
+        qt = tt.empty(self.num_v, C, self.dk, dtype=tt.float32, device=_device)
+        kt = tt.empty(self.num_v, C, self.dk, dtype=tt.float32, device=_device)
+        vt = tt.empty(self.num_v, C, self.dv, dtype=tt.float32, device=_device)
+        bt = tt.empty(self.num_v, C, dtype=tt.float32, device=_device)
+        gt = tt.empty(self.num_v, C, dtype=tt.float32, device=_device)
         bops.delta_prep_seq(qkv, b, a, self.neg_expA, self.dt_bias,
                             qt, kt, vt, bt, gt, self.qscale, self.rep)
 
@@ -551,8 +551,8 @@ class LinearAttn:
         out = out.reshape(C, self.num_v, self.dv)
         return self.norm(out, z.reshape(C, self.num_v, self.dv)).reshape(C, self.vdim)
 
-    def prefill(self, x: torch.Tensor, _positions=None, _ctx=None, _tiles=None,
-                chunk: int = 64) -> torch.Tensor:
+    def prefill(self, x: tt.Tensor, _positions=None, _ctx=None, _tiles=None,
+                chunk: int = 64) -> tt.Tensor:
         """``x`` [C, hidden] -> [C, hidden]；更新卷积状态和 delta 状态。
 
         Args:

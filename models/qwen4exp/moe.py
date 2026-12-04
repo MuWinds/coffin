@@ -36,9 +36,9 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 
-import torch
-import torch.nn.functional as F
-from torch import nn
+from backends import framework as tt
+F = tt.F
+nn = tt.nn
 
 from backends import ops as bops
 from models.qwen4exp.config import TextConfig
@@ -131,7 +131,7 @@ class MLP(nn.Module):
             raise ValueError(f"unsupported activation {config.hidden_act!r}.")
         self.act_fn = _ACTIVATIONS[config.hidden_act]
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: tt.Tensor) -> tt.Tensor:
         """``down(act(gate(x)) * up(x))``。
 
         Args:
@@ -163,10 +163,10 @@ class TopKRouter(nn.Module):
         self.num_experts = config.num_experts
         self.norm_topk_prob = config.norm_topk_prob
         self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+        self.weight = nn.Parameter(tt.zeros(self.num_experts, self.hidden_dim))
 
-    def forward(self, hidden_states: torch.Tensor
-                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, hidden_states: tt.Tensor
+                ) -> tuple[tt.Tensor, tt.Tensor, tt.Tensor]:
         """算路由。
 
         Args:
@@ -264,14 +264,14 @@ class Experts(nn.Module):
         shape_gu = (self.num_local_experts, 2 * self.intermediate_dim, self.hidden_dim)
         shape_down = (self.num_local_experts, self.hidden_dim, self.intermediate_dim)
         if quantized:
-            with torch.device("meta"):
-                self.gate_up_proj = nn.Parameter(torch.empty(*shape_gu))
-                self.down_proj = nn.Parameter(torch.empty(*shape_down))
+            with tt.device("meta"):
+                self.gate_up_proj = nn.Parameter(tt.empty(*shape_gu))
+                self.down_proj = nn.Parameter(tt.empty(*shape_down))
         else:
             self.gate_up_proj = nn.Parameter(
-                torch.empty(*shape_gu).normal_(0.0, init_std))
+                tt.empty(*shape_gu).normal_(0.0, init_std))
             self.down_proj = nn.Parameter(
-                torch.empty(*shape_down).normal_(0.0, init_std))
+                tt.empty(*shape_down).normal_(0.0, init_std))
         if config.hidden_act not in _ACTIVATIONS:
             raise ValueError(f"unsupported activation {config.hidden_act!r}.")
         self.act_fn = _ACTIVATIONS[config.hidden_act]
@@ -304,7 +304,7 @@ class Experts(nn.Module):
             return None
         return getattr(_ops, "moe_dispatch", None)
 
-    def _local_or_identity(self, device: torch.device) -> torch.Tensor:
+    def _local_or_identity(self, device: tt.device) -> tt.Tensor:
         """取分派内核要的「全局号 → 本地号」表；非分片时恒等。
 
         Args:
@@ -314,10 +314,10 @@ class Experts(nn.Module):
             ``[num_experts]`` 的 int32 表。
         """
         if self.local_experts is not None:
-            return self._local_table(device).to(torch.int32)
+            return self._local_table(device).to(tt.int32)
         table = self._identity_table
         if table is None or table.device != device:
-            table = torch.arange(self.num_experts, dtype=torch.int32, device=device)
+            table = tt.arange(self.num_experts, dtype=tt.int32, device=device)
             self._identity_table = table
         return table
 
@@ -383,8 +383,8 @@ class Experts(nn.Module):
         gemm_ok = ("moe_grouped_i8_tcu" in _caps().native
                    and getattr(bops, "moe_grouped_i8_tcu", None) is not None)
 
-        def grouped(x: torch.Tensor, offsets: torch.Tensor,
-                    down_proj: bool = False) -> torch.Tensor:
+        def grouped(x: tt.Tensor, offsets: tt.Tensor,
+                    down_proj: bool = False) -> tt.Tensor:
             """按行数把一次分组投影派给 GEMV 或 GEMM 内核。
 
             Args:
@@ -419,7 +419,7 @@ class Experts(nn.Module):
 
         return grouped
 
-    def local_index(self, global_index: torch.Tensor) -> torch.Tensor:
+    def local_index(self, global_index: tt.Tensor) -> tt.Tensor:
         """把全局专家号映射成本 rank 的参数下标。
 
         Args:
@@ -437,7 +437,7 @@ class Experts(nn.Module):
         table = self._local_table(global_index.device)
         return table[global_index]
 
-    def _local_table(self, device: torch.device) -> torch.Tensor:
+    def _local_table(self, device: tt.device) -> tt.Tensor:
         """取全局号到本地下标的查找表。
 
         这张表只由 ``local_experts`` 与设备决定，一步 decode 里却是 48 层各调一次。
@@ -456,9 +456,9 @@ class Experts(nn.Module):
         cached = self._local_tables.get(device) if hasattr(self, "_local_tables") else None
         if cached is not None:
             return cached
-        table = torch.full((self.num_experts,), -1, dtype=torch.long, device=device)
-        local = torch.tensor(self.local_experts, dtype=torch.long, device=device)
-        table[local] = torch.arange(len(self.local_experts), dtype=torch.long,
+        table = tt.full((self.num_experts,), -1, dtype=tt.long, device=device)
+        local = tt.tensor(self.local_experts, dtype=tt.long, device=device)
+        table[local] = tt.arange(len(self.local_experts), dtype=tt.long,
                                     device=device)
         if not hasattr(self, "_local_tables"):
             # 惰性建：``__init__`` 不碰它，免得非分片路径白占一份属性。
@@ -466,8 +466,8 @@ class Experts(nn.Module):
         self._local_tables[device] = table
         return table
 
-    def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor,
-                top_k_weights: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: tt.Tensor, top_k_index: tt.Tensor,
+                top_k_weights: tt.Tensor) -> tt.Tensor:
         """按专家分组算，再把带权输出累加回 token。
 
         Args:
@@ -494,7 +494,7 @@ class Experts(nn.Module):
                     f"expert index out of range [0, {self.num_experts}), got "
                     f"[{int(top_k_index.min())}, {int(top_k_index.max())}].")
 
-        final = torch.zeros_like(hidden_states)
+        final = tt.zeros_like(hidden_states)
         tokens, top_k = top_k_index.shape
         flat_index = top_k_index.reshape(-1)
         flat_weights = top_k_weights.reshape(-1)
@@ -570,7 +570,7 @@ class Experts(nn.Module):
                 _nz = _cnt[_cnt > 0]
                 _minnz = int(_nz.min().item()) if _nz.numel() else 0
                 _k = min(5, int(_cnt.numel()))
-                _top5 = int(torch.topk(_cnt, _k).values.sum().item()) if _k else 0
+                _top5 = int(tt.topk(_cnt, _k).values.sum().item()) if _k else 0
                 _top5_share = _top5 / max(1, valid)
                 print(f"[moe] shape rows={_rows} valid={valid} "
                       f"per_expert={_per:.1f} max_per_expert={_maxp} "
@@ -610,11 +610,11 @@ class Experts(nn.Module):
             rows = current_hidden[pos.clamp(min=0)]
             # 丢弃槽位**替换成 0**而不是乘 0：若 gather 到的行含 inf/nan，``0 * inf``
             # 会变 nan 并污染该 token 的结果，而 ``torch.where`` 是丢弃、不是相乘。
-            rows = torch.where(keep[:, None], rows,
-                               torch.zeros((), dtype=rows.dtype, device=rows.device))
+            rows = tt.where(keep[:, None], rows,
+                               tt.zeros((), dtype=rows.dtype, device=rows.device))
             # 累加用 fp32：top_k 项的和在 bf16 下每一步都舍入，fp32 既更准也仍然是定序的。
             merged = (rows * flat_weights.to(rows.dtype)[:, None]).view(tokens, top_k, -1)
-            return merged.sum(dim=1, dtype=torch.float32).to(hidden_states.dtype)
+            return merged.sum(dim=1, dtype=tt.float32).to(hidden_states.dtype)
 
         # 分片时先扔掉不归本 rank 的槽位：它们要用 all-to-all 发出去，在这里算
         # 只会白读权重。
@@ -631,29 +631,29 @@ class Experts(nn.Module):
             # ``bincount`` 得到全零桶 → 分组内核按 ``offsets`` 看到每段 0 行、
             # 一行都不算，``index_add_`` 加一个空表也是空。所以「整批都丢弃」
             # 这条快速路径**不需要**在主机上做判定，删掉它不改变语义。
-            positions_all = torch.nonzero(keep, as_tuple=False).flatten()
+            positions_all = tt.nonzero(keep, as_tuple=False).flatten()
         else:
-            positions_all = torch.arange(flat_index.numel(), device=flat_index.device)
+            positions_all = tt.arange(flat_index.numel(), device=flat_index.device)
 
         local_index = self.local_index(flat_index[positions_all])
         weights_sel = flat_weights[positions_all]
-        token_sel = torch.div(positions_all, top_k, rounding_mode="floor")
+        token_sel = tt.div(positions_all, top_k, rounding_mode="floor")
 
         # 按专家分组：一次只对一个专家做 GEMM，把该专家覆盖的 (token, 槽位) 行
         # 收集起来。展开成"每 token 跑 10 次完整 GEMM"会把权重读放大 10 倍。
-        order = torch.argsort(local_index, stable=True)
+        order = tt.argsort(local_index, stable=True)
         sorted_local = local_index[order]
         # ``minlength`` 不能省：桶数少了会静默丢掉号大的专家。号越界时多出来的
         # 桶反而把前缀和撑长，内核按 ``E+1`` 校验长度会当场拒绝，不会算错。
-        counts = torch.bincount(sorted_local, minlength=self.num_local_experts)
+        counts = tt.bincount(sorted_local, minlength=self.num_local_experts)
 
         if self._grouped is not None:
             # 前缀和全程留在设备上：``moe_grouped_i8`` 本来就收设备侧 int32 指针，
             # ``.tolist()`` 再 ``torch.tensor(...)`` 只是来回搬一趟，代价是每层
             # 一次主机同步。
-            offsets = torch.zeros(counts.numel() + 1, dtype=torch.int32,
+            offsets = tt.zeros(counts.numel() + 1, dtype=tt.int32,
                                   device=counts.device)
-            offsets[1:] = torch.cumsum(counts, 0)
+            offsets[1:] = tt.cumsum(counts, 0)
 
             # 激活按专家把行收拢一次。``token_sel[order]`` 只物化这一份，累加那
             # 一步直接复用它：下游还要用它做 gather 下标，再算一遍就是一次多余的
@@ -725,8 +725,8 @@ class SparseMoeBlock(nn.Module):
         self.shared_expert_gate = proj_from_config(config, config.hidden_size, 1,
                                                    bias=False)
 
-    def forward(self, hidden_states: torch.Tensor,
-                combine: callable | None = None) -> torch.Tensor:
+    def forward(self, hidden_states: tt.Tensor,
+                combine: callable | None = None) -> tt.Tensor:
         """``Σ_k w_k Expert_k(x) + sigmoid(g_s) * Shared(x)``。
 
         Args:
@@ -758,7 +758,7 @@ class SparseMoeBlock(nn.Module):
             # 会把它们放大 world 倍。
             expert_out = combine(expert_out)
         # 逐 token 的标量 sigmoid 门：不是逐通道，所以输出是 [tokens, 1]。
-        shared_out = torch.sigmoid(self.shared_expert_gate(flat)) * shared_out
+        shared_out = tt.sigmoid(self.shared_expert_gate(flat)) * shared_out
         return (expert_out + shared_out).reshape(batch, seq, hidden_dim)
 
 

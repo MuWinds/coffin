@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import traceback
 
-import torch
+from backends import framework as tt
 
 _SEEN: set = set()
 _N = [0]
@@ -46,13 +46,13 @@ def _report(tag: str, shape, extra: str = "") -> None:
     print("[cpytrace] %s %s %s %s" % (tag, shape, extra, frames), flush=True)
 
 
-_copy_ = torch.Tensor.copy_
-_clone = torch.Tensor.clone
-_contig = torch.Tensor.contiguous
-_to = torch.Tensor.to
-_setitem = torch.Tensor.__setitem__
-_index_copy = torch.Tensor.index_copy_
-_cat = torch.cat
+_copy_ = tt.Tensor.copy_
+_clone = tt.Tensor.clone
+_contig = tt.Tensor.contiguous
+_to = tt.Tensor.to
+_setitem = tt.Tensor.__setitem__
+_index_copy = tt.Tensor.index_copy_
+_cat = tt.cat
 
 
 def _w_copy(self, src, *a, **k):
@@ -80,7 +80,7 @@ def _w_to(self, *a, **k):
 
 
 def _w_setitem(self, key, value):
-    if isinstance(value, torch.Tensor) and value.numel() >= _MIN:
+    if isinstance(value, tt.Tensor) and value.numel() >= _MIN:
         _report("setitem", tuple(value.shape), str(value.dtype))
     return _setitem(self, key, value)
 
@@ -99,11 +99,11 @@ def _w_cat(tensors, *a, **k):
     return _cat(tensors, *a, **k)
 
 
-torch.Tensor.copy_ = _w_copy
-torch.Tensor.clone = _w_clone
-torch.Tensor.contiguous = _w_contig
-torch.Tensor.to = _w_to
-torch.Tensor.__setitem__ = _w_setitem
-torch.Tensor.index_copy_ = _w_index_copy
-torch.cat = _w_cat
+tt.Tensor.copy_ = _w_copy
+tt.Tensor.clone = _w_clone
+tt.Tensor.contiguous = _w_contig
+tt.Tensor.to = _w_to
+tt.Tensor.__setitem__ = _w_setitem
+tt.Tensor.index_copy_ = _w_index_copy
+tt.cat = _w_cat
 print("[cpytrace] installed", flush=True)

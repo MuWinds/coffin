@@ -30,15 +30,15 @@ from __future__ import annotations
 
 import math
 
-import torch
-import torch.nn.functional as F
-from torch import nn
+from backends import framework as tt
+F = tt.F
+nn = tt.nn
 
 from models.qwen4exp.config import VisionConfig
 from models.qwen4exp.rope import VisionRotaryEmbedding, rotate_half
 
 
-def gelu_pytorch_tanh(x: torch.Tensor) -> torch.Tensor:
+def gelu_pytorch_tanh(x: tt.Tensor) -> tt.Tensor:
     """块内 MLP 用的 tanh 近似 GELU。
 
     与 merger 里那个 ``nn.GELU()``（精确 erf）不是同一个函数，两者差约 1e-3。
@@ -53,8 +53,8 @@ def gelu_pytorch_tanh(x: torch.Tensor) -> torch.Tensor:
 
 
 def vision_interpolation_indices_weights(
-    grid_thw: torch.Tensor, num_grid_per_side: int, spatial_merge_size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    grid_thw: tt.Tensor, num_grid_per_side: int, spatial_merge_size: int,
+) -> tuple[tt.Tensor, tt.Tensor]:
     """算出学习位置表的双线性抽头：``(indices, weights)``。
 
     表是 ``side x side`` 的方阵（``side = sqrt(num_position_embeddings)``），
@@ -78,36 +78,36 @@ def vision_interpolation_indices_weights(
     """
     merge = spatial_merge_size
     side = num_grid_per_side
-    all_indices: list[torch.Tensor] = []
-    all_weights: list[torch.Tensor] = []
+    all_indices: list[tt.Tensor] = []
+    all_weights: list[tt.Tensor] = []
     for frames, height, width in grid_thw.tolist():
         frames, height, width = int(frames), int(height), int(width)
         if height % merge or width % merge:
             raise ValueError(
                 f"patch grid {height}x{width} is not a multiple of merge size {merge}.")
-        hs = torch.linspace(0, side - 1, height, dtype=torch.float32)
-        ws = torch.linspace(0, side - 1, width, dtype=torch.float32)
-        h0 = hs.to(torch.int64)
-        w0 = ws.to(torch.int64)
+        hs = tt.linspace(0, side - 1, height, dtype=tt.float32)
+        ws = tt.linspace(0, side - 1, width, dtype=tt.float32)
+        h0 = hs.to(tt.int64)
+        w0 = ws.to(tt.int64)
         # 最后一行的上抽头要夹回表内，否则 align_corners 的端点会越界一行。
         h1 = (h0 + 1).clamp(max=side - 1)
         w1 = (w0 + 1).clamp(max=side - 1)
-        dh = hs - h0.to(torch.float32)
-        dw = ws - w0.to(torch.float32)
-        indices = torch.stack([
+        dh = hs - h0.to(tt.float32)
+        dw = ws - w0.to(tt.float32)
+        indices = tt.stack([
             h0[:, None] * side + w0[None, :],
             h0[:, None] * side + w1[None, :],
             h1[:, None] * side + w0[None, :],
             h1[:, None] * side + w1[None, :],
         ], dim=-1).reshape(-1, 4)
-        weights = torch.stack([
+        weights = tt.stack([
             (1 - dh)[:, None] * (1 - dw)[None, :],
             (1 - dh)[:, None] * dw[None, :],
             dh[:, None] * (1 - dw)[None, :],
             dh[:, None] * dw[None, :],
         ], dim=-1).reshape(-1, 4)
         # 行主序 (h, w) -> merge 块顺序 (block_row, block_col, in_row, in_col)。
-        order = (torch.arange(height * width).view(height // merge, merge, width // merge, merge)
+        order = (tt.arange(height * width).view(height // merge, merge, width // merge, merge)
                  .permute(0, 2, 1, 3).reshape(-1))
         indices = indices.index_select(0, order)
         weights = weights.index_select(0, order)
@@ -117,13 +117,13 @@ def vision_interpolation_indices_weights(
         all_indices.append(indices)
         all_weights.append(weights)
     if not all_indices:
-        empty = torch.zeros((0, 4), dtype=torch.int64)
-        return empty, empty.to(torch.float32)
-    return torch.cat(all_indices, dim=0), torch.cat(all_weights, dim=0)
+        empty = tt.zeros((0, 4), dtype=tt.int64)
+        return empty, empty.to(tt.float32)
+    return tt.cat(all_indices, dim=0), tt.cat(all_weights, dim=0)
 
 
-def vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int
-                        ) -> torch.Tensor:
+def vision_position_ids(grid_thw: tt.Tensor, spatial_merge_size: int
+                        ) -> tt.Tensor:
     """逐 token 的 ``(h, w)`` patch 坐标，按 merge 块顺序、逐帧排。
 
     轴向 RoPE 用这两行坐标各算一套频率：第 0 行给 H、第 1 行给 W。
@@ -141,8 +141,8 @@ def vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int
         ValueError: 某个网格边不是 ``spatial_merge_size`` 的倍数。
     """
     merge = spatial_merge_size
-    rows: list[torch.Tensor] = []
-    cols: list[torch.Tensor] = []
+    rows: list[tt.Tensor] = []
+    cols: list[tt.Tensor] = []
     for frames, height, width in grid_thw.tolist():
         frames, height, width = int(frames), int(height), int(width)
         if height % merge or width % merge:
@@ -150,9 +150,9 @@ def vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int
                 f"patch grid {height}x{width} is not a multiple of merge size {merge}.")
         # 先在行主序的 (h, w) 上建坐标，再套用与 patch 相同的 merge 块置换：
         # token 顺序必须与 pixel_values 一致，否则 RoPE 转的是别的 patch 的角度。
-        grid_h = torch.arange(height).repeat_interleave(width)
-        grid_w = torch.arange(width).repeat(height)
-        order = (torch.arange(height * width)
+        grid_h = tt.arange(height).repeat_interleave(width)
+        grid_w = tt.arange(width).repeat(height)
+        order = (tt.arange(height * width)
                  .view(height // merge, merge, width // merge, merge)
                  .permute(0, 2, 1, 3).reshape(-1))
         full_h = grid_h.index_select(0, order)
@@ -162,10 +162,10 @@ def vision_position_ids(grid_thw: torch.Tensor, spatial_merge_size: int
             full_w = full_w.repeat(frames)
         rows.append(full_h)
         cols.append(full_w)
-    return torch.stack([torch.cat(rows), torch.cat(cols)], dim=-1)
+    return tt.stack([tt.cat(rows), tt.cat(cols)], dim=-1)
 
 
-def vision_attention_seqlens(grid_thw: torch.Tensor) -> tuple[torch.Tensor, int]:
+def vision_attention_seqlens(grid_thw: tt.Tensor) -> tuple[tt.Tensor, int]:
     """算出段边界：**每图每帧一段**。
 
     跨帧互见不会抛任何异常，只是图错了，所以段划分必须显式给出而不是靠掩码。
@@ -179,8 +179,8 @@ def vision_attention_seqlens(grid_thw: torch.Tensor) -> tuple[torch.Tensor, int]
     lengths: list[int] = []
     for frames, height, width in grid_thw.tolist():
         lengths.extend([int(height) * int(width)] * int(frames))
-    cu = torch.tensor([0] + list(torch.cumsum(torch.tensor(lengths), 0).tolist()),
-                      dtype=torch.int64)
+    cu = tt.tensor([0] + list(tt.cumsum(tt.tensor(lengths), 0).tolist()),
+                      dtype=tt.int64)
     return cu, (max(lengths) if lengths else 0)
 
 
@@ -196,7 +196,7 @@ class VisionRotary(nn.Module):
         super().__init__()
         self.rotary = VisionRotaryEmbedding(config)
 
-    def forward(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, position_ids: tt.Tensor) -> tuple[tt.Tensor, tt.Tensor]:
         """按坐标算 ``(cos, sin)``，形状 ``[N, head_dim]``。
 
         Args:
@@ -230,7 +230,7 @@ class PatchEmbed(nn.Module):
         self.proj = nn.Conv3d(self.in_channels, self.embed_dim, kernel_size=kernel,
                               stride=kernel, bias=True)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: tt.Tensor) -> tt.Tensor:
         """``[N, patch_dim] -> [N, embed_dim]``。
 
         Args:
@@ -265,7 +265,7 @@ class VisionMLP(nn.Module):
         self.linear_fc1 = nn.Linear(config.hidden_size, config.intermediate_size, bias=True)
         self.linear_fc2 = nn.Linear(config.intermediate_size, config.hidden_size, bias=True)
 
-    def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_state: tt.Tensor) -> tt.Tensor:
         """跑 MLP。
 
         Args:
@@ -298,9 +298,9 @@ class VisionAttention(nn.Module):
         self.qkv = nn.Linear(self.dim, self.dim * 3, bias=True)
         self.proj = nn.Linear(self.dim, self.dim, bias=True)
 
-    def forward(self, hidden_states: torch.Tensor,
-                cu_seqlens: torch.Tensor,
-                position_embeddings: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    def forward(self, hidden_states: tt.Tensor,
+                cu_seqlens: tt.Tensor,
+                position_embeddings: tuple[tt.Tensor, tt.Tensor]) -> tt.Tensor:
         """跑一次视觉注意力。
 
         Args:
@@ -335,15 +335,15 @@ class VisionAttention(nn.Module):
         key = key.transpose(0, 1).unsqueeze(0)
         value = value.transpose(0, 1).unsqueeze(0)
         lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
-        q_parts = torch.split(query, lengths, dim=2)
-        k_parts = torch.split(key, lengths, dim=2)
-        v_parts = torch.split(value, lengths, dim=2)
+        q_parts = tt.split(query, lengths, dim=2)
+        k_parts = tt.split(key, lengths, dim=2)
+        v_parts = tt.split(value, lengths, dim=2)
         outputs = []
         for q_part, k_part, v_part in zip(q_parts, k_parts, v_parts):
-            weights = torch.matmul(q_part, k_part.transpose(2, 3)) * self.scaling
-            weights = F.softmax(weights, dim=-1, dtype=torch.float32).to(q_part.dtype)
-            outputs.append(torch.matmul(weights, v_part))
-        attn_output = torch.cat(outputs, dim=2)
+            weights = tt.matmul(q_part, k_part.transpose(2, 3)) * self.scaling
+            weights = F.softmax(weights, dim=-1, dtype=tt.float32).to(q_part.dtype)
+            outputs.append(tt.matmul(weights, v_part))
+        attn_output = tt.cat(outputs, dim=2)
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         return self.proj(attn_output)
 
@@ -367,8 +367,8 @@ class VisionBlock(nn.Module):
         self.attn = VisionAttention(config)
         self.mlp = VisionMLP(config)
 
-    def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor,
-                position_embeddings: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    def forward(self, hidden_states: tt.Tensor, cu_seqlens: tt.Tensor,
+                position_embeddings: tuple[tt.Tensor, tt.Tensor]) -> tt.Tensor:
         """跑一个 ViT 块。
 
         Args:
@@ -410,7 +410,7 @@ class PatchMerger(nn.Module):
         self.act_fn = nn.GELU()
         self.linear_fc2 = nn.Linear(self.hidden_size, config.out_hidden_size)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: tt.Tensor) -> tt.Tensor:
         """把 ``[N, hidden]`` 折成 ``[N / merge_unit, out_hidden]``。
 
         Args:
@@ -455,8 +455,8 @@ class VisionModel(nn.Module):
         self.blocks = nn.ModuleList([VisionBlock(config) for _ in range(config.depth)])
         self.merger = PatchMerger(config, use_postshuffle_norm=False)
 
-    def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor
-                ) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, hidden_states: tt.Tensor, grid_thw: tt.Tensor
+                ) -> tuple[tt.Tensor, tt.Tensor]:
         """跑视觉塔。
 
         Args:
@@ -476,7 +476,7 @@ class VisionModel(nn.Module):
         position_ids = vision_position_ids(grid_thw, self.spatial_merge_size)
         cu_seqlens, _ = vision_attention_seqlens(grid_thw)
 
-        expected = int(torch.as_tensor(grid_thw).prod(dim=-1).sum())
+        expected = int(tt.as_tensor(grid_thw).prod(dim=-1).sum())
         if hidden_states.shape[0] != expected:
             raise ValueError(
                 f"grid_thw covers {expected} patches but got {hidden_states.shape[0]} rows.")
@@ -494,10 +494,10 @@ class VisionModel(nn.Module):
         return hidden_states, self.merger(hidden_states)
 
 
-def scatter_image_embeds(inputs_embeds: torch.Tensor, input_ids: torch.Tensor,
-                         image_embeds: torch.Tensor, image_token_id: int,
+def scatter_image_embeds(inputs_embeds: tt.Tensor, input_ids: tt.Tensor,
+                         image_embeds: tt.Tensor, image_token_id: int,
                          video_token_id: int | None = None,
-                         video_embeds: torch.Tensor | None = None) -> torch.Tensor:
+                         video_embeds: tt.Tensor | None = None) -> tt.Tensor:
     """把图像/视频特征按占位符逐行覆写进文本嵌入。
 
     顺序契约：``image_embeds`` 的行序必须**完全等于** prompt 里 ``<|image_pad|>``

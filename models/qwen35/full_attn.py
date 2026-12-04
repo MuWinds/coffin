@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import os
 
-import torch
+from backends import framework as tt
 
 from backends import caps as _caps
 from backends import device as _device
@@ -92,12 +92,12 @@ class FullAttn:
         # 下它们是 4 GB 内存，池紧接着就要这块；而分配器没法可靠地把释放掉的每层
         # 0.5 GB 段复用来装池那几个大张量。
         if not paged:
-            self.kcache = torch.zeros(self.nkv, max_seq, self.hd, dtype=torch.int8,
+            self.kcache = tt.zeros(self.nkv, max_seq, self.hd, dtype=tt.int8,
                                       device=_device)
-            self.vcache = torch.zeros(self.nkv, max_seq, self.hd, dtype=torch.int8,
+            self.vcache = tt.zeros(self.nkv, max_seq, self.hd, dtype=tt.int8,
                                       device=_device)
-            self.kscale = torch.zeros(self.nkv, max_seq, dtype=torch.float32, device=_device)
-            self.vscale = torch.zeros(self.nkv, max_seq, dtype=torch.float32, device=_device)
+            self.kscale = tt.zeros(self.nkv, max_seq, dtype=tt.float32, device=_device)
+            self.vscale = tt.zeros(self.nkv, max_seq, dtype=tt.float32, device=_device)
         else:
             self.kcache = self.vcache = self.kscale = self.vscale = None
         # 批处理路径的逐行缓冲区：首维是批行（容量 1 即单流引擎，它的内核拿到下面
@@ -106,7 +106,7 @@ class FullAttn:
         # 与解码行分开。
         self._bcap = 1
         self.prefill_row = 0
-        self.attn_out = torch.zeros(1, self.nh, self.hd, dtype=D, device=_device)
+        self.attn_out = tt.zeros(1, self.nh, self.hd, dtype=D, device=_device)
         # 解码和批处理路径的量化目标。和这里其他缓冲区一样由调用方持有、就地写入，
         # 理由有三：融合的 ``kv_quant`` 内核只 launch 一次，而不是原来那串六七个；
         # 解码步一旦被捕获，地址就必须稳定；原来那串每次调用分配五个张量，这四个
@@ -114,13 +114,13 @@ class FullAttn:
         self.k_i8, self.k_s, self.v_i8, self.v_s = self._quant_buffers(1)
         # 融合旋转的目标缓冲区。一个 token 的量就够：解码路径每次调用只有一行，
         # 预填充路径自己分配（见 ``rope``）。
-        self.q_rot = torch.empty(1, self.nh, self.hd, dtype=D, device=_device)
-        self.k_rot = torch.empty(1, self.nkv, self.hd, dtype=D, device=_device)
+        self.q_rot = tt.empty(1, self.nh, self.hd, dtype=D, device=_device)
+        self.k_rot = tt.empty(1, self.nkv, self.hd, dtype=D, device=_device)
         # split 解码注意力用的逐 key 切片分片量（见 attn.cu）；放在这里是因为解码步
         # 是捕获图，需要固定缓冲区。
-        self.part_acc = torch.zeros(1, self.nh, ATTN_SPLIT, self.hd, dtype=torch.float32,
+        self.part_acc = tt.zeros(1, self.nh, ATTN_SPLIT, self.hd, dtype=tt.float32,
                                     device=_device)
-        self.part_ml = torch.zeros(1, self.nh, ATTN_SPLIT, 2, dtype=torch.float32,
+        self.part_ml = tt.zeros(1, self.nh, ATTN_SPLIT, 2, dtype=tt.float32,
                                    device=_device)
         self._bind_single_views()
         self.pool = None
@@ -130,7 +130,7 @@ class FullAttn:
         self.verify_mq_part_acc = None
         self.verify_mq_part_ml = None
 
-    def _quant_buffers(self, rows: int) -> tuple[torch.Tensor, ...]:
+    def _quant_buffers(self, rows: int) -> tuple[tt.Tensor, ...]:
         """分配一次解码或批处理步要量化进去的四个目标缓冲区。
 
         收成一个辅助函数，解码路径、批处理路径和各重定尺寸入口就不会对布局产生
@@ -143,8 +143,8 @@ class FullAttn:
         Returns:
             ``(k_i8, k_scale, v_i8, v_scale)``，全部新分配且未初始化。
         """
-        i8 = torch.empty(rows, self.nkv, self.hd, dtype=torch.int8, device=_device)
-        sc = torch.empty(rows, self.nkv, dtype=torch.float32, device=_device)
+        i8 = tt.empty(rows, self.nkv, self.hd, dtype=tt.int8, device=_device)
+        sc = tt.empty(rows, self.nkv, dtype=tt.float32, device=_device)
         return i8, sc, i8.clone(), sc.clone()
 
     def _bind_single_views(self) -> None:
@@ -163,8 +163,8 @@ class FullAttn:
         self.v_i81 = self.v_i8[pr]
         self.v_s1 = self.v_s[pr]
 
-    def rope(self, q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor,
-             sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def rope(self, q: tt.Tensor, k: tt.Tensor, cos: tt.Tensor,
+             sin: tt.Tensor) -> tuple[tt.Tensor, tt.Tensor]:
         """旋转 ``q`` 和 ``k``，整次调用只 launch 一次。
 
         ``ops.rope.apply_rope`` 是十到十二次 launch 的 torch 链——两次表类型转换、四次
@@ -212,8 +212,8 @@ class FullAttn:
         if rows == 1:
             qo, ko = self.q_rot, self.k_rot
         else:
-            qo = torch.empty(rows, self.nh, self.hd, dtype=D, device=_device)
-            ko = torch.empty(rows, self.nkv, self.hd, dtype=D, device=_device)
+            qo = tt.empty(rows, self.nh, self.hd, dtype=D, device=_device)
+            ko = tt.empty(rows, self.nkv, self.hd, dtype=D, device=_device)
         bops.rope_apply(q3, k3, c2, s2, qo, ko, self.rot)
         return (qo[0], ko[0]) if single else (qo, ko)
 
@@ -234,12 +234,12 @@ class FullAttn:
             return
         self._bcap = capacity
         self.prefill_row = int(prefill_row)
-        self.attn_out = torch.zeros(capacity, self.nh, self.hd, dtype=D, device=_device)
+        self.attn_out = tt.zeros(capacity, self.nh, self.hd, dtype=D, device=_device)
         self.k_i8, self.k_s, self.v_i8, self.v_s = self._quant_buffers(capacity)
-        self.part_acc = torch.zeros(capacity, self.nh, ATTN_SPLIT, self.hd,
-                                    dtype=torch.float32, device=_device)
-        self.part_ml = torch.zeros(capacity, self.nh, ATTN_SPLIT, 2,
-                                   dtype=torch.float32, device=_device)
+        self.part_acc = tt.zeros(capacity, self.nh, ATTN_SPLIT, self.hd,
+                                    dtype=tt.float32, device=_device)
+        self.part_ml = tt.zeros(capacity, self.nh, ATTN_SPLIT, 2,
+                                   dtype=tt.float32, device=_device)
         self._bind_single_views()
 
     def attach_pool(self, pool, idx: int) -> None:
@@ -265,7 +265,7 @@ class FullAttn:
         self.kscale = None
         self.vscale = None
 
-    def _pool_views(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _pool_views(self) -> tuple[tt.Tensor, tt.Tensor, tt.Tensor, tt.Tensor]:
         """本层在池里的切片，顺序与内核取用一致。
 
         Returns:
@@ -276,8 +276,8 @@ class FullAttn:
         return p.k[self.pidx], p.v[self.pidx], p.kscale[self.pidx], p.vscale[self.pidx]
 
     @staticmethod
-    def _quant(x: torch.Tensor, out_q: torch.Tensor,
-               out_s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _quant(x: tt.Tensor, out_q: tt.Tensor,
+               out_s: tt.Tensor) -> tuple[tt.Tensor, tt.Tensor]:
         """[nkv, hd] bf16 -> (int8, 逐头 scale)，一次融合 launch 写进调用方缓冲区。
 
         这套算术是 int8 KV 缓存的契约，不是调优选择：``1e-5`` 的下限和 ``127`` 的除数
@@ -300,8 +300,8 @@ class FullAttn:
         """
         return bops.kv_quant(x, out_q, out_s), out_s
 
-    def __call__(self, x: torch.Tensor, pos1, cos_tbl, sin_tbl, mask_idx,
-                 rope_delta=None, cos_g=None, sin_g=None) -> torch.Tensor:
+    def __call__(self, x: tt.Tensor, pos1, cos_tbl, sin_tbl, mask_idx,
+                 rope_delta=None, cos_g=None, sin_g=None) -> tt.Tensor:
         """针对一行的单 token 解码步。
 
         Args:
@@ -379,8 +379,8 @@ class FullAttn:
         return self.o_proj(out.reshape(-1))
 
     @staticmethod
-    def _quant_rows(x: torch.Tensor, out_q: torch.Tensor,
-                    out_s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _quant_rows(x: tt.Tensor, out_q: tt.Tensor,
+                    out_s: tt.Tensor) -> tuple[tt.Tensor, tt.Tensor]:
         """[B, nkv, hd] bf16 -> (int8, 逐 (行, 头) scale)，逐行等价于 ``_quant``。
 
         这里的行是批条目，所以 ``[nkv, hd]`` 那对轴变成 ``kv_quant`` 的扁平行：
@@ -403,7 +403,7 @@ class FullAttn:
         bops.kv_quant(x.reshape(B * x.shape[1], x.shape[2]), flat, scales)
         return out_q, out_s
 
-    def batch(self, x: torch.Tensor, positions: torch.Tensor, ctx) -> torch.Tensor:
+    def batch(self, x: tt.Tensor, positions: tt.Tensor, ctx) -> tt.Tensor:
         """``x`` [B, hidden] -> [B, hidden]：批处理投影，逐行注意力。
 
         这里三个阶段里有两个是批处理的：投影（所有行共用一次权重读取，见
@@ -480,7 +480,7 @@ class FullAttn:
         return batch_proj(self.o_proj, self.attn_out[:B].reshape(B, -1))
 
     @staticmethod
-    def _quant_seq(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _quant_seq(x: tt.Tensor) -> tuple[tt.Tensor, tt.Tensor]:
         """[C, nkv, hd] bf16 -> (int8, 逐 (token, 头) scale)。
 
         和解码、批处理路径不同，这一条会分配：``C`` 是预填充分块长度，逐层常驻缓冲区
@@ -498,12 +498,12 @@ class FullAttn:
         """
         C, nkv = x.shape[0], x.shape[1]
         rows = C * nkv
-        q = torch.empty(x.shape, dtype=torch.int8, device=x.device)
-        s = torch.empty(C, nkv, dtype=torch.float32, device=x.device)
+        q = tt.empty(x.shape, dtype=tt.int8, device=x.device)
+        s = tt.empty(C, nkv, dtype=tt.float32, device=x.device)
         bops.kv_quant(x.reshape(rows, x.shape[2]), q.view(rows, x.shape[2]), s.view(rows))
         return q, s
 
-    def prefill_project(self, x: torch.Tensor):
+    def prefill_project(self, x: tt.Tensor):
         """预填充的投影半边：``[C, hidden]`` -> 原始 ``(qg, k, v)``。
 
         拆出来是为了让组预填充对若干个序列拼接后的 prompt 只跑一次 GEMM，事后再
@@ -531,26 +531,26 @@ class FullAttn:
         """
         self._mq_width = int(width)
         n = capacity * int(width)
-        self.mq_out = torch.zeros(n, self.nh, self.hd, dtype=D, device=_device)
-        self.mq_part_acc = torch.zeros(n, self.nh, ATTN_SPLIT, self.hd,
-                                       dtype=torch.float32, device=_device)
-        self.mq_part_ml = torch.zeros(n, self.nh, ATTN_SPLIT, 2,
-                                      dtype=torch.float32, device=_device)
+        self.mq_out = tt.zeros(n, self.nh, self.hd, dtype=D, device=_device)
+        self.mq_part_acc = tt.zeros(n, self.nh, ATTN_SPLIT, self.hd,
+                                       dtype=tt.float32, device=_device)
+        self.mq_part_ml = tt.zeros(n, self.nh, ATTN_SPLIT, 2,
+                                      dtype=tt.float32, device=_device)
 
     def enable_verify_multi_q(self, width: int) -> None:
         self.verify_mq_width = int(width)
-        self.verify_mq_out = torch.zeros(width, self.nh, self.hd,
+        self.verify_mq_out = tt.zeros(width, self.nh, self.hd,
                                          dtype=D, device=_device)
-        self.verify_mq_part_acc = torch.zeros(width, self.nh, ATTN_SPLIT,
-                                              self.hd, dtype=torch.float32, device=_device)
-        self.verify_mq_part_ml = torch.zeros(width, self.nh, ATTN_SPLIT, 2,
-                                             dtype=torch.float32, device=_device)
+        self.verify_mq_part_acc = tt.zeros(width, self.nh, ATTN_SPLIT,
+                                              self.hd, dtype=tt.float32, device=_device)
+        self.verify_mq_part_ml = tt.zeros(width, self.nh, ATTN_SPLIT, 2,
+                                             dtype=tt.float32, device=_device)
 
-    def verify_batch_multi(self, qg: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                           positions: torch.Tensor, ctx, rows: int, row_start: int = 0,
-                           out_buffer: torch.Tensor | None = None,
-                           part_acc: torch.Tensor | None = None,
-                           part_ml: torch.Tensor | None = None) -> torch.Tensor:
+    def verify_batch_multi(self, qg: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                           positions: tt.Tensor, ctx, rows: int, row_start: int = 0,
+                           out_buffer: tt.Tensor | None = None,
+                           part_acc: tt.Tensor | None = None,
+                           part_ml: tt.Tensor | None = None) -> tt.Tensor:
         """整个一次前向校验只调一次的多查询注意力。
 
         ``qg``/``k``/``v`` 是对 ``rows*c`` 个 token 的层投影（行主序），``positions``
@@ -603,7 +603,7 @@ class FullAttn:
         self.pool.write_rows(self.pidx, slots, kq, ks, vq, vs)
 
         kp, vp, kps, vps = self._pool_views()
-        lens = positions[:, 0].to(torch.int32).contiguous()
+        lens = positions[:, 0].to(tt.int32).contiguous()
         if out_buffer is None:
             out_buffer = self.mq_out
         if part_acc is None:
@@ -619,8 +619,8 @@ class FullAttn:
                                 part_acc[:n], part_ml[:n], head_major=self.pool.head_major)
         return out.reshape(n, self.nh * self.hd)
 
-    def verify_batch_step(self, qg: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                          positions: torch.Tensor, ctx) -> torch.Tensor:
+    def verify_batch_step(self, qg: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                          positions: tt.Tensor, ctx) -> tt.Tensor:
         """从已投影好的 q/k/v 出发，为 ``B`` 行处理一个校验 token。
 
         注意力和解码步相同（融合的分页内核，数字因此与贪心解码一致），整个 bucket
@@ -658,16 +658,16 @@ class FullAttn:
         self.pool.write_rows(self.pidx, slots, qk, sk, qv, sv)
         # ``attn_paged_batch`` 要的是长度而不是末下标，所以 +1 把 token 位置变成计数。
         # 就地做，因为这是捕获路径。
-        lens = positions.to(torch.int32).add_(1)
+        lens = positions.to(tt.int32).add_(1)
         bops.attn_paged_batch(q, gate, kp, vp, kps, vps,
                               self.pool.pos2slot[:b], lens,
                               self.attn_out[:b], self.max_seq, self.rep, self.scale,
                               self.part_acc[:b], self.part_ml[:b], head_major=self.pool.head_major)
         return self.o_proj.prefill(self.attn_out[:b].reshape(b, -1))
 
-    def prefill_attend(self, qg: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-                       positions: torch.Tensor, ctx, tiles: list | None = None,
-                       row: int | None = None, rope=None) -> torch.Tensor:
+    def prefill_attend(self, qg: tt.Tensor, k: tt.Tensor, v: tt.Tensor,
+                       positions: tt.Tensor, ctx, tiles: list | None = None,
+                       row: int | None = None, rope=None) -> tt.Tensor:
         """预填充的注意力半边：原始 ``(qg, k, v)`` -> 加门后的 ``[C, nh*hd]``。
 
         把 C 个 token 写进 ``row`` 的 KV 槽位，并在该行自己的窗口上做注意力。
@@ -754,7 +754,7 @@ class FullAttn:
         if tiles is None:
             tiles = [(0, C, p0, p1)]
         KB = PREFILL_ATTN_KB
-        out = torch.empty(C, self.nh, self.hd, dtype=D, device=_device)
+        out = tt.empty(C, self.nh, self.hd, dtype=D, device=_device)
         for q0, q1, _p0, kend in tiles:
             nq = q1 - q0
             qe = q[q0:q1].reshape(nq, self.nkv, self.rep, self.hd).permute(1, 2, 0, 3)
@@ -766,7 +766,7 @@ class FullAttn:
             for k0 in range(0, kend, KB):
                 k1 = min(k0 + KB, kend)
                 kb16 = kk[:, k0:k1].to(WF)
-                scores = torch.einsum("ghcd,gsd->ghcs", qf, kb16).float()
+                scores = tt.einsum("ghcd,gsd->ghcs", qf, kb16).float()
                 # 用一次融合缩放代替两次乘法，并就地施加因果掩码：score 块是层里最大的
                 # 张量，多遍历它一遍都值得避免。`tiles` 带的是绝对位置，掩码和缓存
                 # 切片因此直接对齐。
@@ -781,7 +781,7 @@ class FullAttn:
                     p = (scores - m).exp()
                     l = p.sum(-1, keepdim=True)
                 else:
-                    mnew = torch.maximum(m, bmax)
+                    mnew = tt.maximum(m, bmax)
                     alpha = (m - mnew).exp()
                     p = (scores - mnew).exp()
                     l = l * alpha + p.sum(-1, keepdim=True)
@@ -790,7 +790,7 @@ class FullAttn:
                 # 把逐 token 的 V scale 折进权重（不分块的版本也这么做），einsum 就在
                 # 原始 int8 加宽后的 V 上跑。
                 pw = (p * vvp[:, None, None, k0:k1]).to(WF)
-                pv = torch.einsum("ghcs,gsd->ghcd", pw, vv[:, k0:k1].to(WF))
+                pv = tt.einsum("ghcs,gsd->ghcd", pw, vv[:, k0:k1].to(WF))
                 acc = pv if acc is None else acc + pv
             # acc/l 是 (nkv, rep, nq, hd) 下归一化后的切块输出；permute 在加门之前把
             # 它恢复成 (nq, nh, hd)。
@@ -798,9 +798,9 @@ class FullAttn:
         out = out * gate.sigmoid()
         return out.reshape(C, -1)
 
-    def prefill(self, x: torch.Tensor, positions: torch.Tensor, ctx,
+    def prefill(self, x: tt.Tensor, positions: tt.Tensor, ctx,
                 tiles: list | None = None, row: int | None = None,
-                rope=None) -> torch.Tensor:
+                rope=None) -> tt.Tensor:
         """``x`` [C, hidden] -> [C, hidden]；把 C 个 token 写进 KV 缓存。
 
         给了 ``tiles``（来自 ``Qwen35.prefill`` 的 ``(q0, q1, kend)`` 三元组）时，
@@ -828,8 +828,8 @@ class FullAttn:
                                   self.prefill_row if row is None else row, rope)
         return self.o_proj.prefill(out)
 
-    def verify(self, x: torch.Tensor, positions, cos_tbl, sin_tbl, mask_idx,
-               rope_delta=None) -> torch.Tensor:
+    def verify(self, x: tt.Tensor, positions, cos_tbl, sin_tbl, mask_idx,
+               rope_delta=None) -> tt.Tensor:
         """``x`` [C, hidden] -> [C, hidden]，处理 ``positions`` 处的 C 个草稿 token。
 
         投影是批处理的；之后每个 token 都走与解码步相同的融合注意力，写自己的 KV
@@ -870,7 +870,7 @@ class FullAttn:
         k = self.k_norm(k.reshape(C, self.nkv, self.hd))
         v = v.reshape(C, self.nkv, self.hd)
         rope_pos = positions if rope_delta is None else positions + rope_delta.reshape(())
-        out = torch.empty(C, self.nh, self.hd, dtype=D, device=_device)
+        out = tt.empty(C, self.nh, self.hd, dtype=D, device=_device)
         kp, vp, kps, vps = self._pool_views() if self.pool is not None else (None,) * 4
         for i in range(C):
             qi, ki, vi = q[i], k[i], v[i]

@@ -29,14 +29,14 @@ Constraints:
 
 from __future__ import annotations
 
-import torch
-from torch import nn
+from backends import framework as tt
+nn = tt.nn
 
 from backends import caps as _caps
 from backends import ops as bops
 
 
-def _silu(x: torch.Tensor) -> torch.Tensor:
+def _silu(x: tt.Tensor) -> tt.Tensor:
     """SiLU：``x * sigmoid(x)``。
 
     手写而不查激活表，好让门控归一化不引入除 ``torch`` 之外的依赖。
@@ -47,11 +47,11 @@ def _silu(x: torch.Tensor) -> torch.Tensor:
     Returns:
         与 ``x`` 同形状。
     """
-    return x * torch.sigmoid(x)
+    return x * tt.sigmoid(x)
 
 
 #: 门控归一化允许的激活。参考实现的配置校验也只放行这两个。
-_GATE_ACTIVATIONS = {"silu": _silu, "sigmoid": torch.sigmoid}
+_GATE_ACTIVATIONS = {"silu": _silu, "sigmoid": tt.sigmoid}
 
 
 def _has_native(name: str) -> bool:
@@ -93,7 +93,7 @@ class RMSNorm(nn.Module):
         """
         super().__init__()
         self.eps = eps
-        self.weight = nn.Parameter(torch.zeros(dim))
+        self.weight = nn.Parameter(tt.zeros(dim))
         self.group_size = group_size
         # 折好的 ``1 + w`` 与它对应的权重版本号。``bops.rms_norm`` 的契约是「增益
         # 已经带着 checkpoint 的偏移」，所以偏移必须在什么时候折一次，而不是每次
@@ -114,7 +114,7 @@ class RMSNorm(nn.Module):
             raise ValueError(
                 f"hidden_size ({dim}) must be divisible by group_size ({group_size}).")
 
-    def _folded_gain(self) -> torch.Tensor:
+    def _folded_gain(self) -> tt.Tensor:
         """返回缓存里的 ``1 + w`` 增益，权重变了就重折。
 
         缓存靠 ``weight._version`` 失效，不靠调用方记得来通知。主路径在加载时用
@@ -128,12 +128,12 @@ class RMSNorm(nn.Module):
         """
         version = self.weight._version
         if self._gain is None or self._gain_version != version:
-            with torch.no_grad():
+            with tt.no_grad():
                 self._gain = (1.0 + self.weight.float()).to(self.weight.dtype)
             self._gain_version = version
         return self._gain
 
-    def _gain_for(self, dtype: torch.dtype) -> torch.Tensor:
+    def _gain_for(self, dtype: tt.dtype) -> tt.Tensor:
         """按激活 dtype 取 ``1 + w``，与 :meth:`_folded_gain` 同源、多一层 dtype 缓存。
 
         分组路径要把 gain 单独乘到归一化结果上，那一乘必须与激活同 dtype，否则
@@ -146,7 +146,7 @@ class RMSNorm(nn.Module):
         self._gain_typed = (dtype, gain)
         return gain
 
-    def _unit_gain(self, dtype: torch.dtype) -> torch.Tensor:
+    def _unit_gain(self, dtype: tt.dtype) -> tt.Tensor:
         """缓存一份 ``group_size`` 长、全 1 的增益，喂给内核用。
 
         分组路径不能把真实增益交给内核（内核只收一个 ``[N]`` 增益，而各组增益不同），
@@ -155,11 +155,11 @@ class RMSNorm(nn.Module):
         cached = self._unit
         if cached is not None and cached[0] == dtype:
             return cached[1]
-        unit = torch.ones(self.group_size, dtype=dtype, device=self.weight.device)
+        unit = tt.ones(self.group_size, dtype=dtype, device=self.weight.device)
         self._unit = (dtype, unit)
         return unit
 
-    def _grouped_native(self, x: torch.Tensor) -> torch.Tensor:
+    def _grouped_native(self, x: tt.Tensor) -> tt.Tensor:
         """分组 RMSNorm 走融合核：按组压成二维再调，增益单独乘一趟。
 
         ``[B, S, hc*g]`` 按 ``g`` 切开就是 ``hc`` 段互不重叠的行，``reshape(-1, g)``
@@ -181,7 +181,7 @@ class RMSNorm(nn.Module):
         normed = bops.rms_norm(rows, self._unit_gain(x.dtype), 0, self.eps)
         return normed.view(*lead, -1) * self._gain_for(x.dtype)
 
-    def _norm(self, x: torch.Tensor) -> torch.Tensor:
+    def _norm(self, x: tt.Tensor) -> tt.Tensor:
         """在 fp32 上算 RMS 归一化，不含权重。
 
         Args:
@@ -192,10 +192,10 @@ class RMSNorm(nn.Module):
         """
         if self.group_size is not None:
             x = x.reshape(*x.shape[:-1], -1, self.group_size)
-        out = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        out = x * tt.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
         return out.flatten(-2) if self.group_size is not None else out
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: tt.Tensor) -> tt.Tensor:
         """归一化并把零中心权重折进去。
 
         不分组的形状优先走后端融合核：这一路在 48 层里每层被调用若干次
@@ -256,11 +256,11 @@ class RMSNormGated(nn.Module):
             raise ValueError(
                 f"Unsupported Qwen4-Exp output gate activation: {activation!r}, "
                 f"expected one of {sorted(_GATE_ACTIVATIONS)}.")
-        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.weight = nn.Parameter(tt.ones(hidden_size))
         self.variance_epsilon = eps
         self.activation = activation
 
-    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: tt.Tensor, gate: tt.Tensor) -> tt.Tensor:
         """归一化 ``hidden_states`` 并用 ``gate`` 门控。
 
         三处顺序不能动：归一化在门**之前**；权重不偏移（直接乘）；门的激活在
@@ -296,11 +296,11 @@ class RMSNormGated(nn.Module):
                                    self.variance_epsilon)
             return normed * _GATE_ACTIVATIONS[self.activation](gate)
         input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.to(torch.float32)
+        hidden_states = hidden_states.to(tt.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        hidden_states = hidden_states * tt.rsqrt(variance + self.variance_epsilon)
         hidden_states = self.weight * hidden_states.to(input_dtype)
-        hidden_states = hidden_states * _GATE_ACTIVATIONS[self.activation](gate.to(torch.float32))
+        hidden_states = hidden_states * _GATE_ACTIVATIONS[self.activation](gate.to(tt.float32))
         return hidden_states.to(input_dtype)
 
     def extra_repr(self) -> str:
@@ -313,8 +313,8 @@ class RMSNormGated(nn.Module):
                 f"activation={self.activation}")
 
 
-def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6,
-             group_size: int | None = None) -> torch.Tensor:
+def rms_norm(x: tt.Tensor, weight: tt.Tensor, eps: float = 1e-6,
+             group_size: int | None = None) -> tt.Tensor:
     """无状态的零中心 RMSNorm，供只需要一次前向的路径使用。
 
     这是模块级的普通函数而不是类的方法：它没有地方缓存折好的增益，所以每次调用都
@@ -341,7 +341,7 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6,
     xf = x.float()
     if group_size is not None:
         xf = xf.reshape(*xf.shape[:-1], -1, group_size)
-    out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    out = xf * tt.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
     if group_size is not None:
         out = out.flatten(-2)
     return (out * (1.0 + weight.float())).type_as(x)

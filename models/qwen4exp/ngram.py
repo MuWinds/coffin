@@ -30,9 +30,9 @@ import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-import torch
-import torch.nn.functional as F
-from torch import nn
+from backends import framework as tt
+F = tt.F
+nn = tt.nn
 
 from models.qwen4exp.config import TextConfig
 from models.qwen4exp.norm import RMSNorm
@@ -73,7 +73,7 @@ def splitmix64(value: int) -> int:
 
 
 def layer_multipliers(unigram_vocab_size: int, ngram_size: int, ple_layer_index: int,
-                      seed: int = _SEED) -> torch.Tensor:
+                      seed: int = _SEED) -> tt.Tensor:
     """按层推导 n-gram 哈希用的 ``ngram_size`` 个奇数乘子。
 
     上界取 ``max_long // vocab_size`` 是为了保证 ``token_id * multiplier < 2^63``：
@@ -103,7 +103,7 @@ def layer_multipliers(unigram_vocab_size: int, ngram_size: int, ple_layer_index:
     for index in range(ngram_size):
         value = (base_seed + _SPLITMIX_GAMMA * (index + 1)) & _MASK64
         values.append(2 * (splitmix64(value) % half_bound) + 1)
-    return torch.tensor(values, dtype=torch.long)
+    return tt.tensor(values, dtype=tt.long)
 
 
 def is_prime(value: int) -> bool:
@@ -170,7 +170,7 @@ class HostNGramTable:
         dtype: 表的 dtype；中转缓冲跟着它走，混了会等到 H2D 才报错。
     """
 
-    def __init__(self, weight: torch.Tensor, device: torch.device | str,
+    def __init__(self, weight: tt.Tensor, device: tt.device | str,
                  pin_memory: bool = True) -> None:
         """接管一张已经在 host 上的表。
 
@@ -196,7 +196,7 @@ class HostNGramTable:
         self.dtype = weight.dtype
         self._init_host_state(int(weight.shape[1]), device, pin_memory)
 
-    def _init_host_state(self, head_dim: int, device: torch.device | str,
+    def _init_host_state(self, head_dim: int, device: tt.device | str,
                          pin_memory: bool) -> None:
         """记录几何并清空中转缓冲。
 
@@ -209,22 +209,22 @@ class HostNGramTable:
             pin_memory: 是否用锁页中转；CPU 目标上无论如何都不锁页。
         """
         self.head_dim = head_dim
-        self.device = torch.device(device)
+        self.device = tt.device(device)
         self._pin = pin_memory and self.device.type != "cpu"
-        self._stage: torch.Tensor | None = None
-        self._pending: torch.Tensor | None = None
-        self._pending_shape: torch.Size | None = None
+        self._stage: tt.Tensor | None = None
+        self._pending: tt.Tensor | None = None
+        self._pending_shape: tt.Size | None = None
 
-    def _fill_rows(self, flat: torch.Tensor, out: torch.Tensor) -> None:
+    def _fill_rows(self, flat: tt.Tensor, out: tt.Tensor) -> None:
         """把 ``flat`` 里的行**按顺序**写进 host 侧的连续缓冲。
 
         Args:
             flat: ``[N]`` 的 int64 行号，已经过 :meth:`_check_ids` 的上下界检查。
             out: ``[N, head_dim]`` 的 host 缓冲，连续、dtype 与表一致。
         """
-        torch.index_select(self.weight, 0, flat, out=out)
+        tt.index_select(self.weight, 0, flat, out=out)
 
-    def _check_ids(self, ids: torch.Tensor) -> torch.Tensor:
+    def _check_ids(self, ids: tt.Tensor) -> tt.Tensor:
         """把下标规整成 ``[N]`` 的 int64，并检查上下界。
 
         Args:
@@ -238,7 +238,7 @@ class HostNGramTable:
                 但它报的是「index out of bounds」，而真正的原因通常是头偏移没加，
                 所以这里把两端的边界都写进消息。
         """
-        flat = ids.reshape(-1).to(torch.long)
+        flat = ids.reshape(-1).to(tt.long)
         if flat.numel():
             low = int(flat.min())
             high = int(flat.max())
@@ -248,7 +248,7 @@ class HostNGramTable:
                     "请检查 ngram_heads_offsets 是否已经加到下标上。")
         return flat
 
-    def gather(self, ids: torch.Tensor) -> torch.Tensor:
+    def gather(self, ids: tt.Tensor) -> tt.Tensor:
         """按 ``ids`` 取行，返回 device 上的结果。
 
         Args:
@@ -262,11 +262,11 @@ class HostNGramTable:
             ValueError: 下标越界。
         """
         flat = self._check_ids(ids)
-        rows = torch.empty((flat.numel(), self.head_dim), dtype=self.dtype)
+        rows = tt.empty((flat.numel(), self.head_dim), dtype=self.dtype)
         self._fill_rows(flat, rows)
         return rows.to(self.device).reshape(*ids.shape[:-1], -1)
 
-    def prefetch(self, ids: torch.Tensor) -> None:
+    def prefetch(self, ids: tt.Tensor) -> None:
         """把 ``ids`` 对应的行异步拷到 device，结果由 :meth:`wait` 取。
 
         两阶段之所以成立：``ids`` 只依赖 token 历史、不依赖隐藏状态，所以可以在
@@ -294,14 +294,14 @@ class HostNGramTable:
         if rows > cap:
             cap = rows
         if self._stage is None or self._stage.shape[0] != cap:
-            self._stage = torch.empty((cap, self.head_dim), dtype=self.dtype,
+            self._stage = tt.empty((cap, self.head_dim), dtype=self.dtype,
                                       pin_memory=self._pin)
         stage = self._stage[:rows]
         self._fill_rows(flat, stage)
         self._pending = stage.to(self.device, non_blocking=True)
         self._pending_shape = ids.shape
 
-    def wait(self) -> torch.Tensor:
+    def wait(self) -> tt.Tensor:
         """取回 :meth:`prefetch` 拷过来的行。
 
         Returns:
@@ -326,7 +326,7 @@ class HostNGramTable:
         """
         return self._pending is not None
 
-    def take(self, ids: torch.Tensor) -> torch.Tensor:
+    def take(self, ids: tt.Tensor) -> tt.Tensor:
         """取回在飞的 prefetch 结果；没有在飞时退回同步 :meth:`gather`。
 
         这是 PLE 层消费流水的地方：``TextModel.forward`` 开头已经按**同一组**
@@ -380,7 +380,7 @@ class ShardedHostNGramTable(HostNGramTable):
         mapped: 持有这些视图背后文件句柄的对象，:meth:`close` 会一起释放。
     """
 
-    def __init__(self, shards: Sequence[torch.Tensor], device: torch.device | str,
+    def __init__(self, shards: Sequence[tt.Tensor], device: tt.device | str,
                  pin_memory: bool = True, mapped: MappedShards | None = None) -> None:
         """接管一组分片视图。
 
@@ -421,7 +421,7 @@ class ShardedHostNGramTable(HostNGramTable):
         self.mapped = mapped
         self._init_host_state(width, device, pin_memory)
 
-    def _fill_rows(self, flat: torch.Tensor, out: torch.Tensor) -> None:
+    def _fill_rows(self, flat: tt.Tensor, out: tt.Tensor) -> None:
         """按分片分组取行，再按 ``flat`` 的原顺序写回 ``out``。
 
         分组而不是逐行查：prefill 一个 chunk 几万行，逐行等于几万次小拷贝；分组之后
@@ -445,20 +445,20 @@ class ShardedHostNGramTable(HostNGramTable):
         # 不搬的后果是 ``index_select`` 报 "found at least two devices"。
         if flat.device.type != "cpu":
             flat = flat.to("cpu")
-        shard_of = torch.div(flat, self.rows_per_shard, rounding_mode="floor")
-        order = torch.argsort(shard_of, stable=True)
+        shard_of = tt.div(flat, self.rows_per_shard, rounding_mode="floor")
+        order = tt.argsort(shard_of, stable=True)
         # 排序之后片内行号也已经是「按片分组」的顺序，可以直接切片，不必每组再索引一次。
         local = (flat - shard_of * self.rows_per_shard)[order]
-        bounds = torch.cumsum(torch.bincount(shard_of, minlength=self.num_shards),
+        bounds = tt.cumsum(tt.bincount(shard_of, minlength=self.num_shards),
                               0).tolist()
         # 先写进「按分片排好」的缓冲，再用一次 index_copy_ 摆回原顺序：直接在
         # ``out[positions]`` 上做 out= 是不行的，那是一次高级索引，写进去的是副本。
-        ordered = torch.empty_like(out)
+        ordered = tt.empty_like(out)
         start = 0
         for shard_index, stop in enumerate(bounds):
             if stop == start:
                 continue
-            torch.index_select(self.shards[shard_index], 0, local[start:stop],
+            tt.index_select(self.shards[shard_index], 0, local[start:stop],
                                out=ordered[start:stop])
             start = stop
         out.index_copy_(0, order, ordered)
@@ -470,7 +470,7 @@ class ShardedHostNGramTable(HostNGramTable):
             self.mapped = None
 
 
-def prefetch_ple_tables(layers: Sequence[nn.Module], ple_input_ids: torch.Tensor | None,
+def prefetch_ple_tables(layers: Sequence[nn.Module], ple_input_ids: tt.Tensor | None,
                         states: object, tables: dict | None) -> int:
     """在前向开头为 PLE 层发出 n-gram 行的 H2D，供层内 :meth:`HostNGramTable.take` 取。
 
@@ -601,9 +601,9 @@ class NGramEmbedding(nn.Module):
                              layer_multipliers(self.unigram_vocab_size, self.ngram_size,
                                                self.ple_layer_index, self.seed))
         self.register_buffer("ngram_heads_vocab_sizes",
-                             torch.tensor(head_vocab_sizes, dtype=torch.long))
+                             tt.tensor(head_vocab_sizes, dtype=tt.long))
         self.register_buffer("ngram_heads_offsets",
-                             torch.tensor(head_offsets, dtype=torch.long))
+                             tt.tensor(head_offsets, dtype=tt.long))
         self.padded_vocab_size = padded_vocab_size
         # 流式模式只留几何：95 GiB 的表由调用方按分片喂进 forward。
         self.ngram_embedding = (None if stream
@@ -619,13 +619,13 @@ class NGramEmbedding(nn.Module):
         self.layer_multipliers.copy_(
             layer_multipliers(self.unigram_vocab_size, self.ngram_size,
                               self.ple_layer_index, self.seed))
-        self.ngram_heads_vocab_sizes.copy_(torch.tensor(
-            [self._head_size(head) for head in range(self.ngram_heads)], dtype=torch.long))
+        self.ngram_heads_vocab_sizes.copy_(tt.tensor(
+            [self._head_size(head) for head in range(self.ngram_heads)], dtype=tt.long))
         offsets, total = [], 0
         for size in self.ngram_heads_vocab_sizes.tolist():
             offsets.append(total)
             total += size
-        self.ngram_heads_offsets.copy_(torch.tensor(offsets, dtype=torch.long))
+        self.ngram_heads_offsets.copy_(tt.tensor(offsets, dtype=tt.long))
 
     def _head_size(self, head_idx: int) -> int:
         """第 ``head_idx`` 个头的词表大小（全局编号带上层偏移）。
@@ -640,7 +640,7 @@ class NGramEmbedding(nn.Module):
         global_head_idx = self.ple_layer_index * self.ngram_heads + head_idx
         return find_nth_prime_after(self.ngram_vocab_size_base - 1, global_head_idx + 1)
 
-    def shift_right_ignore_eos(self, token_ids: torch.Tensor, shift: int) -> torch.Tensor:
+    def shift_right_ignore_eos(self, token_ids: tt.Tensor, shift: int) -> tt.Tensor:
         """右移 ``shift`` 位，但**不跨 eos 边界**。
 
         语义是"在本段内往回够得到 ``shift`` 步才取那个 token，否则填 eos"。
@@ -657,11 +657,11 @@ class NGramEmbedding(nn.Module):
         if shift == 0:
             return token_ids
         batch_size, seq_len = token_ids.shape
-        positions = torch.arange(seq_len, device=token_ids.device, dtype=torch.long)
-        eos_positions = torch.where(token_ids == self.eos_token_id, positions, -1)
+        positions = tt.arange(seq_len, device=token_ids.device, dtype=tt.long)
+        eos_positions = tt.where(token_ids == self.eos_token_id, positions, -1)
         # 到当前位置（含）为止最近一个 eos 的绝对下标；没有就是 -1。
-        previous_eos_inclusive = torch.cummax(eos_positions, dim=1).values
-        previous_eos = torch.cat(
+        previous_eos_inclusive = tt.cummax(eos_positions, dim=1).values
+        previous_eos = tt.cat(
             [eos_positions.new_full((batch_size, 1), -1), previous_eos_inclusive[:, :-1]], dim=1)
         segment_start = previous_eos + 1
         position_in_segment = positions.unsqueeze(0) - segment_start
@@ -669,10 +669,10 @@ class NGramEmbedding(nn.Module):
         gather_positions = source_positions.clamp_min(0).unsqueeze(0).expand(batch_size, -1)
         shifted = token_ids.gather(dim=1, index=gather_positions)
         valid = (position_in_segment >= shift) & (source_positions.unsqueeze(0) >= 0)
-        return torch.where(valid, shifted, token_ids.new_full((), self.eos_token_id))
+        return tt.where(valid, shifted, token_ids.new_full((), self.eos_token_id))
 
-    def ngram_ids(self, input_ids: torch.Tensor,
-                  previous_context: torch.Tensor | None = None) -> torch.Tensor:
+    def ngram_ids(self, input_ids: tt.Tensor,
+                  previous_context: tt.Tensor | None = None) -> tt.Tensor:
         """算出每个 token 的 ``ngram_heads`` 个表行下标。
 
         2-gram（前 8 头）用 ``t0*m0 XOR t1*m1``，3-gram（后 8 头）多异或一项。
@@ -698,7 +698,7 @@ class NGramEmbedding(nn.Module):
                 f"n-gram context must be {self.context_len} token ids, got "
                 f"{previous_context.shape[-1]}.")
 
-        token_history = torch.cat([previous_context, input_ids], dim=-1)
+        token_history = tt.cat([previous_context, input_ids], dim=-1)
         shifted = [self.shift_right_ignore_eos(token_history, shift)
                    for shift in range(self.ngram_size)]
 
@@ -709,16 +709,16 @@ class NGramEmbedding(nn.Module):
             end = start + self.heads_per_ngram
             mixed_ids = shifted[0] * multipliers[0]
             for position in range(1, ngram):
-                mixed_ids = torch.bitwise_xor(mixed_ids, shifted[position] * multipliers[position])
+                mixed_ids = tt.bitwise_xor(mixed_ids, shifted[position] * multipliers[position])
             head_sizes = self.ngram_heads_vocab_sizes[start:end]
             head_offsets = self.ngram_heads_offsets[start:end]
-            ids = torch.remainder(mixed_ids.unsqueeze(-1), head_sizes.view(1, 1, -1))
+            ids = tt.remainder(mixed_ids.unsqueeze(-1), head_sizes.view(1, 1, -1))
             blocks.append(ids + head_offsets.view(1, 1, -1))
         # 历史比当前 chunk 长，只保留最后 S 列（它们才对应当前 token）。
-        return torch.cat(blocks, dim=-1)[:, -input_ids.shape[1]:]
+        return tt.cat(blocks, dim=-1)[:, -input_ids.shape[1]:]
 
-    def forward(self, input_ids: torch.Tensor, previous_context: torch.Tensor | None = None,
-                table: torch.Tensor | HostNGramTable | None = None) -> torch.Tensor:
+    def forward(self, input_ids: tt.Tensor, previous_context: tt.Tensor | None = None,
+                table: tt.Tensor | HostNGramTable | None = None) -> tt.Tensor:
         """查表并把所有头拼回 ``embedding_dim`` 宽。
 
         Args:
@@ -805,8 +805,8 @@ class PLELayer(nn.Module):
         self.conv1d = nn.Conv1d(hc_hidden_size, hc_hidden_size, kernel_size=conv_kernel_size,
                                 groups=hc_hidden_size, dilation=conv_dilation, bias=False)
 
-    def short_conv(self, hidden_states: torch.Tensor,
-                   history: torch.Tensor | None = None) -> torch.Tensor:
+    def short_conv(self, hidden_states: tt.Tensor,
+                   history: tt.Tensor | None = None) -> tt.Tensor:
         """dilation 卷积加 silu，输入输出都是 ``[B, S, hc_hidden_size]``。
 
         Args:
@@ -822,8 +822,8 @@ class PLELayer(nn.Module):
                                     activation="silu")
         return out.transpose(1, 2)
 
-    def update_context(self, input_ids: torch.Tensor,
-                       previous_context: torch.Tensor | None) -> torch.Tensor:
+    def update_context(self, input_ids: tt.Tensor,
+                       previous_context: tt.Tensor | None) -> tt.Tensor:
         """把 n-gram 上下文更新成本次 chunk 的最后 ``context_len`` 个 token id。
 
         初值必须是 **eos 而不是 0**：填 0 会让 0 号 token 参与哈希，序列开头那几个
@@ -842,16 +842,16 @@ class PLELayer(nn.Module):
         if previous_context is None:
             previous_context = input_ids.new_full(
                 (input_ids.shape[0], context_len), self.ple_embedding.eos_token_id)
-        history = torch.cat([previous_context, input_ids.long()], dim=-1)
+        history = tt.cat([previous_context, input_ids.long()], dim=-1)
         # 首次前向且序列比窗口短时，左填 eos 而不是 0。
         if history.shape[-1] < context_len:
             pad = context_len - history.shape[-1]
-            history = torch.nn.functional.pad(
+            history = tt.nn.functional.pad(
                 history, (pad, 0), value=self.ple_embedding.eos_token_id)
         return history[:, -context_len:].contiguous()
 
-    def update_conv_state(self, gated_value_normed: torch.Tensor,
-                          history: torch.Tensor | None) -> torch.Tensor:
+    def update_conv_state(self, gated_value_normed: tt.Tensor,
+                          history: tt.Tensor | None) -> tt.Tensor:
         """把短卷积窗口更新成「进卷积之前」的最后 ``short_conv_state_len`` 列。
 
         PLE 的卷积状态存的是 ``norm_conv(gated_value)`` 的输出，**进卷积之前**；
@@ -873,16 +873,16 @@ class PLELayer(nn.Module):
             return channels.new_zeros(channels.shape[0], channels.shape[1], 0)
         if history is None:
             history = channels.new_zeros(channels.shape[0], channels.shape[1], state_len)
-        combined = torch.cat([history, channels], dim=-1)
+        combined = tt.cat([history, channels], dim=-1)
         return combined[..., -state_len:].contiguous()
 
-    def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor,
-                previous_context: torch.Tensor | None = None,
-                history: torch.Tensor | None = None,
-                conv_mask: torch.Tensor | None = None,
-                table: torch.Tensor | None = None,
+    def forward(self, hidden_states: tt.Tensor, input_ids: tt.Tensor,
+                previous_context: tt.Tensor | None = None,
+                history: tt.Tensor | None = None,
+                conv_mask: tt.Tensor | None = None,
+                table: tt.Tensor | None = None,
                 return_state: bool = False
-                ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                ) -> tt.Tensor | tuple[tt.Tensor, tt.Tensor, tt.Tensor]:
         """把 PLE 增量加到 4 路残差流上。
 
         Args:
@@ -920,7 +920,7 @@ class PLELayer(nn.Module):
         gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
         # value 是单路 2560，unsqueeze 后广播到 4 路：4 路共用同一个 value，
         # 只是每路有自己的 sigmoid 门。
-        gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
+        gated_value = tt.sigmoid(gate) * value.unsqueeze(-2)
         gated_value_normed = self.norm_conv(gated_value.flatten(-2))
         gated_value = gated_value.flatten(-2)
         if conv_mask is not None:

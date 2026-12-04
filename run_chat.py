@@ -30,17 +30,11 @@ import sys
 import time
 from pathlib import Path
 
-# 「torch 不在场」必须发生在**任何一条 import 之前**：``engine_api`` 与模型层都会
-# ``import torch``，而 :func:`cxrt.install.install` 只在真 torch 尚未入册时才肯装壳
-# （否则它会拒绝，见那边的文档）。所以这一步放在最前面，由 ``COFFIN_NO_TORCH=1``
-# 显式打开——它是进程级的别名，不是本脚本的开关，装完同一个进程里所有 ``import torch``
-# 都拿到我们自己的实现。
-if os.environ.get("COFFIN_NO_TORCH", "0") == "1":                # pragma: no cover
-    import cxrt.install as _no_torch
-
-    _no_torch.install()
-
-import torch
+# 「用哪套张量」由 :mod:`backends.framework` 在 import 时定一次：``COFFIN_NO_TORCH=1``
+# 时它绑 :mod:`cxrt.tt`，否则绑厂商 torch。链路文件不再各自 ``import torch``，所以
+# 这里也不需要在任何 import 之前装壳——壳那条路（``cxrt.install``）现在只留给
+# 「手里还有老代码 import torch」的场景。
+from backends import framework as tt
 from tokenizers import Tokenizer
 
 from engine_api import Model, create_model, describe
@@ -79,7 +73,7 @@ def build_prompt(tok: Tokenizer, args) -> list[int]:
     return ids
 
 
-@torch.inference_mode()
+@tt.inference_mode()
 def generate(model: Model, tok: Tokenizer, prompt: list[int], n: int, eos: int,
              graph: bool = True) -> tuple[list[int], float, float]:
     """预填充 ``prompt``，然后贪心解码最多 ``n`` 个 token。
@@ -163,7 +157,7 @@ def main() -> None:
             raise SystemExit("COFFIN_NO_TORCH=1: sys.modules['torch'] is not the cxrt shim "
                              f"({sys.modules.get('torch')!r}); a real torch got imported "
                              "before the shim was installed")
-        print(f"torch-free: torch -> {torch.__file__} (Tensor = {torch.Tensor})", flush=True)
+        print(f"torch-free: torch -> {tt.__file__} (Tensor = {tt.Tensor})", flush=True)
 
     tok = Tokenizer.from_file(str(Path(args.model) / "tokenizer.json"))
 

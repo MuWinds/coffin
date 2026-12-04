@@ -21,7 +21,7 @@ import json
 import os
 import time
 
-import torch
+from backends import framework as tt
 
 #: 是否启用。关掉时 :class:`span` 的进出只剩一次属性读取，热路径几乎零成本。
 ON = os.environ.get("COFFIN_STAGE_TIMING") == "1"
@@ -74,13 +74,13 @@ class span:
 
     def __enter__(self) -> "span":
         if ON:
-            torch.cuda.synchronize()
+            tt.cuda.synchronize()
             self.t0 = time.perf_counter()
         return self
 
     def __exit__(self, *exc) -> bool:
         if ON:
-            torch.cuda.synchronize()
+            tt.cuda.synchronize()
             _acc[self.name] = _acc.get(self.name, 0.0) + (time.perf_counter() - self.t0) * 1e3
             _cnt[self.name] = _cnt.get(self.name, 0) + 1
         return False

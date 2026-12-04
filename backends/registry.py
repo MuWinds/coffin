@@ -64,6 +64,22 @@ _BUILTIN_MODULE = {
 #: 决定。
 _BUILTIN_PRIORITY = {"hip": 0, "corex": 0, "reference": 1000}
 
+#: 自身**硬 import torch** 的后端。在去 torch 的进程里它们不是「探测失败」，而是
+#: 压根不能进场：import 它们就等于把真 torch 拉进一个必须没有 torch 的进程。所以
+#: 先看模式，再决定要不要 import。
+_TORCH_ONLY: frozenset[str] = frozenset({"hip"})
+
+
+def _torch_allowed() -> bool:
+    """本进程是否允许使用真 torch。
+
+    Returns:
+        允许为 ``True``。判断口径与 :mod:`backends.framework` 完全同一条：那边说
+        「本进程的张量族是 :mod:`cxrt.tt`」，那边就不许有 torch 入场。
+    """
+    from backends import framework                     # noqa: PLC0415 - 避免循环导入
+    return bool(framework.is_torch)
+
 
 class Candidate:
     """一个可被选中的后端，以及它在排序里的位置。
@@ -74,19 +90,22 @@ class Candidate:
         priority: 平局裁决，越小越优。参考实现取最大值，所以永远排最后。
     """
 
-    __slots__ = ("name", "backend", "priority")
+    __slots__ = ("name", "backend", "priority", "error")
 
-    def __init__(self, name: str, backend: Backend, priority: int = 0) -> None:
+    def __init__(self, name: str, backend: Backend | None, priority: int = 0,
+                 error: str = "") -> None:
         """记录一个后端及其优先级。
 
         Args:
             name: 后端标识符，即 ``COFFIN_BACKEND`` 接受的名字。
-            backend: 协议驱动的模块。
+            backend: 协议驱动的模块；import 失败时为 ``None``。
             priority: 平局裁决，越小越优。参考实现取最大值，所以永远排最后。
+            error: import 失败的原因；正常加载时为空串。
         """
         self.name = name
         self.backend = backend
         self.priority = priority
+        self.error = error
 
     def rank(self) -> tuple[int, str]:
         """排序键：优先级在先，名字兜底。
@@ -102,13 +121,23 @@ def _builtins() -> tuple[Candidate, ...]:
     """加载每一个手写后端。
 
     Returns:
-        按 :data:`BUILTIN` 声明顺序，每个一项 :class:`Candidate`。import 失败的
-        内置后端会直接抛出：它们是一方模块，失败是本仓库的 bug，而不是某个恰好
-        不在的平台。
+        按 :data:`BUILTIN` 声明顺序，每个一项 :class:`Candidate`。**只有张量库缺失**
+        造成的 ``ImportError`` 会被记成「不可用」；其它异常照旧抛出，因为那是本仓库
+        自己的 bug，不是某个恰好不在的平台。``hip`` 需要真 torch，所以在去 torch 的
+        进程里它自然落进前一类。
     """
     out = []
     for name in BUILTIN:
-        module = importlib.import_module(_BUILTIN_MODULE[name])
+        if name in _TORCH_ONLY and not _torch_allowed():
+            out.append(Candidate(name, None, priority=_BUILTIN_PRIORITY[name],
+                                 error="requires real torch (COFFIN_NO_TORCH=1)"))
+            continue
+        try:
+            module = importlib.import_module(_BUILTIN_MODULE[name])
+        except ImportError as exc:
+            out.append(Candidate(name, None, priority=_BUILTIN_PRIORITY[name],
+                                 error=f"{type(exc).__name__}: {exc}"))
+            continue
         out.append(Candidate(name, module, priority=_BUILTIN_PRIORITY[name]))
     return tuple(out)
 
@@ -138,7 +167,13 @@ def _backend_named(name: str) -> Backend | None:
             因为一个被显式钉住却悄悄变成别的后端的情形，正是这一层要防的故障。
     """
     module_name = _BUILTIN_MODULE.get(name)
-    return None if module_name is None else importlib.import_module(module_name)
+    if module_name is None:
+        return None
+    if name in _TORCH_ONLY and not _torch_allowed():
+        raise RuntimeError(
+            f"backend {name!r} requires real torch, but this process runs without it "
+            f"(COFFIN_NO_TORCH=1): importing it would put torch back into sys.modules")
+    return importlib.import_module(module_name)
 
 
 def available_names() -> tuple[str, ...]:
@@ -162,12 +197,17 @@ def _load(name: str) -> Backend:
 
     Raises:
         KeyError: 清单里没有这个名字。消息会列出可用项，因为拼错名字是最常见的原因。
+        RuntimeError: 名字对，但这台主机的张量库让该后端 import 不起来（例如去 torch
+            的进程里显式要 ``hip``）。
     """
-    backend = _backend_named(name)
+    try:
+        backend = _backend_named(name)
+    except ImportError as exc:
+        raise RuntimeError(
+            f"{ENV_VAR}={name!r} cannot be imported on this host: {exc}") from exc
     if backend is None:
         raise KeyError(f"unknown backend {name!r}; known: {', '.join(available_names())}")
     return backend
-
 
 def _describe(candidate: Candidate) -> str:
     """给某个候选生成一行状态，供选择错误的文案使用。
@@ -179,6 +219,8 @@ def _describe(candidate: Candidate) -> str:
         ``"name: state (reason)"``。只在失败路径上调用，因为生成 reason 可能 import
         一个可选依赖不存在的后端。
     """
+    if candidate.backend is None:
+        return f"{candidate.name}: import failed ({candidate.error})"
     try:
         present = candidate.backend.probe()
         ok = candidate.backend.usable() if present else False
@@ -227,6 +269,8 @@ def select(requested: str | None = None) -> Backend:
         return backend
 
     for candidate in candidates():
+        if candidate.backend is None:
+            continue
         try:
             if candidate.backend.probe() and candidate.backend.usable():
                 return candidate.backend

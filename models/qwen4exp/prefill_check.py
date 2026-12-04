@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-import torch
+from backends import framework as tt
 
 from models.qwen4exp.blocks import DecoderLayer
 from models.qwen4exp.config import TextConfig
@@ -77,7 +77,7 @@ class StageReport:
         return f"[{status}] {self.stage}: {self.detail}  {body}"
 
 
-def causal_mask(seq: int, past: int = 0) -> torch.Tensor:
+def causal_mask(seq: int, past: int = 0) -> tt.Tensor:
     """fp32 因果掩码。
 
     Args:
@@ -88,7 +88,7 @@ def causal_mask(seq: int, past: int = 0) -> torch.Tensor:
         ``[1, 1, seq, past + seq]``。
     """
     total = past + seq
-    matrix = torch.full((1, 1, seq, total), torch.finfo(torch.float32).min)
+    matrix = tt.full((1, 1, seq, total), tt.finfo(tt.float32).min)
     for i in range(seq):
         matrix[0, 0, i, : past + i + 1] = 0.0
     return matrix
@@ -140,7 +140,7 @@ def check_plan(model_dir: Path, config_path: Path | None,
     source = StreamingSource(model_dir)
     raw = json.loads(((config_path or model_dir / "config.json")).read_text(encoding="utf-8"))
     cfg = text_config_of(raw)
-    with torch.device("meta"):
+    with tt.device("meta"):
         model = CausalLM(cfg, stream_ngram=True)
     result = plan(source, cfg)
     problems = verify(result, model.state_dict())
@@ -183,19 +183,19 @@ def check_layer(model_dir: Path, layer_idx: int = 1, tokens: int = 8) -> StageRe
     report = load_into(layer, source, cfg, with_lm_head=False, subtree=subtree)
 
     hidden = cfg.hc_hidden_size
-    generator = torch.Generator().manual_seed(0)
-    x = torch.randn(1, tokens, hidden, generator=generator)
-    ids = torch.randint(0, cfg.vocab_size, (1, tokens), generator=generator)
-    mask = torch.full((1, 1, tokens, tokens), torch.finfo(torch.float32).min)
+    generator = tt.Generator().manual_seed(0)
+    x = tt.randn(1, tokens, hidden, generator=generator)
+    ids = tt.randint(0, cfg.vocab_size, (1, tokens), generator=generator)
+    mask = tt.full((1, 1, tokens, tokens), tt.finfo(tt.float32).min)
     for i in range(tokens):
         mask[0, 0, i, : i + 1] = 0.0
-    conv_mask = torch.ones(1, tokens, dtype=torch.bool)
+    conv_mask = tt.ones(1, tokens, dtype=tt.bool)
     cos, sin = _position_embeddings(cfg, tokens)
 
     # PLE 的 n-gram 表是 95 GiB，单层验收用一张同宽的小替代表：这一步只验装载与
     # 前向链路，不验检索质量。
     table = _small_ngram_table(cfg)
-    with torch.no_grad():
+    with tt.no_grad():
         out, state = layer.inner(
             x, position_embeddings=(cos, sin), attention_mask=mask,
             conv_mask=conv_mask, ple_input_ids=ids,
@@ -204,7 +204,7 @@ def check_layer(model_dir: Path, layer_idx: int = 1, tokens: int = 8) -> StageRe
         "loaded": report["loaded"],
         "params_mb": round(_param_bytes(layer) / 2 ** 20, 1),
         "elapsed_s": round(time.perf_counter() - start, 1),
-        "finite": bool(torch.isfinite(out).all()),
+        "finite": bool(tt.isfinite(out).all()),
         "absmax": round(float(out.abs().max()), 4),
     }
     ok = numbers["finite"] and numbers["absmax"] > 0
@@ -227,12 +227,12 @@ def check_fixture(oracle: Path) -> StageReport:
     fixture_path = oracle / "decoder_layer.pt"
     if not fixture_path.is_file():
         return StageReport("fixture", False, f"missing {fixture_path}", {})
-    fixture = torch.load(fixture_path, map_location="cpu", weights_only=False)
+    fixture = tt.load(fixture_path, map_location="cpu", weights_only=False)
     cfg = _fixture_config()
     source = DictSource(fixture["weights"], prefix="model.layers.1.")
     layer = _NamedLayer(DecoderLayer(cfg, layer_idx=1), 1)
     report = load_into(layer, source, cfg, with_lm_head=False, subtree="model.layers.1.")
-    with torch.no_grad():
+    with tt.no_grad():
         out, _ = layer.inner(
             fixture["x"], position_embeddings=(fixture["cos"], fixture["sin"]),
             attention_mask=fixture["mask"], conv_mask=fixture["conv_mask"],
@@ -242,7 +242,7 @@ def check_fixture(oracle: Path) -> StageReport:
     return StageReport("fixture", err < 1e-5, "loaded from checkpoint names", numbers)
 
 
-class _NamedLayer(torch.nn.Module):
+class _NamedLayer(tt.nn.Module):
     """给一个 ``DecoderLayer`` 套上 ``model.layers.N`` 前缀。
 
     ``weights.load_into`` 认的是 checkpoint 名，所以层必须先挂到这个命名空间下，
@@ -259,11 +259,11 @@ class _NamedLayer(torch.nn.Module):
         """
         super().__init__()
         self.inner = inner
-        self.model = torch.nn.ModuleDict(
-            {"layers": torch.nn.ModuleDict({str(index): inner})})
+        self.model = tt.nn.ModuleDict(
+            {"layers": tt.nn.ModuleDict({str(index): inner})})
 
 
-def _param_bytes(module: torch.nn.Module) -> int:
+def _param_bytes(module: tt.nn.Module) -> int:
     """模块所有参数的字节数。
 
     Args:
@@ -276,7 +276,7 @@ def _param_bytes(module: torch.nn.Module) -> int:
                for tensor in module.parameters())
 
 
-def _position_embeddings(config: TextConfig, tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _position_embeddings(config: TextConfig, tokens: int) -> tuple[tt.Tensor, tt.Tensor]:
     """按线性位置算一组 (cos, sin)。
 
     Args:
@@ -288,11 +288,11 @@ def _position_embeddings(config: TextConfig, tokens: int) -> tuple[torch.Tensor,
     """
     from models.qwen4exp.rope import RotaryEmbedding
 
-    positions = torch.arange(tokens).view(1, 1, -1).expand(3, 1, -1)
+    positions = tt.arange(tokens).view(1, 1, -1).expand(3, 1, -1)
     return RotaryEmbedding(config).cos_sin(positions)
 
 
-def _small_ngram_table(config: TextConfig) -> torch.Tensor:
+def _small_ngram_table(config: TextConfig) -> tt.Tensor:
     """造一张与真实表同宽、但行数很小的 n-gram 替代表。
 
     真实表 320001536 行放不下，而单层验收只需要"表的形状对、查表能跑通"。
@@ -308,7 +308,7 @@ def _small_ngram_table(config: TextConfig) -> torch.Tensor:
     heads = (config.ngram_size - 1) * config.heads_per_ngram
     head_dim = int(config.ple_embed_dim) // heads
     padded = NGramEmbedding(config, int(config.ple_embed_dim), 0, 0).padded_vocab_size
-    return torch.rand(padded, head_dim, generator=torch.Generator().manual_seed(1)) * 0.02
+    return tt.rand(padded, head_dim, generator=tt.Generator().manual_seed(1)) * 0.02
 
 
 def _fixture_config() -> TextConfig:

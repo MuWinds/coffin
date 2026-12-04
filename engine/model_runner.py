@@ -45,7 +45,7 @@ import random
 import time
 from typing import TYPE_CHECKING
 
-import torch
+from backends import framework as tt
 
 from utils import token_mail
 from .sequence import SequenceStatus
@@ -273,8 +273,8 @@ class ModelRunner:
         self.spec_sparse_k = int(sparse_topk)
         self.spec = True
 
-    @torch.inference_mode()
-    def prefill(self, seq: "Sequence") -> torch.Tensor:
+    @tt.inference_mode()
+    def prefill(self, seq: "Sequence") -> tt.Tensor:
         """吃下整个 prompt（已缓存前缀除外），返回 logits。
 
         不分块的入口。它的存在是为了服务不能分块的引擎（单流前缀缓存），以及
@@ -337,7 +337,7 @@ class ModelRunner:
         self.last_prefill_s = time.time() - t0
         return logits
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def begin_prefill(self, seq: "Sequence") -> None:
         """开一次可续的预填充：占行、匹配前缀、摆好起始状态。
 
@@ -397,8 +397,8 @@ class ModelRunner:
         seq.num_cached_tokens = matched
         seq.num_scheduled_tokens = 0
 
-    @torch.inference_mode()
-    def prefill_chunk(self, seq: "Sequence", budget: int) -> torch.Tensor | None:
+    @tt.inference_mode()
+    def prefill_chunk(self, seq: "Sequence", budget: int) -> tt.Tensor | None:
         """把 prompt 推进最多 ``budget`` 个 token。
 
         分块在暂存行上跑，期间把序列的循环状态搬过去、跑完再搬回来，所以分块
@@ -559,7 +559,7 @@ class ModelRunner:
                 break
             del states_at[min(droppable)]
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def preempt(self, seq: "Sequence") -> None:
         """淘汰一个请求，同时让它的前缀可恢复。
 
@@ -610,8 +610,8 @@ class ModelRunner:
         seq.matched = matched
         return matched, states
 
-    @torch.inference_mode()
-    def prefill_group(self, seqs: list["Sequence"]) -> list[torch.Tensor]:
+    @tt.inference_mode()
+    def prefill_group(self, seqs: list["Sequence"]) -> list[tt.Tensor]:
         """一趟前向预填充多个 prompt。
 
         前缀复用的逻辑也接在这里：每条序列先沿用自己匹配到的块和循环状态（放到
@@ -685,7 +685,7 @@ class ModelRunner:
         if self.pc is not None and self.pc.seq is not None:
             self.pc.seq.reserve(1)
 
-    def decode_step(self, seq: "Sequence", token: int) -> torch.Tensor:
+    def decode_step(self, seq: "Sequence", token: int) -> tt.Tensor:
         """沿解码路径推进一个 token（图回放或 eager）。
 
         Args:
@@ -701,7 +701,7 @@ class ModelRunner:
         seq.num_cached_tokens = int(self.model.pos1)
         return logits
 
-    def _forward_token(self, token: int) -> torch.Tensor:
+    def _forward_token(self, token: int) -> tt.Tensor:
         """按本引擎 capture 的那条解码路径走一个 token。
 
         两个模型入口只在记账上不同：``decode_step`` 回放 capture 下来的图，
@@ -719,7 +719,7 @@ class ModelRunner:
             return self.model.decode_step(token)
         return self.model.logits(token)
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def decode(self, seqs: list["Sequence"]) -> list[int]:
         """每条序列的下一个 token，多于一条在跑时走批处理。
 
@@ -738,7 +738,7 @@ class ModelRunner:
             out.append(self.sample(logits, seq.params, seq.penalty_ids()))
         return out
 
-    @torch.inference_mode()
+    @tt.inference_mode()
     def spec_step(self, seqs: list["Sequence"]):
         """一个批友好的投机步。
 
@@ -888,7 +888,7 @@ class ModelRunner:
         return self._sample_rows(logits, seqs)
 
     @staticmethod
-    def _sample_rows(logits: torch.Tensor, seqs: list["Sequence"]) -> list[int]:
+    def _sample_rows(logits: tt.Tensor, seqs: list["Sequence"]) -> list[int]:
         """每条序列从批 logits 里自己那一行采样。
 
         Args:
@@ -907,7 +907,7 @@ class ModelRunner:
         return out
 
     @staticmethod
-    def sample(logits: torch.Tensor, params, history=None) -> int:
+    def sample(logits: tt.Tensor, params, history=None) -> int:
         """从 ``logits`` 里挑一个 token。
 
         官方 Occamy 的推荐解码是 ``temperature=1.0``、``top_p=0.95``、
@@ -946,21 +946,21 @@ class ModelRunner:
             ids = sorted(history)
             if ids:
                 dev = x.device
-                idx = torch.as_tensor(ids, dtype=torch.long, device=dev)
-                x.index_add_(0, idx, torch.full((idx.numel(),), -penalty, dtype=x.dtype, device=dev))
+                idx = tt.as_tensor(ids, dtype=tt.long, device=dev)
+                x.index_add_(0, idx, tt.full((idx.numel(),), -penalty, dtype=x.dtype, device=dev))
         if temp <= 0:
             return int(x.argmax())
         x = x / temp
         if top_k and top_k < x.numel():
-            vals, idx = torch.topk(x, top_k)
-            probs = torch.softmax(vals, dim=-1)
+            vals, idx = tt.topk(x, top_k)
+            probs = tt.softmax(vals, dim=-1)
             cand = idx
         else:
-            probs = torch.softmax(x, dim=-1)
+            probs = tt.softmax(x, dim=-1)
             cand = None
         # 候选已经按 logit 降序（topk 的返回值），核采样只需在序列上扫一遍。
-        sp, order = torch.sort(probs, descending=True)
-        keep = (torch.cumsum(sp, 0) - sp) < top_p if 0 < top_p < 1 else torch.ones_like(sp, dtype=torch.bool)
+        sp, order = tt.sort(probs, descending=True)
+        keep = (tt.cumsum(sp, 0) - sp) < top_p if 0 < top_p < 1 else tt.ones_like(sp, dtype=tt.bool)
         sp, order = sp[keep], order[keep]
         if cand is not None:
             order = cand[order]
