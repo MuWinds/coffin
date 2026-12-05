@@ -38,6 +38,30 @@ from typing import Any, Iterable, Sequence
 from cxrt import dev as _devstore
 from cxrt import xt
 
+#: 本进程的 cudart 绑定；``None`` 表示还没试过或试过失败。
+_DRIVER: Any = None
+_DRIVER_TRIED = False
+
+
+def _driver() -> Any:
+    """返回本进程的 :class:`cxrt.driver.Cudart`，懒装载并记忆失败。
+
+    Returns:
+        ``Cudart``；这台主机没有驱动（比如登录节点、纯 CPU 机器）时为 ``None``。
+        失败被记住是有意的：``cuda.is_available()`` 会被 probe、日志和
+        ``Caps`` 各问一次，每次重新 ``dlopen`` 一遍 libcudart 没有意义。
+    """
+    global _DRIVER, _DRIVER_TRIED
+    if _DRIVER is not None or _DRIVER_TRIED:
+        return _DRIVER
+    _DRIVER_TRIED = True
+    try:
+        from cxrt.driver import Cudart                    # noqa: PLC0415 - 避免包初始化环
+        _DRIVER = Cudart()
+    except Exception:                                  # pragma: no cover - 无驱动主机
+        _DRIVER = None
+    return _DRIVER
+
 # dtype
 
 #: dtype 就是 :class:`cxrt.xt.dtype.HType`；``torch.float32`` 与 ``xt.F32`` 是同一个
@@ -168,6 +192,32 @@ def get_default_device() -> device:
 
 # Tensor
 
+def _place(arr: xt.Array, dev: device) -> xt.Array:
+    """把宿主数组搬到张量标签所指的设备上。
+
+    为什么需要这一条：链路里有一批算子直接走 ``xt.ops``（宿主内核）算完，再用
+    ``_wrap(结果, dtype, self.device)`` 挂回标签。``COFFIN_TT_DEV=1`` 时那个标签是
+    ``cuda``，而结果其实还在宿主内存里——这样的张量送进 corex 内核，内核拿到的是
+    宿主地址，读出来是垃圾（严重时把卡跑死）。所以贴标签之前必须对齐存储位置。
+
+    Args:
+        arr: ``xt`` 数组。
+        dev: 目标设备标签。
+
+    Returns:
+        与 ``dev`` 一致的数组：本来就在设备上、或标签是宿主时原样返回；否则拷一份
+        上设备（带步长的先实体化成连续宿主数组再搬）。
+
+    Note:
+        往返记在 ``dev.stats()["bridges"]`` 里，与设备桥同一本账。
+    """
+    if not _devstore.enabled() or "cuda" not in str(dev) or _devstore.is_device(arr):
+        return arr
+    if not arr.contiguous:
+        arr = arr.copy()
+    return _devstore.to_device(arr, _devstore.DEFAULT_TAG)
+
+
 def _wrap(arr: xt.Array, dtype_: dtype, dev: device) -> "Tensor":
     """用已有数组造张量，**不转换 dtype、不拷贝**。
 
@@ -175,9 +225,13 @@ def _wrap(arr: xt.Array, dtype_: dtype, dev: device) -> "Tensor":
     再套一层 ``Tensor`` 不应该顺手做一次 bf16 舍入拷贝，否则 ``x.reshape(-1, n)``
     与 ``x`` 不再共享缓冲区，而 ``ops/norm.py`` 正是靠 ``data_ptr`` 相等判断
     「这个目标是不是稠密视图」。
+
+    唯一的例外是**存储位置与标签不符**：数组在宿主、标签却在设备上时必须搬一次
+    （见 :func:`_place`），否则后续设备内核会读到宿主地址。已经对齐时确实一次都
+    不拷贝。
     """
     out = Tensor.__new__(Tensor)
-    out.data = arr
+    out.data = _place(arr, dev)
     out.dtype = dtype_
     out.device = dev
     return out
@@ -206,8 +260,8 @@ class Tensor:
             arr = data if isinstance(data, xt.Array) else _make(data)
         if dtype_ is not None:
             arr = _cast(arr, dtype_)
-        self.data = arr
-        self.dtype = arr.dtype
+        self.data = _place(arr, dev or _default_device)
+        self.dtype = self.data.dtype
         self.device = dev or _default_device
 
     # 构造与属性
@@ -944,7 +998,9 @@ def _hosted(arr: xt.Array) -> xt.Array:
         宿主上的数组；本来就在宿主上的原样返回。设备上的走 D2H，记账在
         ``dev.stats()["bridges"]`` 里。
     """
-    return _devstore.to_host(arr) if _devstore.is_device(arr) else arr
+    return (arr if not _devstore.is_device(arr)
+            else (_devstore.to_host(arr) if arr.contiguous
+                  else _devstore.to_host_span(arr)))
 
 
 def _move(arr: xt.Array, target: device) -> xt.Array:
@@ -967,8 +1023,8 @@ def _move(arr: xt.Array, target: device) -> xt.Array:
         # ``x.cuda()`` 就去要驱动。
         return arr.to_device(str(target))
     if dst_cuda:
-        return _devstore.to_device(_hosted(arr), str(target))
-    return _devstore.to_host(arr)
+        return _devstore.to_device(_hosted(arr).astype(arr.dtype), str(target))
+    return _hosted(arr)
 
 
 def _copy_arr(arr: xt.Array) -> xt.Array:
@@ -978,13 +1034,15 @@ def _copy_arr(arr: xt.Array) -> xt.Array:
         arr: 输入数组。
 
     Returns:
-        新数组。设备上的副本走 D2H → 宿主拷贝 → H2D，因为设备侧的 strided 拷贝
-        内核还没写；这笔往返记在 ``dev.stats()`` 里。
+        新数组。设备上的副本走 D2H → 宿主稠密拷贝 → H2D：设备侧的 strided 拷贝内核
+        还没写，而 ``contiguous()`` 的入参经常是带步长甚至零步长（``expand``）的视图。
+        这笔往返记在 ``dev.stats()`` 里。
     """
-    if _devstore.is_device(arr):
-        tag = getattr(arr.storage, "device", _devstore.DEFAULT_TAG)
-        return _devstore.to_device(_devstore.to_host(arr), tag)
-    return arr.copy()
+    if not _devstore.is_device(arr):
+        return arr.copy()
+    tag = getattr(arr.storage, "device", _devstore.DEFAULT_TAG)
+    host = _devstore.to_host(arr) if arr.contiguous else _devstore.to_host_span(arr)
+    return _devstore.to_device(host.astype(arr.dtype), tag)
 
 
 def _make(value: Any) -> xt.Array:
@@ -1522,19 +1580,30 @@ class profiler:
 
 
 class _Stream:
-    """``torch.cuda.Stream`` 的占位：没有异步流，``synchronize`` 是空操作。"""
+    """``torch.cuda.Stream`` 的等价。
+
+    本壳的流就是 ``cudart`` 的默认流（句柄 ``0``）：链路里没有任何别的东西在建流，
+    所以「当前流」= 默认流，与 :mod:`cxrt.dev` 的拷贝、corex 后端启动内核用的是同
+    一条队列。缺了 ``cuda_stream`` 这个属性，``backends/corex._stream()`` 会按
+    「torch 在场」的分支去读它然后 ``AttributeError``——所以它是这个类的第一个字段。
+    """
+
+    #: 底层流句柄。默认流是 0，与 ``cudart`` 的默认流一致。
+    cuda_stream = 0
 
     def synchronize(self) -> None:
-        """空操作。"""
-        return None
+        """等设备把这条流上的工作做完。"""
+        rt = _driver()
+        if rt is not None:
+            rt.device_sync()
 
     def wait_event(self, event: Any) -> None:
-        """空操作。"""
+        """不排队：所有工作都在同一条流上，天然有序。"""
         del event
         return None
 
     def wait_stream(self, stream: Any) -> None:
-        """空操作。"""
+        """同上。"""
         del stream
         return None
 
@@ -1578,29 +1647,46 @@ class Event:
 
 
 class _DeviceProps:
-    """``torch.cuda.get_device_properties`` 的返回物：只有日志会用到这些字段。"""
+    """``torch.cuda.get_device_properties`` 的返回物：只有日志与 ``Caps`` 会用它。"""
 
-    name = "cxrt-tt"
-    major = 0
-    minor = 0
-    total_memory = 0
-    multi_processor_count = 0
-    max_threads_per_multi_processor = 0
+    def __init__(self, name: str = "cxrt-tt", total_memory: int = 0, index: int = 0) -> None:
+        self.name = name
+        self.total_memory = total_memory
+        self.index = index
+        self.major = 0
+        self.minor = 0
+        self.multi_processor_count = 0
+        self.max_threads_per_multi_processor = 0
 
     def __repr__(self) -> str:
         return f"_DeviceProps(name={self.name!r}, total_memory={self.total_memory})"
 
 
 class _DeviceCtx:
-    """``torch.cuda.device(i)`` 的上下文：空操作。"""
+    """``torch.cuda.device(i)`` 的上下文：进的时候真的切设备，出的时候切回去。"""
 
     def __init__(self, index: Any = None) -> None:
         self.index = index
+        self._previous: int | None = None
 
     def __enter__(self) -> "_DeviceCtx":
+        rt = _driver()
+        if rt is not None and self.index is not None:
+            try:
+                self._previous = int(rt.current_device())
+                rt.set_device(int(self.index))
+            except Exception:                          # pragma: no cover - 驱动故障
+                self._previous = None
         return self
 
     def __exit__(self, *exc: Any) -> None:
+        rt = _driver()
+        if rt is not None and self._previous is not None:
+            try:
+                rt.set_device(self._previous)
+            except Exception:                          # pragma: no cover - 驱动故障
+                pass
+        self._previous = None
         return None
 
 
@@ -1623,41 +1709,69 @@ class _NoGraph:
 
 
 class cuda:
-    """``torch.cuda`` 的壳；真正是否在卡上由 ``cxrt`` 的运行时决定。"""
+    """``torch.cuda`` 的等价：**真的去问驱动**，不再谎报「没有卡」。
+
+    这一层以前恒返回 ``False``/``0``/``"cxrt-tt"``，因为「张量只在宿主上」是真的。
+    从 :mod:`cxrt.dev` 打开设备存储之后，链路上确实有设备、也确实有卡，再谎报会让
+    ``backends/corex.probe()`` 永远选不到那张卡（而它正是唯一能在无 torch 进程里用
+    这张卡的后端）。所以这里改成向 :class:`cxrt.driver.Cudart` 要事实：装载失败（没
+    有驱动的主机）仍然安静地报「没有卡」。
+    """
 
     @staticmethod
     def is_available() -> bool:
-        """本壳不做真实探测，恒为假。"""
-        return False
+        """本机有没有可见的 CoreX 设备。
+
+        Returns:
+            有设备为真。判据是 ``cudart`` 报的设备数，不是「有没有 torch」。
+        """
+        rt = _driver()
+        if rt is None:
+            return False
+        try:
+            return int(rt.device_count()) > 0
+        except Exception:                              # pragma: no cover - 驱动故障
+            return False
 
     @staticmethod
     def synchronize() -> None:
-        """无操作。"""
-        return None
+        """等整台设备上的工作做完。"""
+        rt = _driver()
+        if rt is not None:
+            rt.device_sync()
 
     @staticmethod
     def current_device() -> int:
         """当前设备号。"""
-        return 0
+        rt = _driver()
+        try:
+            return int(rt.current_device()) if rt is not None else 0
+        except Exception:                              # pragma: no cover - 驱动故障
+            return 0
 
     @staticmethod
     def device_count() -> int:
-        """设备数。"""
-        return 0
+        """可见设备数。"""
+        rt = _driver()
+        try:
+            return int(rt.device_count()) if rt is not None else 0
+        except Exception:                              # pragma: no cover - 驱动故障
+            return 0
 
     @staticmethod
     def memory_allocated() -> int:
-        """已分配字节数。"""
+        """已分配字节数：本壳不记账，恒 0。"""
         return 0
 
     @staticmethod
     def empty_cache() -> None:
-        """无操作。"""
-        return None
+        """把池里的空闲块还给驱动。"""
+        if _devstore._RUNTIME is not None:
+            _devstore._RUNTIME.alloc.trim()            # noqa: SLF001 - 同包内部件
 
     @staticmethod
     def current_stream(device: Any = None) -> "_Stream":
-        """"当前流"：本壳没有异步流，给一个可 ``synchronize`` 的占位。"""
+        """当前流：默认流（句柄 0），与 ``cxrt.dev`` 的拷贝同一条队列。"""
         del device
         return _Stream()
 
@@ -1669,27 +1783,55 @@ class cuda:
 
     @staticmethod
     def get_device_name(device: Any = None) -> str:
-        """设备名：本壳不做真实探测，给一个明确的占位字串。"""
-        del device
-        return "cxrt-tt"
+        """设备名（驱动报的那个，例如 ``Iluvatar BI-V100``）。
+
+        Args:
+            device: 设备号，``None`` 取当前设备。
+
+        Returns:
+            设备名字串；没有驱动时回退到 ``"cxrt-tt"``。
+        """
+        rt = _driver()
+        if rt is None:
+            return "cxrt-tt"
+        try:
+            if device is not None:
+                rt.set_device(int(device))
+            return str(rt.device_name())
+        except Exception:                              # pragma: no cover - 驱动故障
+            return "cxrt-tt"
 
     @staticmethod
     def get_device_properties(device: Any = None) -> "_DeviceProps":
-        """设备属性：容量报 0，调用方只能拿它做日志。"""
-        del device
-        return _DeviceProps()
+        """设备属性：只问名字，不问显存。
+
+        Note:
+            **不查** ``cudaMemGetInfo``：这一个调用在天数驱动上偶发阻塞（实测过一次，
+            进程卡死在 ``mem_info`` 里，导入链就停在 ``corex._arch()``）。这条路径在
+            ``import models.qwen35`` 期间就会被问到，所以它必须是纯名字查询。容量留给
+            需要的人自己测（:func:`cxrt.driver.Cudart.mem_info`），这里报 0。
+        """
+        rt = _driver()
+        if rt is None:
+            return _DeviceProps()
+        index = 0 if device is None else int(device)
+        try:
+            rt.set_device(index)
+            name = str(rt.device_name())
+        except Exception:                              # pragma: no cover - 驱动故障
+            name = "cxrt-tt"
+        return _DeviceProps(name=name, total_memory=0, index=index)
 
     @staticmethod
     def get_device_capability(device: Any = None) -> tuple[int, int]:
-        """算力档：本壳没有。"""
+        """算力档：CoreX 不按 NVIDIA 的 major/minor 报，这里恒 ``(0, 0)``。"""
         del device
         return (0, 0)
 
     @staticmethod
     def device(device: Any = None) -> "_DeviceCtx":
-        """``with torch.cuda.device(i):`` 的等价（空操作上下文）。"""
-        del device
-        return _DeviceCtx()
+        """``with torch.cuda.device(i):`` 的等价：进上下文时真的 ``set_device``。"""
+        return _DeviceCtx(device)
 
     @staticmethod
     def graph(*args: Any, **kwargs: Any) -> "_NoGraph":

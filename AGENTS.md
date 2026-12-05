@@ -44,6 +44,12 @@ cache / utils ←  engine/*  ←  serving/ ← entrypoints/cli/
   反向依赖会成环）。`backends/__init__` 现在不在 import 期解析后端，但这条仍成立。
 - 后端模块自己是否要真 torch 由 `backends/registry._TORCH_ONLY` 声明：去 torch 的
   进程里它们连 import 都不做，否则 `import backends.hip` 会把 torch 拉回进程。
+- **无 torch 时「默认设备」跟随后端**：`backends.__getattr__("device")` 会把
+  `cxrt.tt` 的默认设备对到 `backend().device`（等价 `torch.set_default_device`）。
+  没有这一步，`tt.Tensor(...)` 不给 device 就落到 `cpu`，权重留在宿主内存。
+- **设备内核只收显存里的操作数**：`backends/corex` 的 `_kernel_args_dev` 会在发射前
+  硬检查；`COFFIN_TT_DEV=0` + `COFFIN_BACKEND=corex` 是非法组合——不是慢，是错，
+  且能把整张卡跑死。
 - 同一族内的模块互相 import；跨族只通过 `engine_api`。
 - 只有 `engine_api.py` 知道“有哪些模型族”。
 - `engine/sequence.py` / `engine/config.py` 不 import 其它引擎模块；

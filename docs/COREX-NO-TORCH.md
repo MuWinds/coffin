@@ -843,12 +843,70 @@ framework: cxrt.tt
   是 oracle，共 263 处，不在运行路径上。**`utils/mm_input.py` 的图文位置编码是唯一仍在
   运行路径上的 numpy 调用点**（只走图片请求，文本链路不经过），下一步应改成用 `tt` 直接
   造 `[3, L]` 的 int64 位置。
-- **corex 在无 torch 模式下永远选不到**：`probe()` 走 `tt.cuda.is_available()`，而
-  `cxrt.tt` 没有设备概念，恒 False；`cxrt/dev.py` 的设备存储已经就绪，但 `xt/kernel.py`
-  的 10 个算子入口还没做设备桥接。这是「GPU 上无 torch 真推理」的下一段，见 §7.4 的
-  层③。
+- ~~corex 在无 torch 模式下永远选不到~~：`probe()` 已改成问 `cxrt` 的驱动，选得到；
+  设备算子面的进展与剩余项见 §11。
 - occamy（qwen4exp）这一轮只做到「import 干净」，没有上卡跑文本：35B MoE 走 host
   `xt` 的 decode 是分钟级，要跑得先有设备算子面。
+
+
+## 11. 2026-12-05（续）：设备算子面——让 corex 真在显存上算
+
+层③的目标不是「能选到 corex」，而是**整条前向的每个操作数都在显存里**。这一段的结论
+按「已经对了什么 / 还差什么」两栏记。
+
+### 11.1 已经落地的桥
+
+| 位置 | 改动 | 为什么 |
+| --- | --- | --- |
+| `cxrt/tt.py` `cuda` | 占位类改成真问驱动（`device_count`/`synchronize`/`mem_info`/`Stream`） | corex 的 `_arch()`、`_stream()` 都会问这些 |
+| `cxrt/tt.py` `_DeviceCtx` | 进上下文真 `set_device` | 原来只翻内部计数器，多卡时算在 0 号卡上 |
+| `cxrt/tt.py` `_place` | `_wrap` / `Tensor.__init__` 发现「存储位置与标签不符」就把宿主数组搬上设备 | 一批算子走 `xt.ops` 宿主内核算完再标 `cuda`，旧写法会把宿主指针送进设备内核 |
+| `cxrt/dev.py` `to_host_span` | 把设备数组的整块 `storage` 搬回宿主，再按同样 `shape/strides/offset` 重建视图 | 带步长 / 零步长（`expand`）的设备视图没有别的办法安全读 |
+| `cxrt/dev.py` `copy_into` | 支持**带步长目标**，按「连续小段」逐段 H2D | 分页 KV cache 的写回是带步长的 |
+| `cxrt/xt/kernel.py` | 十个入口（`binary`/`unary`/`copy`/`reduce`/`cumsum`/`fill`/`select`/`dequant_rows`/`mm`/`matmul_nk`）统一加设备门 | 只要有一个操作数在显存，就走 `dev` 或宿主往返，不允许宿主内核静默读设备指针 |
+| `cxrt/__init__.py` `open_runtime` | 默认用默认流（句柄 0），`private_stream=True` 才建私有流 | 无 torch 时 corex 内核都在 0 号流上；H2D/D2H 必须同队列，`cudaStreamCreate` 在天数驱动上偶发挂住 |
+| `backends/corex` `_kernel_args_dev` | 内核发射前的硬检查：操作数不在显存就 `RuntimeError` | 这一条把「全零 logits」从「半夜猜」变成「一行报错」 |
+
+### 11.2 两条铁律（踩过才知道）
+
+1. **默认设备必须跟随后端。** 没有 torch 就没有 `torch.set_default_device("cuda")`，
+   `tt.Tensor(...)` 不给 device 时落到 `cpu`；权重于是留在宿主内存，而 corex 的内核
+   拿到宿主指针读出来是 0、写下去能把整张卡跑死（实测）。对齐点放在
+   `backends.__getattr__("device")`：模型 import 期就会问这个属性，所以
+   `run_chat` / `engine_api` / `cxrt.run_qwen35` 谁都不用自己设。
+2. **`COFFIN_TT_DEV=0` + `corex` 是非法组合。** 不是「慢」，是「错 + 可能毁卡」。
+
+### 11.3 卡上实况（gpu-node-06，2026-12-05）
+
+- q81：无模型的 `xt`+`dev`+`tt` 对拍 17 条全 `[ok]`，`bridges 48`。
+- q106：`corex.linear` / `corex.rms_norm` 在真设备张量上与宿主结果**逐位一致**
+  （设备指针形态 `0x304000020000000`）——内核本身没问题。
+- q105 A（`DEV=1` + `reference`）：logits `min=-8.75 max=18.375`、ids 与真 torch 相同；
+  但 `allocs 0 / bridges 1`，只证明数值口径、没证明设备管路。
+- q105 B / q104（`DEV=1` + `corex`）：prefill 10.0–10.3 s，**248320 个 logits 全 0**；
+  `dev.stats()` = `allocs 1742 / bridges 18657 / h2d 815 MB / d2h 2.83 GB`。
+- q108（加硬检查后）：层 0 立刻报
+  `gemv_nk_dense: operands are not in device memory ((12352, 2560):xt.bfloat16, (5, 2560):xt.bfloat16)`
+  —— 权重与激活都在宿主，即 11.2 第 1 条。
+- 代价：这些失败**逐张把卡跑坏**。q108 之后 phys 0–7 全部 `malloc` 超时，`ixsmi -q`
+  仍只显示 257 MiB 基线、看不到 compute 进程，只能靠「`open_runtime` → `malloc` → `sync`」
+  探针判活。卡是否恢复需要节点侧复位，不是进程能解决的。
+
+### 11.4 还差什么
+
+- **每个操作数都在显存**（当前卡点）：权重已由 11.2 第 1 条对齐；之后按
+  `_kernel_args_dev` 的报错逐个把激活、缓存、掩码补上。
+- **性能**：`bridges 18657` / `d2h 2.83 GB` 说明设备桥目前是「每算子两次拷贝」的兜底，
+  热算子（残差 add、embedding、argmax、归约）要换 ABI 内核。
+- **不经 `kernel.py` 的算子**：`xt/ops.py` 里 `masked_select`/`nonzero`/`einsum` 慢路/
+  `gather` 一支/`pad` 直接读 `.mem`，设备存储上会抛 `storage lives on <dev>`（`Storage.mem`
+  有守卫，属「响」不属「静默错」），4B/occamy 会命中哪些还没清点完。
+- **测试**：`tests/test_cxrt_dev.py` 需在默认流改动后复跑；`test_cxrt_numpyfree` 需在
+  `COFFIN_TT_DEV=1` 下复跑；「设备桥与宿主逐位一致」还欠一条常驻用例。
+- **occamy**：8 个回退算子在无 torch 下只能落 reference，而 reference 的语义要设备实现。
+- **沙箱运维**：`sandbox.sh` 的探卡用的是 `torch`，卡一坏它自己也会挂在 `timeout` 的
+  `wait` 上；应该换成 `cxrt` 探针并把子进程「起了就放弃」。
+
 
 
 

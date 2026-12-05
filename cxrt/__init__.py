@@ -385,16 +385,23 @@ def build_gemm(lib: str | None = None) -> GemmOps:
 
 
 def open_runtime(index: int = 0, lib: str | None = None,
-                 retain_bytes: int | None = None) -> Runtime:
+                 retain_bytes: int | None = None,
+                 private_stream: bool = False) -> Runtime:
     """打开一台设备。
 
     Args:
         index: 设备序号。
         lib: 显式 ``libcudart.so`` 路径；``None`` 时按 ``rt.driver`` 的顺序找。
         retain_bytes: 池的空闲保留上限；``None`` 取默认 1 GiB。
+        private_stream: ``True`` 时建一条自有非默认流；默认 ``False`` 用默认流（句柄 0）。
 
     Returns:
         运行时上下文。
+
+    Note:
+        默认流是**故意的**：无 torch 时 corex 的内核都启动在 0 号流上，这一层的
+        H2D/D2H 必须与它们同队列，否则是一次无同步的跨流竞争。另外 ``cudaStreamCreate``
+        在天数驱动上偶发把进程 abort（实测过），少一次调用就少一条进不去的路。
 
     Raises:
         RtError: 驱动装载失败或设备序号越界。
@@ -404,5 +411,6 @@ def open_runtime(index: int = 0, lib: str | None = None,
     if not 0 <= index < count:
         raise RtError(f"device {index} out of range: {count} visible")
     cudart.set_device(index)
+    stream = Stream.create(cudart) if private_stream else Stream.default(cudart)
     return Runtime(cudart=cudart, alloc=Allocator(cudart, retain_bytes),
-                   stream=Stream.create(cudart), index=index)
+                   stream=stream, index=index)

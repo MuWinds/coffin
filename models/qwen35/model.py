@@ -48,6 +48,31 @@ from models.qwen35 import stages
 from models.qwen35.weights import load_weights
 from ops import runtime
 
+
+def _dbg_hidden(tag: str, x: Any) -> None:
+    """诊断：打一行隐含状态的统计（``COFFIN_DUMP=1`` 时逐层调用）。
+
+    只走 ``.float().cpu()`` 这一条公开路径，所以在设备存储上也能用；12800 个数拉回
+    宿主算统计，比在设备上再做几次归约便宜。全零是最常见的失败形态，所以同时报
+    非零个数。
+
+    Args:
+        tag: 打点名字（``embed`` / ``L0`` …）。
+        x: 隐含状态张量。
+    """
+    try:
+        v = x.float().cpu().tolist()
+    except Exception as exc:                       # pragma: no cover - 诊断路径
+        print(f"[dump] {tag} failed: {type(exc).__name__}: {exc}", flush=True)
+        return
+    while isinstance(v, list) and v and isinstance(v[0], list):
+        v = [y for row in v for y in row]
+    if not isinstance(v, list):
+        v = [v]
+    nz = sum(1 for y in v if y != 0.0)
+    print(f"[dump] {tag} n={len(v)} nz={nz} absum={sum(abs(y) for y in v):.6g} "
+          f"head={[round(y, 3) for y in v[:6]]}", flush=True)
+
 # 单流解码步里把 RoPE 表的查表提到层循环外（见 ``_forward``）。置 1 回到逐层查表，
 # 只为对照这处改动省下的节点与步耗，不是运行选项。
 _ROPE_HOIST = os.environ.get("COFFIN_NO_ROPE_HOIST", "") != "1"
@@ -937,8 +962,13 @@ class Qwen35:
                 rope = mrope_cos_sin(mm.slice_positions(a, b), self.inv_freq)
                 layer_ctx = ctx + (rope,)
             stages.reset()
-            for layer in self.layers:
+            _dump = bool(os.environ.get("COFFIN_DUMP"))
+            if _dump:
+                _dbg_hidden("embed", x)
+            for i, layer in enumerate(self.layers):
                 x = layer.prefill(x, positions, layer_ctx, tiles)
+                if _dump:
+                    _dbg_hidden("L%d" % i, x)
             stages.report(f"rank={'pipe' if self.pipe is not None else 'tp'} "
                           f"c=[{c0},{c1})")
 

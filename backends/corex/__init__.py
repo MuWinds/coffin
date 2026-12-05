@@ -724,6 +724,37 @@ def _gemv_nk(nkw: tt.Tensor, ws: tt.Tensor, act: tt.Tensor) -> tt.Tensor:
     return out
 
 
+def _kernel_args_dev(what: str, *tensors: Any) -> None:
+    """设备内核发射前的硬检查：每个操作数都必须真的在显存里。
+
+    为什么必须查：``data_ptr()`` 对宿主存储返回的是**宿主虚拟地址**。把它当设备指针
+    交给内核，内核读到的是垃圾；在天数卡上这还会把卡跑死（实测：整张卡的
+    ``cudaMalloc``/内核发射全部挂住，只能等驱动恢复）。所以这里宁可在 Python 侧
+    立刻报错，也不要把坏地址发下去。
+
+    Args:
+        what: 内核名，报错时指明是谁的入参不对。
+        *tensors: 要检查的张量（``None`` 跳过）。
+
+    Raises:
+        RuntimeError: 有操作数不在显存里，或 ``COFFIN_TT_DEV`` 没打开。
+    """
+    from cxrt import dev as _dev                              # noqa: PLC0415 - 避免环
+
+    bad = []
+    for t in tensors:
+        if t is None:
+            continue
+        arr = getattr(t, "data", None)
+        if arr is None or not _dev.is_device(arr):
+            bad.append(f"{getattr(t, 'shape', None)}:{getattr(t, 'dtype', None)}")
+    if bad:
+        raise RuntimeError(
+            f"{what}: operands are not in device memory ({', '.join(bad)}); "
+            f"COFFIN_TT_DEV={'on' if _dev.enabled() else 'off'} — a corex kernel "
+            f"must never receive a host pointer")
+
+
 def _gemm_nk_dense(w: tt.Tensor, act: tt.Tensor) -> tt.Tensor:
     """稠密（bf16/fp32）权重的一次投影：小 M 走自研 nk GEMV，大 M 走库 GEMM。
 
@@ -744,6 +775,7 @@ def _gemm_nk_dense(w: tt.Tensor, act: tt.Tensor) -> tt.Tensor:
         lhs = act if act.dtype == w.dtype else act.to(w.dtype)
         if not lhs.is_contiguous():
             lhs = lhs.contiguous()
+        _kernel_args_dev("gemv_nk_dense", w, lhs)
         if lhs.dim() == 1:
             out = tt.empty((n,), dtype=w.dtype, device=w.device)
             _gemv_ops().shim.nk_dense(w.data_ptr(), lhs.data_ptr(), _dcode(lhs),

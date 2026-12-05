@@ -296,6 +296,77 @@ def backend_name() -> str:
     return "native" if native() is not None else "python"
 
 
+# 设备桥（层③的第一段）
+
+def _device_involved(*arrs: Array | None) -> bool:
+    """这批操作数里有没有一个落在设备存储上。
+
+    Args:
+        *arrs: 操作数，``None`` 会被跳过。
+
+    Returns:
+        只要有一个设备数组就为真。
+    """
+    from cxrt import dev as _dev                          # noqa: PLC0415 - 避免环
+
+    return any(a is not None and _dev.is_device(a) for a in arrs)
+
+
+def _host_roundtrip(name: str, out: Array, ins: tuple[Array | None, ...],
+                    run: Any) -> None:
+    """把设备操作数搬回宿主、用同一条宿主路径算完、再把 ``out`` 搬回设备。
+
+    这是**正确性兜底**，不是终点：每一次往返都记在 ``dev.stats()["bridges"]`` 里，
+    那张表就是「该把哪个算子换成设备内核」的输入。代价只有激活那一小块（几 KB），
+    权重不动——它们只出现在已搬完的 corex 原生算子里。
+
+    Note:
+        两边都走 :func:`cxrt.dev.to_host_span`（搬**整块存储**、再按原样重建视图），
+        不走 ``to_host``。原因是不带维度的归约与扫描（``argmax``/``sum``/``cumsum``）
+        拿到的是 ``drop_axis`` 出来的 0 维视图，内核按 ``red_len``/``red_stride``
+        **越过视图本身**去读底层那段存储；只搬视图自己那一小段（1 个元素）会让内核
+        读越界并段错误（q119 实测就是在 ``argmax`` 里 139 的）。
+
+    Args:
+        name: 算子名，只用于报错。
+        out: 目标数组（可能就在设备上）。
+        ins: 输入数组，``None`` 跳过。
+        run: 回调，签名 ``run(host_out, *host_ins)``，用宿主数组跑同一条路径。
+
+    Raises:
+        RuntimeError: 设备操作数带步长、又回不到宿主（极少，包里会带上原因）。
+    """
+    from cxrt import dev as _dev                          # noqa: PLC0415 - 避免环
+
+    host_out = _host_operand(name, out) if _dev.is_device(out) else out
+    host_ins = [None if a is None else _host_operand(name, a) for a in ins]
+    run(host_out, *host_ins)
+    if _dev.is_device(out):
+        _dev.copy_into(out, host_out)
+
+
+def _host_operand(name: str, a: Array) -> Array:
+    """把一个输入操作数变成宿主数组：搬整块存储，形状/步长/偏移原样保留。
+
+    Args:
+        name: 算子名，只用于报错。
+        a: 输入操作数（宿主或设备）。
+
+    Returns:
+        宿主上的数组，形状/步长/偏移与 ``a`` 一致；宿主输入原样返回。
+    """
+    from cxrt import dev as _dev                          # noqa: PLC0415 - 避免环
+
+    if not _dev.is_device(a):
+        return a
+    try:
+        return _dev.to_host_span(a)
+    except Exception as exc:                              # pragma: no cover - 兜底
+        raise RuntimeError(f"{name}: cannot bring the device operand "
+                           f"{a.shape}/{a.strides} back to the host: {exc}") from exc
+
+
+
 # 步长对齐（广播在这里一次性算完，内核只收结果）
 
 def _byte_strides(arr: Array | None, shape: tuple[int, ...],
@@ -588,6 +659,10 @@ def binary(op: int, out: Array, a: Array | None, b: Array | None,
         sa: 左标量。
         sb: 右标量。
     """
+    if _device_involved(out, a, b):
+        _host_roundtrip("binary", out, (a, b),
+                        lambda o, ha, hb: binary(op, o, ha, hb, sa, sb))
+        return
     lib = native()
     if lib is not None:
         shape = out.shape
@@ -608,6 +683,9 @@ def binary(op: int, out: Array, a: Array | None, b: Array | None,
 
 def unary(op: int, out: Array, a: Array, arg: float = 0.0) -> None:
     """算 ``out = f(a)``，形状必须一致。"""
+    if _device_involved(out, a):
+        _host_roundtrip("unary", out, (a,), lambda o, ha: unary(op, o, ha, arg))
+        return
     lib = native()
     if lib is not None:
         shape = out.shape
@@ -622,6 +700,9 @@ def unary(op: int, out: Array, a: Array, arg: float = 0.0) -> None:
 
 def copy(out: Array, src: Array) -> None:
     """把 ``src`` 按广播写进 ``out``，必要时换类型。"""
+    if _device_involved(out, src):
+        _host_roundtrip("copy", out, (src,), lambda o, hs: copy(o, hs))
+        return
     lib = native()
     if lib is not None:
         shape = out.shape
@@ -644,6 +725,10 @@ def reduce(op: int, out: Array, a: Array, red_len: int, red_stride: int) -> None
         red_len: 被归约维的长度。
         red_stride: 被归约维的字节步长。
     """
+    if _device_involved(out, a):
+        _host_roundtrip("reduce", out, (a,),
+                        lambda o, ha: reduce(op, o, ha, red_len, red_stride))
+        return
     lib = native()
     if lib is not None:
         shape = out.shape
@@ -659,6 +744,10 @@ def reduce(op: int, out: Array, a: Array, red_len: int, red_stride: int) -> None
 
 def cumsum(out: Array, a: Array, red_len: int, red_stride: int) -> None:
     """沿一维累加。"""
+    if _device_involved(out, a):
+        _host_roundtrip("cumsum", out, (a,),
+                        lambda o, ha: cumsum(o, ha, red_len, red_stride))
+        return
     lib = native()
     if lib is not None:
         shape = out.shape
@@ -674,6 +763,14 @@ def cumsum(out: Array, a: Array, red_len: int, red_stride: int) -> None:
 
 def fill(out: Array, value: float) -> None:
     """把任意步长的视图填成一个常数。"""
+    if _device_involved(out):
+        from cxrt import dev as _dev                      # noqa: PLC0415 - 避免环
+
+        if out.contiguous:
+            _dev.fill(out, value)
+        else:
+            _host_roundtrip("fill", out, (), lambda o: fill(o, value))
+        return
     lib = native()
     if lib is not None:
         shape = out.shape
@@ -698,9 +795,15 @@ def _py_fill(out: Array, value: float) -> None:
 
 def select(out: Array, cond: Array, a: object, b: object) -> None:
     """``out = cond ? a : b``；``a`` / ``b`` 可以是标量。"""
-    lib = native()
     a_arr = a if isinstance(a, Array) else None
     b_arr = b if isinstance(b, Array) else None
+    if _device_involved(out, cond, a_arr, b_arr):
+        _host_roundtrip("select", out, (cond, a_arr, b_arr),
+                        lambda o, hc, ha, hb: select(o, hc,
+                                                     ha if ha is not None else a,
+                                                     hb if hb is not None else b))
+        return
+    lib = native()
     if lib is not None:
         shape = out.shape
         block = _ll_array(shape)
@@ -755,6 +858,10 @@ def dequant_rows(dst: Array, q: Array, scale: Array) -> None:
     权重落地的热路径：走这条比「先 astype(F32)、再乘、再窄化」少搬两遍中间张量，
     结果逐位相同。
     """
+    if _device_involved(dst, q, scale):
+        _host_roundtrip("dequant_rows", dst, (q, scale),
+                        lambda o, hq, hs: dequant_rows(o, hq, hs))
+        return
     lib = native()
     if lib is not None:
         lib.xt_dequant_op(q.dtype.code, scale.dtype.code, dst.dtype.code,
@@ -798,6 +905,9 @@ def _round_f32(value: float) -> float:
 
 def mm(out: Array, a: Array, b: Array) -> None:
     """``out[i, j] = sum_k a[i, k] * b[k, j]``，三个操作数都按自己的步长寻址。"""
+    if _device_involved(out, a, b):
+        _host_roundtrip("mm", out, (a, b), lambda o, ha, hb: mm(o, ha, hb))
+        return
     lib = native()
     if lib is not None:
         ctypes_call = lib.xt_mm_op
@@ -825,6 +935,10 @@ def matmul_nk(out: Array, a: Array, b: Array, scale: Array | None) -> None:
         b: ``[n, k]``，int8 / bf16 / f32。
         scale: ``[n]`` f32，或 ``None``。
     """
+    if _device_involved(out, a, b, scale):
+        _host_roundtrip("matmul_nk", out, (a, b, scale),
+                        lambda o, ha, hb, hs: matmul_nk(o, ha, hb, hs))
+        return
     lib = native()
     if lib is not None:
         has = 1 if scale is not None else 0

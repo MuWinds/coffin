@@ -78,12 +78,21 @@ def runtime() -> Any:
 
     Raises:
         RtError: 驱动装载失败，或没有可见设备。
+
+    Note:
+        流被钉在**默认流**（句柄 0）上：``backends/corex`` 在没有 torch 的进程里所有内核
+        都启动在 0 号流上（``corex._stream()`` 无 torch 时返回 ``0``），而这一层的
+        H2D/D2H 必须排在同一批队列里，否则拷贝与内核会互相看见对方的中间状态（症状是
+        偶发错值，不是崩溃）。``open_runtime`` 现在默认就返回默认流，这里显式再钉一次
+        只是为了让「谁决定用哪条流」这件事在调用点可见。
     """
     global _RUNTIME
     if _RUNTIME is None:
         from cxrt import open_runtime
 
-        _RUNTIME = open_runtime()
+        rt = open_runtime()
+        rt.stream = Stream.default(rt.cudart)
+        _RUNTIME = rt
     return _RUNTIME
 
 
@@ -208,7 +217,7 @@ def alloc(shape: tuple[int, ...], dtype: xt.HType, tag: str = DEFAULT_TAG) -> xt
         RtError: 显存不足。
     """
     shape_t = tuple(int(s) for s in shape)
-    if not shape_t or any(size <= 0 for size in shape_t):
+    if any(size <= 0 for size in shape_t):
         raise ShapeError(f"dev.alloc{shape_t}: every dimension must be positive")
     rt = runtime()
     buf = rt.alloc.malloc(_numel(shape_t) * dtype.itemsize)
@@ -302,6 +311,39 @@ def to_device(arr: xt.Array, tag: str = DEFAULT_TAG) -> xt.Array:
     return out
 
 
+def to_host_span(arr: xt.Array) -> xt.Array:
+    """把设备数组（允许带步长）**整块存储**搬回宿主，视图原样重建。
+
+    与 :func:`to_host` 的区别：那个只搬视图自己那一小段、只接受连续视图；这个是
+    把 ``storage`` 的整块字节搬回来，再按同样的 ``shape``/``strides``/``offset``
+    重建宿主视图。归约、转置这类运算的输入天生是带步长的设备视图（例如沿最后一
+    维归约时的 ``(3,) strides=(4,)``），走这条就能算。
+
+    Args:
+        arr: 设备上的数组，视图与否都行。
+
+    Returns:
+        宿主上的同形视图，与 ``arr`` 指向同样的相对位置。
+
+    Raises:
+        ShapeError: 来源本来就在宿主上。
+        RtError: 驱动拒绝拷贝。
+    """
+    if not is_device(arr):
+        raise ShapeError("dev.to_host_span: source is already on the host")
+    nbytes = int(arr.storage.nbytes)
+    if nbytes <= 0:
+        raise ShapeError(f"dev.to_host_span: {arr.shape} has an empty storage")
+    rt = runtime()
+    host_buf = HostBuffer(rt.cudart, nbytes)
+    rt.cudart.copy_d2h(host_buf.ptr, arr.storage.ptr, nbytes, rt.stream.handle)
+    _STATS["d2h_bytes"] += nbytes
+    _STATS["bridges"] += 1
+    block = _block_type(nbytes).from_address(host_buf.ptr)
+    storage = xt.Storage(block, nbytes, "cpu", False, host_buf)
+    return xt.Array(storage, arr.shape, arr.strides, arr.dtype, arr.offset)
+
+
 def to_host(arr: xt.Array) -> xt.Array:
     """把设备数组拷回宿主。
 
@@ -350,31 +392,95 @@ def cast(arr: xt.Array, target: xt.HType) -> xt.Array:
         return arr
     if not is_device(arr):
         return arr.astype(target)
-    host = to_host(arr)
+    host = to_host(arr) if arr.contiguous else to_host_span(arr)
     _STATS["bridges"] += 1
     return to_device(host.astype(target), getattr(arr.storage, "device", DEFAULT_TAG))
+
+
+def _run_offsets(shape: tuple[int, ...], strides: tuple[int, ...],
+                 itemsize: int) -> tuple[list[int], int, int]:
+    """把任意步长视图拆成「连续小段」的字节偏移表。
+
+    Args:
+        shape: 视图形状。
+        strides: 元素步长。
+        itemsize: 单个元素字节数。
+
+    Returns:
+        ``(offsets, run_bytes, record_bytes)``：每一段的起点偏移（相对视图原点）、
+        每段字节数（``run_bytes``）、相邻段起点之间的字节跨度。
+    """
+    from .xt.array import _coords                              # noqa: PLC0415 - 避免环
+
+    if not shape:
+        return [0], itemsize, itemsize
+    if shape[-1] == 1 or strides[-1] == 1:
+        run_bytes = shape[-1] * itemsize
+        record_bytes = strides[-1] * itemsize if strides[-1] != 1 else run_bytes
+        outer_shape, outer_strides = shape[:-1], strides[:-1]
+        offsets = [sum(c * s * itemsize for c, s in zip(cs, outer_strides))
+                   for cs in _coords(outer_shape)]
+        return offsets, run_bytes, record_bytes
+    offsets = [sum(c * s * itemsize for c, s in zip(cs, strides)) for cs in _coords(shape)]
+    return offsets, itemsize, itemsize
+
+
+def _copy_runs(dst: xt.Array, src: xt.Array, *, to_device: bool) -> int:
+    """按小段搬运一个带步长视图，逐段求地址。
+
+    Args:
+        dst: 目标视图。
+        src: 来源视图，形状与步长与 ``dst`` 一致。
+        to_device: ``True`` 走 H2D，``False`` 走 D2H。
+
+    Returns:
+        搬了多少字节。
+
+    Raises:
+        RtError: 驱动拒绝拷贝。
+    """
+    offsets, run_bytes, _ = _run_offsets(dst.shape, dst.strides, dst.dtype.itemsize)
+    rt = runtime()
+    dst_base, src_base = _addr(dst), _addr(src)
+    total = 0
+    for off in offsets:
+        if to_device:
+            rt.cudart.copy_h2d(dst_base + off, src_base + off, run_bytes, rt.stream.handle)
+        else:
+            rt.cudart.copy_d2h(dst_base + off, src_base + off, run_bytes, rt.stream.handle)
+        total += run_bytes
+    return total
 
 
 def copy_into(dst: xt.Array, src: xt.Array) -> None:
     """把 ``src`` 写进 ``dst``（原地，两者形状相同）。
 
     Args:
-        dst: 目标，连续。
-        src: 来源，连续，dtype 与形状必须一致。
+        dst: 目标；连续走一次整块拷贝，带步长则按连续小段逐段拷贝。
+        src: 来源，形状与 dtype 必须一致；带步长时按同样的分段走。
 
     Raises:
-        ShapeError: 形状或 dtype 不一致，或视图不连续。
+        ShapeError: 形状或 dtype 不一致，或一侧连续、另一侧带步长（分段对不上）。
         RtError: 驱动拒绝拷贝。
     """
     if dst.shape != src.shape:
         raise ShapeError(f"copy_into: {src.shape} into {dst.shape}")
     if dst.dtype != src.dtype:
         raise ShapeError(f"copy_into: {src.dtype} into {dst.dtype}")
+    rt = runtime()
+    dst_dev, src_dev = is_device(dst), is_device(src)
+    if dst_dev and not src_dev and not dst.contiguous:
+        if src.strides != dst.strides or src.offset != dst.offset:
+            raise ShapeError(f"copy_into: strided destination {dst.shape}/{dst.strides} "
+                             f"needs a source view with the same geometry, got "
+                             f"{src.shape}/{src.strides}")
+        total = _copy_runs(dst, src, to_device=True)
+        _STATS["h2d_bytes"] += total
+        _STATS["bridges"] += 1
+        return
     _require_contiguous(dst, "copy_into(dst)")
     _require_contiguous(src, "copy_into(src)")
     nbytes = _numel(src.shape) * src.dtype.itemsize
-    rt = runtime()
-    dst_dev, src_dev = is_device(dst), is_device(src)
     if dst_dev and src_dev:
         rt.cudart.copy_d2d(_addr(dst), _addr(src), nbytes, rt.stream.handle)
     elif dst_dev:
@@ -391,4 +497,4 @@ def copy_into(dst: xt.Array, src: xt.Array) -> None:
 
 __all__ = ["DEFAULT_TAG", "ENV_VAR", "alloc", "cast", "copy_into", "enabled", "fill",
            "is_device", "reset_stats", "runtime", "set_runtime", "stats", "to_device",
-           "to_host", "zeros"]
+           "to_host", "to_host_span", "zeros"]

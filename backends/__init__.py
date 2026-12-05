@@ -26,6 +26,7 @@ Constraints:
 from __future__ import annotations
 
 import os
+from typing import Any
 
 from backends import protocol, registry
 from backends.protocol import Backend, Caps, Ops, make_device
@@ -84,8 +85,36 @@ def __getattr__(name: str) -> object:
     if name == "device":
         value = backend().device
         globals()["device"] = value
+        _align_default_device(value)
         return value
     raise AttributeError(f"module 'backends' has no attribute {name!r}")
+
+
+def _align_default_device(value: Any) -> None:
+    """把张量库的**默认设备**对齐到后端声明的那一个。
+
+    Args:
+        value: ``backend().device`` 的返回值（``torch.device`` 或 ``DeviceRef``）。
+
+    Note:
+        这一步替代了 torch 路径里的 ``torch.set_default_device("cuda")``：没有 torch
+        时，凡是「不给 device 的 ``tt.tensor``/``tt.Tensor(...)``」都落到 ``cpu``，
+        权重于是留在宿主内存里——而 corex 的内核拿到宿主指针读出来是垃圾，还会把卡
+        跑死（实测）。模型代码在 import 期就会问 ``backends.device``，所以把对齐放在
+        这里，任何入口（``run_chat``/``engine_api``/``cxrt.run_qwen35``）都不必自己设。
+
+        只在张量族是 ``cxrt.tt`` 时动手；有真 torch 时 torch 自己管这件事。
+    """
+    from backends import framework as _framework          # noqa: PLC0415 - 避免环
+    from cxrt import dev as _dev                          # noqa: PLC0415 - 避免环
+
+    lib = _framework.LIB
+    setter = getattr(lib, "set_default_device", None)
+    if setter is None or not _dev.enabled() or getattr(_framework, "is_torch", False):
+        return
+    text = str(value)
+    if "cuda" in text:
+        setter(text)
 
 
 def reload() -> None:
@@ -104,6 +133,7 @@ def reload() -> None:
     registry._reset_for_tests(None)          # noqa: SLF001 - package-internal hook
     ops = backend().ops()
     device = backend().device
+    _align_default_device(device)
 
 
 #: 本包导出给引擎其余部分的名字。
