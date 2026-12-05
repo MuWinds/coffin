@@ -59,11 +59,48 @@ UNARY_OPS = {
 
 #: 归约算子码，与 ``core.c`` 的 ``R_*`` 一一对应。
 R_SUM, R_MEAN, R_MAX, R_MIN, R_PROD, R_ARGMAX, R_ARGMIN = range(7)
-
 REDUCE_OPS = {
     "sum": R_SUM, "mean": R_MEAN, "max": R_MAX, "min": R_MIN, "prod": R_PROD,
     "argmax": R_ARGMAX, "argmin": R_ARGMIN,
 }
+
+#: 每个算子走了多少次宿主往返。``dev.stats()`` 只有总数，这里按名字记，用来决定
+#: 「下一个该把哪个算子换成设备内核」。只统计，不影响行为。
+_BRIDGES: dict[str, int] = {}
+
+#: 每个算子往返搬了多少字节（h2d + d2h 合计）。用来认「谁在拖着 2 GB 走」。
+_BRIDGE_BYTES: dict[str, int] = {}
+
+
+def bridge_report(limit: int = 14) -> list[tuple[str, int]]:
+    """按名字列出宿主往返次数，从多到少。
+
+    Args:
+        limit: 最多返回多少条。
+
+    Returns:
+        ``[(算子名, 次数), ...]``，降序。
+    """
+    return sorted(_BRIDGES.items(), key=lambda kv: -kv[1])[:limit]
+
+
+def reset_bridges() -> None:
+    """清零往返计数（做「一件事一次统计」用）。"""
+    _BRIDGES.clear()
+    _BRIDGE_BYTES.clear()
+
+
+def bytes_report(limit: int = 10) -> list[tuple[str, int]]:
+    """按名字列出往返搬运的字节数，从多到少。
+
+    Args:
+        limit: 最多返回多少条。
+
+    Returns:
+        ``[(算子名, 字节), ...]``，降序。
+    """
+    return sorted(_BRIDGE_BYTES.items(), key=lambda kv: -kv[1])[:limit]
+
 
 _SOURCE = Path(__file__).with_name("core.c")
 _ENV_CACHE = "XT_CACHE"
@@ -313,7 +350,7 @@ def _device_involved(*arrs: Array | None) -> bool:
 
 
 def _host_roundtrip(name: str, out: Array, ins: tuple[Array | None, ...],
-                    run: Any) -> None:
+                    run: Any, extents: tuple[int | None, ...] = ()) -> None:
     """把设备操作数搬回宿主、用同一条宿主路径算完、再把 ``out`` 搬回设备。
 
     这是**正确性兜底**，不是终点：每一次往返都记在 ``dev.stats()["bridges"]`` 里，
@@ -338,29 +375,41 @@ def _host_roundtrip(name: str, out: Array, ins: tuple[Array | None, ...],
     """
     from cxrt import dev as _dev                          # noqa: PLC0415 - 避免环
 
+    _BRIDGES[name] = _BRIDGES.get(name, 0) + 1
+    before = _dev.stats()
     host_out = _host_operand(name, out) if _dev.is_device(out) else out
-    host_ins = [None if a is None else _host_operand(name, a) for a in ins]
+    host_ins = [None if a is None else _host_operand(name, a, extents[i] if i < len(extents)
+                                                     else None)
+                for i, a in enumerate(ins)]
     run(host_out, *host_ins)
     if _dev.is_device(out):
         _dev.copy_into(out, host_out)
+    after = _dev.stats()
+    moved = (after["h2d_bytes"] - before["h2d_bytes"]) + \
+            (after["d2h_bytes"] - before["d2h_bytes"])
+    _BRIDGE_BYTES[name] = _BRIDGE_BYTES.get(name, 0) + moved
 
 
-def _host_operand(name: str, a: Array) -> Array:
-    """把一个输入操作数变成宿主数组：搬整块存储，形状/步长/偏移原样保留。
+def _host_operand(name: str, a: Array, nbytes: int | None = None) -> Array:
+    """把一个输入操作数变成宿主数组：搬视图包围盒（或调用方指定的窗口）。
 
     Args:
         name: 算子名，只用于报错。
         a: 输入操作数（宿主或设备）。
+        nbytes: 从视图起点起要搬多少字节；``None`` 表示包围盒。归约/扫描传
+            ``red_len * red_stride``，因为内核会越过视图本身读底层存储。
 
     Returns:
-        宿主上的数组，形状/步长/偏移与 ``a`` 一致；宿主输入原样返回。
+        宿主上的数组，形状/步长与 ``a`` 一致；宿主输入原样返回。
     """
     from cxrt import dev as _dev                          # noqa: PLC0415 - 避免环
 
     if not _dev.is_device(a):
         return a
     try:
-        return _dev.to_host_span(a)
+        if nbytes is not None and nbytes < 0:
+            return _dev.to_host_storage(a)
+        return _dev.to_host_window(a, nbytes)
     except Exception as exc:                              # pragma: no cover - 兜底
         raise RuntimeError(f"{name}: cannot bring the device operand "
                            f"{a.shape}/{a.strides} back to the host: {exc}") from exc
@@ -727,7 +776,8 @@ def reduce(op: int, out: Array, a: Array, red_len: int, red_stride: int) -> None
     """
     if _device_involved(out, a):
         _host_roundtrip("reduce", out, (a,),
-                        lambda o, ha: reduce(op, o, ha, red_len, red_stride))
+                        lambda o, ha: reduce(op, o, ha, red_len, red_stride),
+                        extents=(-1,))
         return
     lib = native()
     if lib is not None:
@@ -746,7 +796,8 @@ def cumsum(out: Array, a: Array, red_len: int, red_stride: int) -> None:
     """沿一维累加。"""
     if _device_involved(out, a):
         _host_roundtrip("cumsum", out, (a,),
-                        lambda o, ha: cumsum(o, ha, red_len, red_stride))
+                        lambda o, ha: cumsum(o, ha, red_len, red_stride),
+                        extents=(-1,))
         return
     lib = native()
     if lib is not None:
@@ -980,5 +1031,7 @@ def _py_matmul_nk(out: Array, a: Array, b: Array, scale: Array | None) -> None:
                        + j * out.strides[1] * o_dt.itemsize, _round_f32(acc))
 
 
-__all__ = ["BINARY_OPS", "REDUCE_OPS", "UNARY_OPS", "backend_name", "binary", "copy",
-           "cumsum", "mm", "matmul_nk", "native", "reduce", "unary"]
+__all__ = ["BINARY_OPS", "REDUCE_OPS", "UNARY_OPS", "backend_name", "binary",
+           "bridge_report", "bytes_report", "copy", "cumsum", "mm", "matmul_nk",
+           "native", "reduce", "reset_bridges", "unary"]
+

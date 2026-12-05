@@ -312,12 +312,16 @@ def to_device(arr: xt.Array, tag: str = DEFAULT_TAG) -> xt.Array:
 
 
 def to_host_span(arr: xt.Array) -> xt.Array:
-    """把设备数组（允许带步长）**整块存储**搬回宿主，视图原样重建。
+    """把设备数组（允许带步长）**视图覆盖的那一段**搬回宿主，视图原样重建。
 
-    与 :func:`to_host` 的区别：那个只搬视图自己那一小段、只接受连续视图；这个是
-    把 ``storage`` 的整块字节搬回来，再按同样的 ``shape``/``strides``/``offset``
-    重建宿主视图。归约、转置这类运算的输入天生是带步长的设备视图（例如沿最后一
-    维归约时的 ``(3,) strides=(4,)``），走这条就能算。
+    与 :func:`to_host` 的区别：那个只搬视图自己那一小段、只接受连续视图；这个是按
+    视图的**包围盒**（``Array.nbytes``）搬，再按同样的 ``shape``/``strides`` 重建宿主
+    视图（偏移归零，因为基址挪到了视图起点）。归约、转置这类运算的输入天生是带步长
+    的设备视图。
+
+    Note:
+        只搬包围盒、**不搬整块 storage**：激活经常是几百 MiB 缓冲区里的一小块视图，
+        按 storage 搬会把「一个 5×2560 的激活」变成「2 GiB 的往返」（q123 实测）。
 
     Args:
         arr: 设备上的数组，视图与否都行。
@@ -326,14 +330,35 @@ def to_host_span(arr: xt.Array) -> xt.Array:
         宿主上的同形视图，与 ``arr`` 指向同样的相对位置。
 
     Raises:
-        ShapeError: 来源本来就在宿主上。
+        ShapeError: 来源本来就在宿主上，或包围盒是空的。
+        RtError: 驱动拒绝拷贝。
+    """
+    return to_host_window(arr)
+
+
+def to_host_storage(arr: xt.Array) -> xt.Array:
+    """把设备数组所在 ``storage`` 的整块字节搬回宿主，视图（含 ``offset``）原样重建。
+
+    什么时候必须用这条：内核会**越过视图**去读底层存储的场合（``drop_axis`` 出来的
+    0 维视图 + ``red_len``/``red_stride``）。包围盒（:func:`to_host_window`）在这种情况下
+    只覆盖视图自己的那一段，内核读出去就是垃圾（q126 的 ``sum dim1``/``cumsum1``
+    就是这样错的）。
+
+    Args:
+        arr: 设备上的数组。
+
+    Returns:
+        宿主视图，``shape``/``strides``/``offset`` 与 ``arr`` 完全一致。
+
+    Raises:
+        ShapeError: 来源在宿主上或存储是空的。
         RtError: 驱动拒绝拷贝。
     """
     if not is_device(arr):
-        raise ShapeError("dev.to_host_span: source is already on the host")
+        raise ShapeError("dev.to_host_storage: source is already on the host")
     nbytes = int(arr.storage.nbytes)
     if nbytes <= 0:
-        raise ShapeError(f"dev.to_host_span: {arr.shape} has an empty storage")
+        raise ShapeError(f"dev.to_host_storage: {arr.shape} has an empty storage")
     rt = runtime()
     host_buf = HostBuffer(rt.cudart, nbytes)
     rt.cudart.copy_d2h(host_buf.ptr, arr.storage.ptr, nbytes, rt.stream.handle)
@@ -342,6 +367,37 @@ def to_host_span(arr: xt.Array) -> xt.Array:
     block = _block_type(nbytes).from_address(host_buf.ptr)
     storage = xt.Storage(block, nbytes, "cpu", False, host_buf)
     return xt.Array(storage, arr.shape, arr.strides, arr.dtype, arr.offset)
+
+
+def to_host_window(arr: xt.Array, nbytes: int | None = None) -> xt.Array:
+    """把设备视图从**视图起点**起的一段字节搬回宿主。
+
+    Args:
+        arr: 设备数组。
+        nbytes: 要搬多少字节；``None`` 表示视图的包围盒（``Array.nbytes``）。归约/扫描
+            要传 ``red_len * red_stride``——它们会**越过视图本身**去读底层存储。
+
+    Returns:
+        宿主上的同形视图：基址挪到视图起点，所以 ``offset`` 归零。
+
+    Raises:
+        ShapeError: 来源在宿主上，或要搬的字节数不是正数。
+        RtError: 驱动拒绝拷贝。
+    """
+    if not is_device(arr):
+        raise ShapeError("dev.to_host_window: source is already on the host")
+    span = int(arr.nbytes)
+    want = span if nbytes is None else max(int(nbytes), span)
+    if want <= 0:
+        raise ShapeError(f"dev.to_host_window: {arr.shape} has an empty window")
+    rt = runtime()
+    host_buf = HostBuffer(rt.cudart, want)
+    rt.cudart.copy_d2h(host_buf.ptr, _addr(arr), want, rt.stream.handle)
+    _STATS["d2h_bytes"] += want
+    _STATS["bridges"] += 1
+    block = _block_type(want).from_address(host_buf.ptr)
+    storage = xt.Storage(block, want, "cpu", False, host_buf)
+    return xt.Array(storage, arr.shape, arr.strides, arr.dtype, 0)
 
 
 def to_host(arr: xt.Array) -> xt.Array:
@@ -497,4 +553,5 @@ def copy_into(dst: xt.Array, src: xt.Array) -> None:
 
 __all__ = ["DEFAULT_TAG", "ENV_VAR", "alloc", "cast", "copy_into", "enabled", "fill",
            "is_device", "reset_stats", "runtime", "set_runtime", "stats", "to_device",
-           "to_host", "to_host_span", "zeros"]
+           "to_host", "to_host_span", "to_host_storage", "to_host_window", "zeros"]
+
