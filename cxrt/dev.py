@@ -400,6 +400,38 @@ def to_host_window(arr: xt.Array, nbytes: int | None = None) -> xt.Array:
     return xt.Array(storage, arr.shape, arr.strides, arr.dtype, 0)
 
 
+#: 懒建的 cublas GEMM 面；`False` 表示试过但不可用。
+_GEMM: Any = None
+
+
+def addr(arr: xt.Array) -> int:
+    """返回视图起点的设备字节地址。
+
+    Args:
+        arr: 设备数组（视图也行）。
+
+    Returns:
+        裸地址，给 C ABI 当指针用。
+    """
+    return _addr(arr)
+
+
+def gemm_ops() -> Any:
+    """懒建（并缓存）cublas GEMM 面。
+
+    Returns:
+        ``cxrt.linalg.GemmOps``；库不可用时返回 ``None``，调用方退回宿主往返。
+    """
+    global _GEMM
+    if _GEMM is None:
+        try:
+            from cxrt import linalg
+            _GEMM = linalg.GemmOps(linalg.Cublas())
+        except Exception:
+            _GEMM = False
+    return _GEMM or None
+
+
 def to_host(arr: xt.Array) -> xt.Array:
     """把设备数组拷回宿主。
 
@@ -553,5 +585,5 @@ def copy_into(dst: xt.Array, src: xt.Array) -> None:
 
 __all__ = ["DEFAULT_TAG", "ENV_VAR", "alloc", "cast", "copy_into", "enabled", "fill",
            "is_device", "reset_stats", "runtime", "set_runtime", "stats", "to_device",
-           "to_host", "to_host_span", "to_host_storage", "to_host_window", "zeros"]
+           "addr", "gemm_ops", "to_host", "to_host_span", "to_host_storage", "to_host_window", "zeros"]
 

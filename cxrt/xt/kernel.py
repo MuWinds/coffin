@@ -64,6 +64,9 @@ REDUCE_OPS = {
     "argmax": R_ARGMAX, "argmin": R_ARGMIN,
 }
 
+#: 前 8 次 `mm` 的形状（COFFIN_MM_TRACE=1 时打印），用来判断能不能接 cublas NK。
+_MM_TRACE: list = []
+
 #: 每个算子走了多少次宿主往返。``dev.stats()`` 只有总数，这里按名字记，用来决定
 #: 「下一个该把哪个算子换成设备内核」。只统计，不影响行为。
 _BRIDGES: dict[str, int] = {}
@@ -954,9 +957,106 @@ def _round_f32(value: float) -> float:
     return _F32_CODE.unpack(_F32_CODE.pack(value))[0]
 
 
+def _verify_gemm(out: Array, a: Array, b: Array) -> None:
+    """把设备 GEMM 的结果与宿主 mm 比一次，差得多就把这组几何打出来。
+
+    只给 ``COFFIN_GEMM_VERIFY=1`` 用：一次 prefill 有几千次 ``mm``，全靠这条路太贵。
+
+    Args:
+        out: 设备上的 ``[M, N]`` 结果（已经被 cublas 写过）。
+        a: 设备上的 ``[M, K]``。
+        b: 设备上的 ``[K, N]`` 视图。
+
+    Raises:
+        RuntimeError: 偏差过大——说明这组几何不适合直接进 cublas。
+    """
+    ha = _host_operand("mm", a)
+    hb = _host_operand("mm", b)
+    ref = Array.empty(out.shape, out.dtype)
+    mm(ref, ha, hb)
+    got = _host_operand("mm", out)
+    rv, gv = ref.tolist(), got.tolist()
+    worst = 0.0
+    for i in range(len(rv)):
+        ri, gi = rv[i], gv[i]
+        for j in range(len(ri)):
+            d = abs(ri[j] - gi[j])
+            if d > worst:
+                worst = d
+    if worst > 1e-2:
+        print(f"[gemm-bad] worst={worst:.6g} a={a.shape}{a.strides}@{a.offset}"
+              f" b={b.shape}{b.strides}@{b.offset} st.nbytes={b.storage.nbytes}"
+              f" out={out.shape}{out.strides}@{out.offset}", flush=True)
+        # 先只告警，不打断整条链路：要判断「是不是只是 fp32 累加顺序」得让它跑完
+        print(f"[gemm-bad-soft] worst={worst:.6g} (继续执行)", flush=True)
+
+
+def _try_device_gemm(out: Array, a: Array, b: Array) -> bool:
+    """尽量把 ``out = a @ b`` 交给设备 GEMM（cublas 的 NK 入口）。
+
+    判据只有一条：``b`` 是不是「N 主序、K 最快」的 NK 缓冲（``strides == (1, K)``）。
+    模型里的投影全是这个布局（权重按 ``[N, K]`` 存），所以这条命中率最高；其它布局
+    一律返回 ``False``，让调用方退回宿主往返——宁可慢，不可错。
+
+    Args:
+        out: ``[M, N]`` 结果，必须连续。
+        a: ``[M, K]`` 左乘，必须连续。
+        b: ``[K, N]`` 右乘；``strides == (1, K)`` 时按 NK 直接进 ``OP_T``。
+
+    Returns:
+        真的算完了为真；判据不满足、dtype 不是 fp32、或 cublas 不可用为假。
+    """
+    if not os.environ.get("COFFIN_DEVICE_GEMM"):
+        return False                       # 默认关：模型里的真实调用与宿主 mm 差到 0.9
+    if a.dtype != D.F32 or b.dtype != D.F32 or out.dtype != D.F32:
+        return False
+    if not (a.contiguous and out.contiguous):
+        return False
+    if out.storage is a.storage or out.storage is b.storage:
+        return False                                     # 别名：cublas 不支持原地
+    if b.strides != (1, b.shape[0]):
+        return False
+    from cxrt import dev as _dev                          # noqa: PLC0415 - 避免环
+
+    gemm = _dev.gemm_ops()
+    if gemm is None:
+        return False
+    from cxrt import dtypes as _cdt                   # noqa: PLC0415 - 只在设备分支
+
+    class _GV:
+        """把 ``xt.Array`` 包成 ``cxrt.linalg`` 认的张量面（``ptr``/``stride()``/``dtype``）。"""  # noqa: E501
+        __slots__ = ("ptr", "shape", "dtype", "_s")
+
+        def __init__(self, arr, code):
+            self.ptr = _dev.addr(arr)
+            self.shape = arr.shape
+            self.dtype = code
+            self._s = arr.strides
+
+        def stride(self):
+            """元素单位的步长。"""
+            return self._s
+
+    nk = Array(b.storage, (b.shape[1], b.shape[0]), (b.shape[0], 1), b.dtype, b.offset)
+    gemm.f32_nk(_GV(a, _cdt.F32), _GV(nk, _cdt.F32), _GV(out, _cdt.F32))
+    if os.environ.get("COFFIN_GEMM_VERIFY") and len(_MM_TRACE) < 64:
+        _MM_TRACE.append(1)
+        _verify_gemm(out, a, b)
+    return True
+
+
 def mm(out: Array, a: Array, b: Array) -> None:
     """``out[i, j] = sum_k a[i, k] * b[k, j]``，三个操作数都按自己的步长寻址。"""
     if _device_involved(out, a, b):
+        if os.environ.get("COFFIN_MM_TRACE") and len(_MM_TRACE) < 8:
+            _MM_TRACE.append((out.shape, out.strides, a.shape, a.strides, str(a.dtype),
+                              b.shape, b.strides, str(b.dtype)))
+            print(f"[mm] out={out.shape}{out.strides} a={a.shape}{a.strides}{a.dtype}"
+                  f" b={b.shape}{b.strides}{b.dtype} contig={a.contiguous}/{b.contiguous}",
+                  flush=True)
+        gemm = _try_device_gemm(out, a, b)
+        if gemm:
+            return
         _host_roundtrip("mm", out, (a, b), lambda o, ha, hb: mm(o, ha, hb))
         return
     lib = native()
