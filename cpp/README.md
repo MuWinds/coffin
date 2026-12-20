@@ -40,9 +40,11 @@ cpp/build/bin/bench_backend                                         # 后端性�
     QSA 稀疏 indexer、ngram/PLE、vision 未实现（注意力走稠密 GQA 回退）。
   * **Qwen-Image-2.1**（`qwenimage.hpp` + `qwenimage/*.hpp`）：FlowMatch 调度器、文本塔（纯文本）、
     32 层 single-stream DiT、VAE 编解码、`Pipeline::t2i()` 端到端（含内置 BPE 分词）、`i2i` 简化路径、
-    最小 PNG/PPM 图像 IO；`coffin-qwenimage` CLI。缺口：Qwen3-VL 视觉塔/patch merger/图像槽位。
+    最小 PNG/PPM 图像 IO；`coffin-qwenimage` CLI。已支持多分片 safetensors（`index.json` + glob）、
+    `model.` 前缀别名、tokenizer 多路径回退、负向提示/CFG 双分支。缺口：Qwen3-VL 视觉塔/patch merger/图像槽位。
   * **MOSS-Image**（`mossimage*.hpp`）：FlowMatch V2 调度器、TextTower、adaLN DiT、FLUX.2 VAE 解码器、
-    `Pipeline` 出图与 PNG/PPM 图像 IO；`coffin-mossimage` CLI。缺口：真实大权重/分片加载与部分跳过层优化。
+    `Pipeline` 出图与 PNG/PPM 图像 IO；`coffin-mossimage` CLI。已支持多分片加载、`model.` 前缀别名、
+    `skip_layer` 真跳过（uncond 分支跳块）、`multistep2` 二阶采样器、tokenizer 多路径回退。
 * **权重**：直接读 BF16/F16/F32 safetensors；`int8-nk`（每输出行一个 fp32 scale 的对称 int8）
   内存权重或磁盘预量化目录（`quant_index.json`，格式 `coffin-int8-nk-v1`，与 Python 版 `quant_disk.py` 兼容）。
 
@@ -133,9 +135,11 @@ cpp/build/bin/coffin-quantize --input .\Qwen3.5-4B --output .\Qwen3.5-4B-int8 [-
 
 ```powershell
 cpp/build/bin/coffin-qwenimage -m .\Qwen-Image-2.1 --prompt "a red fox in snow" `
-    --size 1024x1024 --steps 4 --seed 7 --out fox.png [--image src.png] [--negative "..."]
+    --size 1024x1024 --steps 4 --seed 7 --out fox.png [--image src.png] `
+    [--negative "blurry"] [--guidance 3.0]
 cpp/build/bin/coffin-mossimage -m .\MOSS-Image --prompt "a cat" `
-    --height 512 --width 512 --steps 20 --seed 7 --guidance 3.0 --out cat.png
+    --height 512 --width 512 --steps 20 --seed 7 --guidance 3.0 `
+    [--solver euler|multistep2] [--skip-layer 22] --out cat.png
 ```
 
 输出格式按 `--out` 扩展名选择 `.png`（内置 zlib stored 块 + CRC32/Adler32）或 `.ppm`。
@@ -218,9 +222,10 @@ C++ 侧的图像输入值类型在 `include/coffin/mm.hpp`（实现 `src/mm.cpp`
 
 ## 测试
 
-`cpp/build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **141** 条用例：
-核心/JSON/dtype/tensor、全部 CPU 算子（对照 Python golden）、safetensors/int8 量化/权重加载、
-分页 KV 缓存/基数树/块管理、LLMEngine 调度与采样、Qwen3.5 稠密/MoE/Vision/MTP（golden）、
+`cpp/build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **163** 条用例：
+核心/JSON/dtype/tensor、全部 CPU 算子（对照 Python golden）、safetensors/int8 量化/权重加载（含多分片
+`index.json` 与前缀别名）、分页 KV 缓存/基数树/块管理、LLMEngine 调度与采样、Qwen3.5 稠密/MoE/Vision/MTP（golden）、
 多模态输入辅助函数与引擎端到端（注入区分、分块/整段一致、digest 前缀隔离、重复一致、纯文本回归）、
-Qwen4-Exp（golden）、
-Qwen-Image 与 MOSS-Image 各模块（golden + 端到端小图）、分词/对话协议/OpenAI 路由、后端选择。
+投机解码校验闭环（Qwen3.5/Qwen4-Exp 调度，贪心一致性）、
+Qwen4-Exp（golden）、Qwen-Image 与 MOSS-Image 各模块（golden + 端到端小图 + 层跳过/二阶采样/CFG 路径）、
+分词/对话协议/OpenAI 路由、后端选择。

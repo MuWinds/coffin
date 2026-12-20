@@ -99,8 +99,8 @@ C++ 实现是独立成体系的：不依赖 Python 运行时、不提供 Python 
 | Qwen3.5 Vision tower | ✅ | ✅ 独立 `VisionTower`（patch/pos embed 双线性重采样、2D RoPE、ViT 块、merger）fp32 精确对齐；**多模态调度已接入**：`MMInput`（嵌入/三维 mRoPE 位置/rope_delta/digest/spans）随 `Sequence` 调度，占位位置注入嵌入、全注意力按三轴 mRoPE 旋转，前缀缓存按 digest 媒体 id 加盐；文本模型暂不自带 ViT 权重加载，调用方先跑塔再传入嵌入；无 resize/补边/多帧预处理 |
 | Qwen3.5 MTP / 投机解码 | ✅ | 🟡 模型侧 `has_mtp()`/`mtp_step()`（独立草稿 KV 池）+ 引擎单流投机闭环：草稿链、主模型一次前向校验 K+1、贪心接受/拒绝、部分接受回滚线性状态与 KV 游标、EOS/max_tokens 截断、草稿/接受/轮数统计；`--spec-k` 开关。多模态请求自动退回普通解码。**批量投机（`spec_step_batch`）、图捕获未移植；`max_num_seqs>1` 明确拒绝** |
 | Qwen4-Exp 模型族 | ✅ | 🟡 P0 文本主链路完成并注册（`qwen4exp`）：config、GatedResidual 多流残差、分组零中心 RMSNorm、GDN、稠密 GQA 回退、MoE、RoPE、PagedKVCache、snapshot/restore；tiny golden 20/20 token 一致（参考为同公式 torch 镜像）。MTP 草稿头按 `mtp.py` 规格装载（两条投影分支 + 一层草稿 decoder + 末端 mixer，注意力走稠密 GQA 回退），缺 `mtp.*` 权重时清晰报错；**QSA 稀疏 indexer、ngram/PLE、vision 未实现；MTP 草稿步无夹具数值对拍，attention 层为稠密回退** |
-| Qwen-Image 扩散管线 | ✅ | 🟡 调度器 / VAE / DiT / Text（纯文本塔）对齐 tiny golden；`Pipeline::t2i` 端到端出图（`coffin-qwenimage`，复用 `coffin::Tokenizer`）；`i2i` 为简化路径（VAE latent 条件）；**Qwen3-VL 视觉塔/patch merger/图像槽位未实现；真实大权重未联调** |
-| MOSS-Image 扩散管线 | ✅ | 🟡 Scheduler / TextTower / DiT / VAE / Pipeline 对齐 tiny golden（5/5 测试通过）；`coffin-mossimage` CLI；**真实大权重/分片加载、skip_layer 实际跳过、multistep2 未实现** |
+| Qwen-Image 扩散管线 | ✅ | 🟡 调度器 / VAE / DiT / Text（纯文本塔）对齐 tiny golden；`Pipeline::t2i` 端到端出图（`coffin-qwenimage`，复用 `coffin::Tokenizer`）；**已实现**：多分片 safetensors（`index.json` + glob）、`model.` 前缀别名、tokenizer 多路径回退、负向提示/CFG 双分支；`i2i` 为简化路径（VAE latent 条件）。**未实现**：Qwen3-VL 视觉塔/patch merger/图像槽位；真实大权重未在本机/集群联调（见 `docs/IMAGE-REAL-BENCH.md`） |
+| MOSS-Image 扩散管线 | ✅ | 🟡 Scheduler / TextTower / DiT / VAE / Pipeline 对齐 tiny golden；`coffin-mossimage` CLI。**已实现**：多分片加载（`index.json` + glob）、`model.` 前缀别名、`skip_layer` 真跳过（uncond 分支跳块）、`multistep2` 二阶采样器接入管线/CLI、tokenizer 多路径回退；真实大权重未在本机/集群联调（见 `docs/IMAGE-REAL-BENCH.md`） |
 | TP / EP / PP 分布式并行、运行时 socket 分层 | ✅ | ⏳ 未迁移（服务端进程内嵌引擎） |
 | 分桶图捕获、GPU 性能优化 | ✅ | ⏳ 未迁移（`capture/graph_ready` 保留空实现） |
 
