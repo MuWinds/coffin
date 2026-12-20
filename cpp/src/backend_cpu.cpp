@@ -77,18 +77,12 @@ void CpuBackend::linear(const LinearWeight& w, const float* x, int64_t m, float*
         for (int64_t o = jb; o < jend; ++o) {
           const float* wr = wt + o * w.k;
           if (w.k >= 16) {
-            // Independent accumulators hide FMA latency on real hidden sizes;
-            // small shapes retain the original order.
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-            int64_t kk = 0;
-            for (; kk + 3 < w.k; kk += 4) {
-              a0 += xr[kk] * wr[kk];
-              a1 += xr[kk + 1] * wr[kk + 1];
-              a2 += xr[kk + 2] * wr[kk + 2];
-              a3 += xr[kk + 3] * wr[kk + 3];
-            }
-            for (; kk < w.k; ++kk) a0 += xr[kk] * wr[kk];
-            orow[o] = (a0 + a1) + (a2 + a3);
+            float acc = 0.0f;
+#ifdef _OPENMP
+#pragma omp simd reduction(+ : acc)
+#endif
+            for (int64_t kk = 0; kk < w.k; ++kk) acc += xr[kk] * wr[kk];
+            orow[o] = acc;
           } else {
             float acc = 0.0f;
             for (int64_t kk = 0; kk < w.k; ++kk) acc += xr[kk] * wr[kk];

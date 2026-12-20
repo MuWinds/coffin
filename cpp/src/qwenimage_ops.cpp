@@ -74,18 +74,14 @@ void gemm_nt(const float* x, const float* w, float* out, int64_t m, int64_t n, i
       for (int64_t j = j0; j < j1; ++j) {
         const float* wr = w + j * k;
         if (k >= 16) {
-          // Four independent accumulators hide FMA latency on real dims (k=4096);
+          // SIMD reduction vectorizes the dot product on real dims (k=4096);
           // tiny shapes keep the original single-accumulator order for exact tests.
-          float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-          int64_t p = 0;
-          for (; p + 3 < k; p += 4) {
-            a0 += xr[p] * wr[p];
-            a1 += xr[p + 1] * wr[p + 1];
-            a2 += xr[p + 2] * wr[p + 2];
-            a3 += xr[p + 3] * wr[p + 3];
-          }
-          for (; p < k; ++p) a0 += xr[p] * wr[p];
-          or_[j] = (a0 + a1) + (a2 + a3);
+          float acc = 0.0f;
+#if defined(_OPENMP)
+#pragma omp simd reduction(+ : acc)
+#endif
+          for (int64_t p = 0; p < k; ++p) acc += xr[p] * wr[p];
+          or_[j] = acc;
         } else {
           float acc = 0.0f;
           for (int64_t p = 0; p < k; ++p) acc += xr[p] * wr[p];
@@ -121,16 +117,10 @@ void gemm_nn(const float* a, const float* b, float* c, int64_t m, int64_t n, int
       for (int64_t j = j0; j < j1; ++j) {
         float acc = 0.0f;
         if (k >= 16) {
-          float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-          int64_t p = 0;
-          for (; p + 3 < k; p += 4) {
-            a0 += ar[p] * b[p * n + j];
-            a1 += ar[p + 1] * b[(p + 1) * n + j];
-            a2 += ar[p + 2] * b[(p + 2) * n + j];
-            a3 += ar[p + 3] * b[(p + 3) * n + j];
-          }
-          for (; p < k; ++p) a0 += ar[p] * b[p * n + j];
-          acc = (a0 + a1) + (a2 + a3);
+#if defined(_OPENMP)
+#pragma omp simd reduction(+ : acc)
+#endif
+          for (int64_t p = 0; p < k; ++p) acc += ar[p] * b[p * n + j];
         } else {
           for (int64_t p = 0; p < k; ++p) acc += ar[p] * b[p * n + j];
         }
