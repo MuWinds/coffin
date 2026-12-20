@@ -298,11 +298,22 @@ Tokenizer Tokenizer::from_json(const Json& j) {
 
   if (model.contains("merges")) {
     for (const Json& mg : model["merges"].items()) {
-      std::string m = mg.as_string();
-      size_t sp = m.find(' ');
-      if (sp == std::string::npos) continue;
-      std::string a = m.substr(0, sp);
-      std::string b = m.substr(sp + 1);
+      // Two on-disk encodings are seen in the wild: legacy "a b" strings and
+      // the newer tokenizers format [["a","b"], ...].
+      std::string a, b;
+      if (mg.is_string()) {
+        const std::string m = mg.as_string();
+        size_t sp = m.find(' ');
+        if (sp == std::string::npos) continue;
+        a = m.substr(0, sp);
+        b = m.substr(sp + 1);
+      } else if (mg.is_array() && mg.size() >= 2 && mg[0].is_string() &&
+                 mg[1].is_string()) {
+        a = mg[0].as_string();
+        b = mg[1].as_string();
+      } else {
+        continue;
+      }
       t.merges_.push_back({a, b});
       t.merge_rank_[a + "\x1f" + b] = static_cast<int>(t.merges_.size()) - 1;
     }

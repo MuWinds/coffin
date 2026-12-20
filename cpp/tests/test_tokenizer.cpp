@@ -92,6 +92,29 @@ TEST(tokenizer_bpe_merges) {
   CHECK_EQ(t.encode("hello world"), (std::vector<int>{259, 264}));
 }
 
+TEST(tokenizer_bpe_merges_pair_arrays) {
+  // Real HuggingFace tokenizers serialize merges as [["a","b"], ...], while
+  // older fixtures use "a b" strings. Both must produce identical encodings.
+  Json j = Json::parse_file(fixture_dir() + "/tokenizer.json");
+  Json legacy = j["model"]["merges"];
+  Json pairs = Json::array();
+  for (const Json& mg : legacy.items()) {
+    const std::string m = mg.as_string();
+    const size_t sp = m.find(' ');
+    CHECK(sp != std::string::npos);
+    Json pair = Json::array();
+    pair.push_back(m.substr(0, sp));
+    pair.push_back(m.substr(sp + 1));
+    pairs.push_back(std::move(pair));
+  }
+  j["model"]["merges"] = std::move(pairs);
+  Tokenizer from_pairs = Tokenizer::from_json(j);
+  Tokenizer from_strings = Tokenizer::load(fixture_dir());
+  for (const std::string& s : {"hello", "hello world", "你好", "hello, hi!"}) {
+    CHECK_EQ(from_pairs.encode(s), from_strings.encode(s));
+  }
+}
+
 TEST(tokenizer_special_split_and_decode) {
   Tokenizer t = Tokenizer::load(fixture_dir());
   int sid = t.token_to_id("<|im_start|>");
