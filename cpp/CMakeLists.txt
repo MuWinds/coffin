@@ -23,12 +23,19 @@ option(COFFIN_NATIVE "Compile with -march=native" OFF)
 
 find_package(Threads REQUIRED)
 
+# Optional OpenMP: when found it backs the #ifdef _OPENMP parallel pragmas in the
+# image-model pipelines. Missing OpenMP is non-fatal; the build keeps threads only.
+find_package(OpenMP)
+
 file(GLOB COFFIN_LIB_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 
 add_library(coffin STATIC ${COFFIN_LIB_SOURCES})
 target_include_directories(coffin PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(coffin PUBLIC Threads::Threads)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(coffin PUBLIC OpenMP::OpenMP_CXX)
+endif()
 if(WIN32)
   target_link_libraries(coffin PUBLIC ws2_32)
 endif()
@@ -64,10 +71,10 @@ if(COFFIN_BUILD_TOOLS)
     if(NOT MSVC)
       target_compile_options(${tool_name} PRIVATE -Wall -Wextra -Wno-unused-parameter)
     endif()
-    if(WIN32)
-      set_target_properties(${tool_name} PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-    endif()
+    # Keep every platform's executables under ${BUILD_DIR}/bin, matching the layout
+    # the cluster scripts look for (Linux included).
+    set_target_properties(${tool_name} PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
   endforeach()
 endif()
 
@@ -83,10 +90,8 @@ if(COFFIN_BUILD_TESTS)
     if(NOT MSVC)
       target_compile_options(coffin-tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
     endif()
-    if(WIN32)
-      set_target_properties(coffin-tests PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-    endif()
+    set_target_properties(coffin-tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     enable_testing()
     add_test(NAME coffin-tests COMMAND coffin-tests)
   endif()
