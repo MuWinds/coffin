@@ -189,6 +189,20 @@ void rope_interleaved(std::vector<float>& q, std::vector<float>& k, int J, int n
 
 }  // namespace
 
+void residual_gate_add(float* x, const float* y, const float* base,
+                       const float* delta, int64_t rows, int64_t dim,
+                       int64_t prefix) {
+  // 对齐 Python 两段式：先全序列叠加基础门，再对目标段叠加 delta 门。
+  for (int64_t j = 0; j < rows; ++j) {
+    for (int64_t k = 0; k < dim; ++k)
+      x[j * dim + k] += y[j * dim + k] * base[k];
+  }
+  for (int64_t j = prefix; j < rows; ++j) {
+    for (int64_t k = 0; k < dim; ++k)
+      x[j * dim + k] += y[j * dim + k] * delta[k];
+  }
+}
+
 Dit::Dit(const std::string& transformer_dir, bool /*verbose*/) {
   impl_ = std::make_unique<Impl>();
   Impl& p = *impl_;
@@ -398,12 +412,9 @@ TensorF Dit::forward(const TensorF& joint, const TensorF& ctx, float t, const Di
     FTensor oproj = alloc_t({J, dim});
     gemm_nt(out_att.data(), blk.out.f32(), oproj.f32(), J, dim, dim);
 
-    // Residual: gate[0] prefix, gate[1] target delta.
-    for (int j = 0; j < J; ++j) {
-      const float* g = (j < plan.prefix ? mod.gate[0].data() : mod.gate[1].data());
-      for (int k = 0; k < dim; ++k)
-        xj[j * dim + k] += oproj.data[j * dim + k] * g[k];
-    }
+    // 注意力残差：prefix 段 gate[0]，target 段 gate[0]+gate[1]。
+    residual_gate_add(xj.data(), oproj.data.data(), mod.gate[0].data(),
+                      mod.gate[1].data(), J, dim, plan.prefix);
 
     // MLP.
     std::vector<float> n2(J * dim);
@@ -422,11 +433,9 @@ TensorF Dit::forward(const TensorF& joint, const TensorF& ctx, float t, const Di
     FTensor ymlp = alloc_t({J, dim});
     gemm_nt(gate.data(), blk.down.f32(), ymlp.f32(), J, dim, inter);
 
-    for (int j = 0; j < J; ++j) {
-      const float* g = (j < plan.prefix ? mod.gate[2].data() : mod.gate[3].data());
-      for (int k = 0; k < dim; ++k)
-        xj[j * dim + k] += ymlp.data[j * dim + k] * g[k];
-    }
+    // MLP 残差：prefix 段 gate[2]，target 段 gate[2]+gate[3]。
+    residual_gate_add(xj.data(), ymlp.data.data(), mod.gate[2].data(),
+                      mod.gate[3].data(), J, dim, plan.prefix);
   }
 
   // Final: LN * head scale, target segment -> proj_out.

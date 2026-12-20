@@ -51,6 +51,12 @@ void rmsnorm(const float* x, const float* gain, int64_t rows, int64_t width, flo
 void layernorm(const float* x, const float* gain, const float* bias, int64_t rows,
                int64_t width, float eps, float* out);
 
+// 残差门控叠加（对齐 dit.py 481-482 / 492-493）：前缀段 x += base*y，目标段
+// 再叠加 delta 门，净效果 x += (base+delta)*y；基础门 base 不可在目标段漏掉。
+void residual_gate_add(float* x, const float* y, const float* base,
+                       const float* delta, int64_t rows, int64_t dim,
+                       int64_t prefix);
+
 inline float silu_f(float x) { return x / (1.0f + std::exp(-x)); }
 inline float gelu_tanh_f(float x) {
   const float k = 0.7978845608028654f;  // sqrt(2/pi)

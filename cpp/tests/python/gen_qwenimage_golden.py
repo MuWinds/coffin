@@ -511,7 +511,10 @@ def dit_forward(W, x, ctx, t, plan):
             scores = torch.softmax(scores, dim=-1)
             out_att[:, h, :] = scores @ v[:, h, :]
         oproj = out_att.reshape(J, dim) @ W[b + "attn.to_out.0.weight"].t()
-        g = torch.stack([gate[0] if j < plan["prefix"] else gate[1] for j in range(J)])
+        # 对齐 dit.py 481-482：全序列先叠基础门 gate[0]，目标段再叠 delta 门
+        # gate[1]；prefix 段为 gate[0]，target 段为 gate[0]+gate[1]。
+        g = torch.stack([gate[0] if j < plan["prefix"] else gate[0] + gate[1]
+                         for j in range(J)])
         xj = xj + oproj * g
 
         n2 = torch.nn.functional.layer_norm(xj, [dim])
@@ -521,7 +524,9 @@ def dit_forward(W, x, ctx, t, plan):
         up = bb @ W[b + "img_mlp.proj.weight"].t()
         act = gg * up
         ymlp = act @ W[b + "img_mlp.out.weight"].t()
-        g2 = torch.stack([gate[2] if j < plan["prefix"] else gate[3] for j in range(J)])
+        # 对齐 dit.py 492-493：prefix 段 gate[2]，target 段 gate[2]+gate[3]。
+        g2 = torch.stack([gate[2] if j < plan["prefix"] else gate[2] + gate[3]
+                          for j in range(J)])
         xj = xj + ymlp * g2
 
     yn = torch.nn.functional.layer_norm(xj, [dim]) * head

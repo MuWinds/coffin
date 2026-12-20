@@ -9,6 +9,10 @@
 #include <numeric>
 #include <stdexcept>
 
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
 namespace coffin {
 namespace qwenimage {
 
@@ -52,7 +56,30 @@ Json read_json_file(const std::string& path) { return Json::parse_file(path); }
 // GEMM
 // ---------------------------------------------------------------------------
 
+// 输出列分块宽度：W 子块常驻 L2，被全部 m 行复用，避免多线程重复扫描整块权重。
+constexpr int64_t kGemmTileN = 64;
+
 void gemm_nt(const float* x, const float* w, float* out, int64_t m, int64_t n, int64_t k) {
+#if defined(_OPENMP)
+  // 按输出列 j 分块并行：块内 W 子块驻留 L2 被所有 token 复用，x 行沿 k 连续读；
+  // 每个输出的 k 累加顺序与串行版一致，数值等价。未开 OpenMP 时走下方串行实现。
+  const int64_t nb = (n + kGemmTileN - 1) / kGemmTileN;
+  #pragma omp parallel for schedule(static)
+  for (int64_t bb = 0; bb < nb; ++bb) {
+    const int64_t j0 = bb * kGemmTileN;
+    const int64_t j1 = std::min(n, j0 + kGemmTileN);
+    for (int64_t i = 0; i < m; ++i) {
+      const float* xr = x + i * k;
+      float* or_ = out + i * n;
+      for (int64_t j = j0; j < j1; ++j) {
+        const float* wr = w + j * k;
+        float acc = 0.0f;
+        for (int64_t p = 0; p < k; ++p) acc += xr[p] * wr[p];
+        or_[j] = acc;
+      }
+    }
+  }
+#else
   for (int64_t i = 0; i < m; ++i) {
     for (int64_t j = 0; j < n; ++j) {
       float acc = 0.0f;
@@ -62,9 +89,28 @@ void gemm_nt(const float* x, const float* w, float* out, int64_t m, int64_t n, i
       out[i * n + j] = acc;
     }
   }
+#endif
 }
 
 void gemm_nn(const float* a, const float* b, float* c, int64_t m, int64_t n, int64_t k) {
+#if defined(_OPENMP)
+  // 同样按输出列 j 分块并行：B 行主序，子块内沿 p 连续访问；累加顺序不变。
+  const int64_t nb = (n + kGemmTileN - 1) / kGemmTileN;
+  #pragma omp parallel for schedule(static)
+  for (int64_t bb = 0; bb < nb; ++bb) {
+    const int64_t j0 = bb * kGemmTileN;
+    const int64_t j1 = std::min(n, j0 + kGemmTileN);
+    for (int64_t i = 0; i < m; ++i) {
+      const float* ar = a + i * k;
+      float* cr = c + i * n;
+      for (int64_t j = j0; j < j1; ++j) {
+        float acc = 0.0f;
+        for (int64_t p = 0; p < k; ++p) acc += ar[p] * b[p * n + j];
+        cr[j] = acc;
+      }
+    }
+  }
+#else
   for (int64_t i = 0; i < m; ++i) {
     for (int64_t j = 0; j < n; ++j) {
       float acc = 0.0f;
@@ -72,6 +118,7 @@ void gemm_nn(const float* a, const float* b, float* c, int64_t m, int64_t n, int
       c[i * n + j] = acc;
     }
   }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +204,10 @@ int64_t coord_index(const std::vector<int64_t>& shape, const std::vector<int64_t
 void conv3x3(const FTensor& x, const FTensor& w, const FTensor& b, FTensor& out) {
   int64_t cin = x.size(0), h = x.size(1), wd = x.size(2);
   int64_t cout = w.size(0);
+#if defined(_OPENMP)
+  // 输出通道互相独立，外层按 o 切分；各单元内部累加顺序不变。
+  #pragma omp parallel for schedule(static)
+#endif
   for (int64_t o = 0; o < cout; ++o) {
     float bias = b.empty() ? 0.0f : b.data[o];
     for (int64_t i = 0; i < h; ++i) {
@@ -185,6 +236,9 @@ void conv1x1(const FTensor& x, const FTensor& w, const FTensor& b, FTensor& out)
   int64_t cin = x.size(0), h = x.size(1), wd = x.size(2);
   int64_t cout = w.size(0);
   int64_t n = h * wd;
+#if defined(_OPENMP)
+  #pragma omp parallel for schedule(static)
+#endif
   for (int64_t o = 0; o < cout; ++o) {
     float bias = b.empty() ? 0.0f : b.data[o];
     for (int64_t p = 0; p < n; ++p) {

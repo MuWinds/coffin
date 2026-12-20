@@ -7,6 +7,8 @@
 #include "coffin/json.hpp"
 #include "coffin/qwenimage.hpp"
 
+#include "../src/qwenimage_internal.hpp"
+
 #include <cmath>
 #include <filesystem>
 #include <string>
@@ -89,6 +91,80 @@ TEST(qwenimage_dit_matches_golden) {
 
   TensorF out = dit.forward(x, ctx, static_cast<float>(d["t"].as_number()), plan);
   CHECK_VEC_NEAR(out.data, float_array(d["out"]), 1e-3f);
+}
+
+TEST(qwenimage_gemm_tiled_matches_serial_reference) {
+  // 守的不变量：分块 OpenMP 路径（未开 OpenMP 时为串行回退）每个输出的 k
+  // 累加顺序与串行参考一致，不允许跨线程归约重排引入数值差。
+  const int64_t m = 5, n = 6, k = 7;
+  std::vector<float> a(m * k), w(n * k), b(k * n);
+  for (int64_t i = 0; i < m; ++i)
+    for (int64_t p = 0; p < k; ++p)
+      a[i * k + p] = static_cast<float>(((i * 13 + p * 7) % 11) - 5) * 0.1f;
+  for (int64_t j = 0; j < n; ++j)
+    for (int64_t p = 0; p < k; ++p)
+      w[j * k + p] = static_cast<float>(((j * 11 + p * 5) % 13) - 6) * 0.1f;
+  for (int64_t p = 0; p < k; ++p)
+    for (int64_t j = 0; j < n; ++j)
+      b[p * n + j] = static_cast<float>(((p * 17 + j * 3) % 10) - 5) * 0.1f;
+
+  std::vector<float> nt(m * n), nn(m * n);
+  gemm_nt(a.data(), w.data(), nt.data(), m, n, k);
+  gemm_nn(a.data(), b.data(), nn.data(), m, n, k);
+
+  for (int64_t i = 0; i < m; ++i) {
+    for (int64_t j = 0; j < n; ++j) {
+      float ref_nt = 0.0f, ref_nn = 0.0f;
+      for (int64_t p = 0; p < k; ++p) {
+        ref_nt += a[i * k + p] * w[j * k + p];
+        ref_nn += a[i * k + p] * b[p * n + j];
+      }
+      CHECK_NEAR(nt[i * n + j], ref_nt, 1e-6f);
+      CHECK_NEAR(nn[i * n + j], ref_nn, 1e-6f);
+    }
+  }
+}
+
+TEST(qwenimage_dit_residual_gate_target_keeps_base) {
+  // 守的不变量：目标段残差必须在基础门之上再叠 delta 门；回退成只叠 delta
+  // 门（旧实现）时，下面的期望值对不上。
+  const int64_t rows = 3, dim = 2, prefix = 1;
+  std::vector<float> x = {1, 2, 3, 4, 5, 6};
+  const std::vector<float> y = {0.5f, 1.0f, 1.0f, 0.5f, 0.2f, 0.4f};
+  const std::vector<float> base = {0.3f, 0.7f};
+  const std::vector<float> delta = {0.2f, -0.1f};
+
+  residual_gate_add(x.data(), y.data(), base.data(), delta.data(), rows, dim, prefix);
+
+  // 前缀段：x + base*y。
+  CHECK_NEAR(x[0], 1.0f + 0.3f * 0.5f, 1e-6f);
+  CHECK_NEAR(x[1], 2.0f + 0.7f * 1.0f, 1e-6f);
+  // 目标段：x + (base+delta)*y。
+  CHECK_NEAR(x[2], 3.0f + (0.3f + 0.2f) * 1.0f, 1e-6f);
+  CHECK_NEAR(x[3], 4.0f + (0.7f - 0.1f) * 0.5f, 1e-6f);
+  CHECK_NEAR(x[4], 5.0f + (0.3f + 0.2f) * 0.2f, 1e-6f);
+  CHECK_NEAR(x[5], 6.0f + (0.7f - 0.1f) * 0.4f, 1e-6f);
+}
+
+TEST(qwenimage_dit_target_segment_keeps_base_gate) {
+  // 守的不变量：目标段残差必须带基础门（gate[0]+gate[1]、gate[2]+gate[3]），
+  // 不能只叠 delta 门。golden 由修正后的参考公式生成；一旦回退成旧实现
+  // （目标段漏基础门），目标行输出就会偏离这里的参考值。
+  Json g = load_golden();
+  Json d = g["dit"];
+  Dit dit(fixture_dir("qwenimage_tiny") + "/transformer");
+
+  TensorF x = make_tensor(float_array(d["x"]), {4, 4});
+  TensorF ctx = make_tensor(float_array(d["ctx"]), {4, 8});
+  std::vector<char> mask = {0, 0, 0, 0};
+  DitPlan plan({{1, 2, 2}}, mask, 4, 10000.0f);
+
+  TensorF out = dit.forward(x, ctx, static_cast<float>(d["t"].as_number()), plan);
+  CHECK_VEC_NEAR(out.data, float_array(d["out"]), 1e-3f);
+
+  // 确定性：同输入两次前向一致，排除并行调度引入的非确定性。
+  TensorF again = dit.forward(x, ctx, static_cast<float>(d["t"].as_number()), plan);
+  CHECK_VEC_NEAR(out.data, again.data, 0.0f);
 }
 
 TEST(qwenimage_text_matches_golden) {

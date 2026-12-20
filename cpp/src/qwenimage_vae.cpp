@@ -9,6 +9,10 @@
 #include <numeric>
 #include <stdexcept>
 
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
 namespace coffin {
 namespace qwenimage {
 
@@ -110,18 +114,21 @@ Attn load_attn(const WeightStore& ws, const std::string& p) {
 void vae_norm(const FTensor& x, const std::vector<float>& gamma, float eps, FTensor& out) {
   int64_t c = x.size(0), h = x.size(1), w = x.size(2);
   out = make_t(x.shape);
-  for (int64_t i = 0; i < h; ++i) {
-    for (int64_t j = 0; j < w; ++j) {
-      float sq = 0.0f;
-      for (int64_t ch = 0; ch < c; ++ch) {
-        float v = x.data[cidx(x, {ch, i, j})];
-        sq += v * v;
-      }
-      float inv = 1.0f / std::sqrt(sq / static_cast<float>(c) + eps);
-      for (int64_t ch = 0; ch < c; ++ch) {
-        out.data[cidx(out, {ch, i, j})] =
-            x.data[cidx(x, {ch, i, j})] * inv * gamma[ch];
-      }
+#if defined(_OPENMP)
+  // 空间位置互相独立，外层按 (i,j) 摊平并行；逐位置内部累加顺序不变。
+  #pragma omp parallel for schedule(static)
+#endif
+  for (int64_t p = 0; p < h * w; ++p) {
+    int64_t i = p / w, j = p % w;
+    float sq = 0.0f;
+    for (int64_t ch = 0; ch < c; ++ch) {
+      float v = x.data[cidx(x, {ch, i, j})];
+      sq += v * v;
+    }
+    float inv = 1.0f / std::sqrt(sq / static_cast<float>(c) + eps);
+    for (int64_t ch = 0; ch < c; ++ch) {
+      out.data[cidx(out, {ch, i, j})] =
+          x.data[cidx(x, {ch, i, j})] * inv * gamma[ch];
     }
   }
 }
@@ -159,10 +166,14 @@ FTensor spatial_attn(const FTensor& x, const Attn& a) {
 
   // xn [N, C]
   std::vector<float> xn(n * c);
-  for (int64_t i = 0; i < h; ++i)
-    for (int64_t j = 0; j < w; ++j)
-      for (int64_t ch = 0; ch < c; ++ch)
-        xn[(i * w + j) * c + ch] = nrm.data[cidx(nrm, {ch, i, j})];
+#if defined(_OPENMP)
+  #pragma omp parallel for schedule(static)
+#endif
+  for (int64_t p = 0; p < n; ++p) {
+    int64_t i = p / w, j = p % w;
+    for (int64_t ch = 0; ch < c; ++ch)
+      xn[p * c + ch] = nrm.data[cidx(nrm, {ch, i, j})];
+  }
 
   auto lin = [&](const ConvWB& conv) {
     std::vector<float> out(n * c);
@@ -186,10 +197,14 @@ FTensor spatial_attn(const FTensor& x, const Attn& a) {
   gemm_nn(scores.data(), v.data(), o.data(), n, c, c);
 
   FTensor oc = make_t({c, h, w});
-  for (int64_t i = 0; i < h; ++i)
-    for (int64_t j = 0; j < w; ++j)
-      for (int64_t ch = 0; ch < c; ++ch)
-        oc.data[cidx(oc, {ch, i, j})] = o[(i * w + j) * c + ch];
+#if defined(_OPENMP)
+  #pragma omp parallel for schedule(static)
+#endif
+  for (int64_t p = 0; p < n; ++p) {
+    int64_t i = p / w, j = p % w;
+    for (int64_t ch = 0; ch < c; ++ch)
+      oc.data[cidx(oc, {ch, i, j})] = o[p * c + ch];
+  }
   FTensor res = conv_op(oc, a.o, 1);
   FTensor out = make_t(x.shape);
   for (size_t i = 0; i < out.data.size(); ++i) out.data[i] = x.data[i] + res.data[i];
@@ -201,6 +216,9 @@ FTensor avgdown(const FTensor& x, int cout, int ft, int fs, int group) {
   int64_t gcin = group / (ft * fs * fs);
   int64_t oh = h / fs, ow = w / fs;
   FTensor out = make_t({cout, oh, ow});
+#if defined(_OPENMP)
+  #pragma omp parallel for schedule(static)
+#endif
   for (int64_t co = 0; co < cout; ++co) {
     for (int64_t i = 0; i < oh; ++i) {
       for (int64_t j = 0; j < ow; ++j) {
@@ -225,6 +243,9 @@ FTensor dupup(const FTensor& x, int cout, int ft, int fs) {
   int64_t repeats = static_cast<int64_t>(cout) * ft * fs * fs / cin;
   int64_t oh = h * fs, ow = w * fs;
   FTensor out = make_t({cout, oh, ow});
+#if defined(_OPENMP)
+  #pragma omp parallel for schedule(static)
+#endif
   for (int64_t o = 0; o < cout; ++o) {
     int64_t ch = o / repeats;
     for (int64_t i = 0; i < h; ++i)
@@ -240,6 +261,9 @@ FTensor dupup(const FTensor& x, int cout, int ft, int fs) {
 FTensor upsample2x(const FTensor& x) {
   int64_t c = x.size(0), h = x.size(1), w = x.size(2);
   FTensor out = make_t({c, h * 2, w * 2});
+#if defined(_OPENMP)
+  #pragma omp parallel for schedule(static)
+#endif
   for (int64_t ch = 0; ch < c; ++ch)
     for (int64_t i = 0; i < h; ++i)
       for (int64_t j = 0; j < w; ++j)
@@ -255,6 +279,9 @@ FTensor stride2_conv(const FTensor& x, const ConvWB& s) {
   int64_t cout = s.w.size(0);
   int64_t oh = (h + 1 - 3) / 2 + 1, ow = (w + 1 - 3) / 2 + 1;
   FTensor out = make_t({cout, oh, ow});
+#if defined(_OPENMP)
+  #pragma omp parallel for schedule(static)
+#endif
   for (int64_t o = 0; o < cout; ++o) {
     for (int64_t i = 0; i < oh; ++i) {
       for (int64_t j = 0; j < ow; ++j) {
