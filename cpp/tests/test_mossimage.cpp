@@ -12,6 +12,8 @@
 
 #include "test_util.hpp"
 
+#include "../src/mossimage_internal.hpp"
+
 #include "coffin/json.hpp"
 #include "coffin/mossimage.hpp"
 
@@ -161,6 +163,49 @@ TEST(MossImagePipeline_TinyEndToEnd) {
   std::remove(png_path.c_str());
 
   pipe.close();
+}
+
+TEST(MossImageText_ZeroCenteredGain) {
+  // 零中心归一化：装载的原始 w 要按 1 + w 乘；plain 分支则直接乘 w，两者不能混用。
+  const int64_t cols = 4;
+  const std::vector<float> x = {0.5f, -1.0f, 0.25f, 2.0f};
+  const std::vector<float> w = {0.1f, -0.2f, 0.05f, 0.0f};
+  double s = 0.0;
+  for (const float v : x) s += v * v;
+  const float inv = 1.0f / std::sqrt(static_cast<float>(s) / static_cast<float>(cols) + 1e-6f);
+
+  Tensor wt = Tensor::from_f32(w, {cols});
+  mossimage::RmsGain gain = mossimage::RmsGain::zero_centered(wt);
+  std::vector<float> out(cols);
+  gain.apply(x.data(), 1, out.data());
+  for (int64_t i = 0; i < cols; ++i)
+    CHECK_NEAR(out[i], x[i] * inv * (1.0f + w[i]), 1e-5f);
+
+  Tensor wt2 = Tensor::from_f32(w, {cols});
+  mossimage::RmsGain plain = mossimage::RmsGain::plain(wt2);
+  std::vector<float> plain_out(cols);
+  plain.apply(x.data(), 1, plain_out.data());
+  for (int64_t i = 0; i < cols; ++i)
+    CHECK_NEAR(plain_out[i], x[i] * inv * w[i], 1e-5f);
+}
+
+TEST(MossImageVae_DenormBroadcast) {
+  // 4C 通道的 latent 反白化时，BN 参数按基通道长度广播：通道 c 复用 c % C' 的 mean/var。
+  const int64_t cp = 2;
+  const int64_t C = 4 * cp;
+  const int64_t HW = 3;
+  const std::vector<float> mean = {0.5f, -0.25f};
+  const std::vector<float> var = {1.0f, 0.25f};
+  std::vector<float> z(static_cast<size_t>(C) * HW);
+  for (size_t i = 0; i < z.size(); ++i) z[i] = static_cast<float>(i % 5) - 2.0f;
+  std::vector<float> out(static_cast<size_t>(C) * HW);
+  mossimage::denorm_bn(z.data(), C, HW, mean, var, out.data());
+  for (int64_t c = 0; c < C; ++c) {
+    const int64_t b = c % cp;
+    const float scale = std::sqrt(var[b] + 1e-4f);
+    for (int64_t i = 0; i < HW; ++i)
+      CHECK_NEAR(out[c * HW + i], z[c * HW + i] * scale + mean[b], 1e-5f);
+  }
 }
 
 }  // namespace

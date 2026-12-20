@@ -126,6 +126,11 @@ def text_reference(ids, weights, cfg):
 
     x = weights["embed"][torch.tensor(ids)].clone()
 
+    # 零中心归一化权重存的是原始 w（量级 0.05），真增益为 1 + w，
+    # 与 C++ RmsGain::zero_centered / models/mossimage/text.py 的 gain_of 对齐。
+    def zc(t):
+        return 1.0 + t
+
     half = rot // 2
     inv = 1.0 / torch.pow(cfg["theta"], torch.arange(half).float() / half)
     phase = torch.arange(S).float().unsqueeze(1) * inv.unsqueeze(0)
@@ -134,7 +139,7 @@ def text_reference(ids, weights, cfg):
 
     for li, kind in enumerate(cfg["kinds"]):
         L = weights["layers"][li]
-        n = _ref._rms_norm(x, L["ln1"], 0, cfg["eps"])
+        n = _ref._rms_norm(x, zc(L["ln1"]), 0, cfg["eps"])
 
         if kind.startswith("linear"):
             qkv = _ref._linear(L["qkv"], n, torch.float32)
@@ -164,9 +169,9 @@ def text_reference(ids, weights, cfg):
             gate = _ref._linear(L["gate"], n, torch.float32).reshape(S, nh, hd)
             k = _ref._linear(L["k"], n, torch.float32).reshape(S, nkv, hd)
             v = _ref._linear(L["v"], n, torch.float32).reshape(S, nkv, hd)
-            qn = torch.stack([_ref._rms_norm(q[:, h, :], L["qnorm"], 0, cfg["eps"])
+            qn = torch.stack([_ref._rms_norm(q[:, h, :], zc(L["qnorm"]), 0, cfg["eps"])
                               for h in range(nh)], dim=1)
-            kn = torch.stack([_ref._rms_norm(k[:, h, :], L["knorm"], 0, cfg["eps"])
+            kn = torch.stack([_ref._rms_norm(k[:, h, :], zc(L["knorm"]), 0, cfg["eps"])
                               for h in range(nkv)], dim=1)
             qr = torch.zeros_like(qn)
             kr = torch.zeros_like(kn)
@@ -186,14 +191,14 @@ def text_reference(ids, weights, cfg):
             h = _ref._linear(L["o"], og, torch.float32)
 
         x = x + h
-        n2 = _ref._rms_norm(x, L["ln2"], 0, cfg["eps"])
+        n2 = _ref._rms_norm(x, zc(L["ln2"]), 0, cfg["eps"])
         g = _ref._linear(L["mg"], n2, torch.float32)
         u = _ref._linear(L["mu"], n2, torch.float32)
         act = torch.zeros_like(g)
         _ref._silu_mul(g, u, act)
         x = x + _ref._linear(L["md"], act, torch.float32)
 
-    return _ref._rms_norm(x, weights["final"], 0, cfg["eps"])
+    return _ref._rms_norm(x, zc(weights["final"]), 0, cfg["eps"])
 
 
 # ---- DiT reference ----------------------------------------------------------
@@ -380,12 +385,13 @@ def build_text_fixture():
     layers = []
     weights = {"layers": layers}
     weights["embed"] = randn((TEXT["vocab"], TEXT["hidden"]))
-    weights["final"] = 1.0 + randn((TEXT["hidden"],))  # zero-centred raw
+    # 零中心归一化：fixture 存原始 w，装载侧（C++ zero_centered / gain_of）再加 1。
+    weights["final"] = randn((TEXT["hidden"],))
 
     for kind in TEXT["kinds"]:
         L = {}
-        L["ln1"] = 1.0 + randn((TEXT["hidden"],))
-        L["ln2"] = 1.0 + randn((TEXT["hidden"],))
+        L["ln1"] = randn((TEXT["hidden"],))
+        L["ln2"] = randn((TEXT["hidden"],))
         L["mg"] = randn((TEXT["inter"], TEXT["hidden"]))
         L["mu"] = randn((TEXT["inter"], TEXT["hidden"]))
         L["md"] = randn((TEXT["hidden"], TEXT["inter"]))
@@ -407,8 +413,8 @@ def build_text_fixture():
             L["k"] = randn((TEXT["nkv"] * TEXT["hd"], TEXT["hidden"]))
             L["v"] = randn((TEXT["nkv"] * TEXT["hd"], TEXT["hidden"]))
             L["o"] = randn((TEXT["hidden"], TEXT["nh"] * TEXT["hd"]))
-            L["qnorm"] = 1.0 + randn((TEXT["hd"],))
-            L["knorm"] = 1.0 + randn((TEXT["hd"],))
+            L["qnorm"] = randn((TEXT["hd"],))
+            L["knorm"] = randn((TEXT["hd"],))
         layers.append(L)
 
     # write safetensors

@@ -157,7 +157,7 @@ MossImageTextTower::MossImageTextTower(const std::string& model_dir) : model_dir
 
   TextWeights& w = impl_->w;
   w.embed = ws.dense("language_model.embed_tokens.weight");
-  w.final_gain = RmsGain::plain(ws.dense("language_model.norm.weight"));
+  w.final_gain = RmsGain::zero_centered(ws.dense("language_model.norm.weight"));
 
   for (int i = 0; i < static_cast<int>(cfg_.layer_types.size()); ++i) {
     const std::string raw = cfg_.layer_types[i];
@@ -165,8 +165,8 @@ MossImageTextTower::MossImageTextTower(const std::string& model_dir) : model_dir
     const std::string p = "language_model.layers." + std::to_string(i) + ".";
     TextLayer L;
     L.kind = linear ? "linear" : "full";
-    L.ln1 = RmsGain::plain(ws.dense(p + "input_layernorm.weight"));
-    L.ln2 = RmsGain::plain(ws.dense(p + "post_attention_layernorm.weight"));
+    L.ln1 = RmsGain::zero_centered(ws.dense(p + "input_layernorm.weight"));
+    L.ln2 = RmsGain::zero_centered(ws.dense(p + "post_attention_layernorm.weight"));
     L.mg = lw(ws, p + "mlp.gate_proj.weight");
     L.mu = lw(ws, p + "mlp.up_proj.weight");
     L.md = lw(ws, p + "mlp.down_proj.weight");
@@ -205,8 +205,8 @@ MossImageTextTower::MossImageTextTower(const std::string& model_dir) : model_dir
       L.k = lw(ws, a + "k_proj.weight");
       L.v = lw(ws, a + "v_proj.weight");
       L.o = lw(ws, a + "o_proj.weight");
-      L.qnorm = RmsGain::plain(ws.dense(a + "q_norm.weight"));
-      L.knorm = RmsGain::plain(ws.dense(a + "k_norm.weight"));
+      L.qnorm = RmsGain::zero_centered(ws.dense(a + "q_norm.weight"));
+      L.knorm = RmsGain::zero_centered(ws.dense(a + "k_norm.weight"));
     }
     w.layers.push_back(std::move(L));
   }

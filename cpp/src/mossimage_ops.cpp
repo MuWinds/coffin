@@ -101,6 +101,9 @@ void groupnorm(const float* x, const float* gamma, const float* beta, int64_t C,
   const int64_t hw = H * W;
   if (groups <= 0) groups = 1;
   const int64_t per = C / groups;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
   for (int g = 0; g < groups; ++g) {
     const int64_t c0 = g * per;
     const int64_t c1 = std::min(c0 + per, C);
@@ -143,6 +146,9 @@ void conv2d(const Conv2d& conv, const float* x, int64_t C, int64_t H, int64_t W,
 
   if (conv.kh == 1 && conv.kw == 1) {
     // out[co, hw] = b[co] + sum_ci w[co,ci] * x[ci,hw]
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (int64_t co = 0; co < conv.cout; ++co) {
       const float* wr = conv.w.f32() + co * conv.cin;
       float* orow = out + co * hw;
@@ -158,6 +164,9 @@ void conv2d(const Conv2d& conv, const float* x, int64_t C, int64_t H, int64_t W,
 
   const int ph = conv.kh / 2;
   const int pw = conv.kw / 2;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
   for (int64_t co = 0; co < conv.cout; ++co) {
     const float* wco = conv.w.f32() + co * conv.cin * conv.kh * conv.kw;
     float* orow = out + co * hw;
@@ -181,6 +190,19 @@ void conv2d(const Conv2d& conv, const float* x, int64_t C, int64_t H, int64_t W,
         orow[oh * W + ow] = static_cast<float>(acc);
       }
     }
+  }
+}
+
+// ---- BN 反白化 ---------------------------------------------------------------
+
+void denorm_bn(const float* z, int64_t C, int64_t HW, const std::vector<float>& mean,
+               const std::vector<float>& var, float* out) {
+  const int64_t m = static_cast<int64_t>(mean.size());
+  const int64_t v = static_cast<int64_t>(var.size());
+  for (int64_t c = 0; c < C; ++c) {
+    const float mm = m == 0 ? 0.0f : mean[c % m];
+    const float scale = std::sqrt((v == 0 ? 1.0f : var[c % v]) + 1e-4f);
+    for (int64_t i = 0; i < HW; ++i) out[c * HW + i] = z[c * HW + i] * scale + mm;
   }
 }
 

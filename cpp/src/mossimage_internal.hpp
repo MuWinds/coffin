@@ -61,6 +61,12 @@ void groupnorm(const float* x, const float* gamma, const float* beta, int64_t C,
 // Supports 1x1 and 3x3 kernels.
 void conv2d(const Conv2d& conv, const float* x, int64_t C, int64_t H, int64_t W, float* out);
 
+// Undo latent BN whitening: out[c, i] = z[c, i] * sqrt(var[c % m] + eps) + mean[c % m].
+// The BN parameters are per base-channel; a 4C latent broadcasts them by modulo so
+// the channel index never walks past the parameter array length.
+void denorm_bn(const float* z, int64_t C, int64_t HW, const std::vector<float>& mean,
+               const std::vector<float>& var, float* out);
+
 // Scaled dot-product self-attention. q/k/v are [s, heads*hd] fp32; out matches q.
 // When causal is true the upper triangular mask is applied (decoder style).
 void self_attention(const float* q, const float* k, const float* v, int64_t s, int64_t heads,

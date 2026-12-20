@@ -13,6 +13,7 @@
 #include "coffin/backend.hpp"
 #include "coffin/ops.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -59,29 +60,45 @@ void set_backend(Backend* b) { g_backend = b; }
 
 void CpuBackend::linear(const LinearWeight& w, const float* x, int64_t m, float* out) {
   if (w.n <= 0 || w.k <= 0) return;
+  // 按输出通道分块并行：一个块的 W 子块留在 L2 内被所有 token 行复用，
+  // 避免每个线程把整块 W 重读一遍；块内仍是逐行、逐输出做 k 顺序内积，
+  // 累加顺序与单线程实现一致，数值结果不变。
+  constexpr int64_t kBlock = 64;
   if (!w.quantized) {
     const float* wt = w.dense.f32();
-    for (int64_t row = 0; row < m; ++row) {
-      const float* xr = x + row * w.k;
-      float* orow = out + row * w.n;
-      for (int64_t o = 0; o < w.n; ++o) {
-        const float* wr = wt + o * w.k;
-        float acc = 0.0f;
-        for (int64_t kk = 0; kk < w.k; ++kk) acc += xr[kk] * wr[kk];
-        orow[o] = acc;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t jb = 0; jb < w.n; jb += kBlock) {
+      const int64_t jend = std::min(jb + kBlock, w.n);
+      for (int64_t row = 0; row < m; ++row) {
+        const float* xr = x + row * w.k;
+        float* orow = out + row * w.n;
+        for (int64_t o = jb; o < jend; ++o) {
+          const float* wr = wt + o * w.k;
+          float acc = 0.0f;
+          for (int64_t kk = 0; kk < w.k; ++kk) acc += xr[kk] * wr[kk];
+          orow[o] = acc;
+        }
       }
     }
   } else {
     const int8_t* q = w.q.wq.i8();
     const float* sp = w.q.scale.data();
-    for (int64_t row = 0; row < m; ++row) {
-      const float* xr = x + row * w.k;
-      float* orow = out + row * w.n;
-      for (int64_t o = 0; o < w.n; ++o) {
-        const int8_t* qr = q + o * w.k;
-        float acc = 0.0f;
-        for (int64_t kk = 0; kk < w.k; ++kk) acc += xr[kk] * static_cast<float>(qr[kk]);
-        orow[o] = acc * sp[o];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t jb = 0; jb < w.n; jb += kBlock) {
+      const int64_t jend = std::min(jb + kBlock, w.n);
+      for (int64_t row = 0; row < m; ++row) {
+        const float* xr = x + row * w.k;
+        float* orow = out + row * w.n;
+        for (int64_t o = jb; o < jend; ++o) {
+          const int8_t* qr = q + o * w.k;
+          float acc = 0.0f;
+          for (int64_t kk = 0; kk < w.k; ++kk) acc += xr[kk] * static_cast<float>(qr[kk]);
+          orow[o] = acc * sp[o];
+        }
       }
     }
   }

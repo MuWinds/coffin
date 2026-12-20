@@ -248,17 +248,7 @@ Tensor MossImageVae::denorm(const Tensor& z) const {
   if (s.size() != 4) throw std::runtime_error("Vae::denorm: expected 4-D [1,C,H,W]");
   const int64_t C = s[1], H = s[2], W = s[3];
   Tensor out({s[0], C, H, W}, DType::F32);
-  const float* zp = z.f32();
-  float* op = out.f32();
-  const auto& mean = impl_->w.bn_mean;
-  const auto& var = impl_->w.bn_var;
-  for (int64_t c = 0; c < C; ++c) {
-    const float m = mean.empty() ? 0.0f : mean[c];
-    const float scale = std::sqrt((var.empty() ? 1.0f : var[c]) + 1e-4f);
-    for (int64_t i = 0; i < H * W; ++i) {
-      op[c * H * W + i] = zp[c * H * W + i] * scale + m;
-    }
-  }
+  denorm_bn(z.f32(), C, H * W, impl_->w.bn_mean, impl_->w.bn_var, out.f32());
   return out;
 }
 
