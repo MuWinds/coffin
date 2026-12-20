@@ -10,6 +10,7 @@
 
 #include "coffin/mossimage.hpp"
 
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -131,16 +132,27 @@ int main(int argc, char** argv) {
     opt.solver = args.solver;
     opt.seed = args.seed;
 
+    using Clock = std::chrono::steady_clock;
+    auto secs = [](Clock::time_point a, Clock::time_point b) {
+      return std::chrono::duration<double>(b - a).count();
+    };
+    auto t0 = Clock::now();
     coffin::MossImagePipeline pipe(args.model);
+    auto t1 = Clock::now();
     std::cout << "[mossimage] running prompt: " << args.prompt << "\n";
     coffin::Tensor img = pipe.run(args.prompt, args.negative, opt);
+    auto t2 = Clock::now();
 
     coffin::Tensor hwc = coffin::image_to_uint8_hwc(img);
     const bool png = args.out.size() > 4 && args.out.substr(args.out.size() - 4) == ".png";
     bool ok = png ? coffin::write_png(args.out, hwc) : coffin::write_ppm(args.out, hwc);
     if (!ok) throw std::runtime_error("failed to write " + args.out);
+    auto t3 = Clock::now();
     std::cout << "[mossimage] saved " << args.out << " (" << hwc.shape()[1] << "x"
               << hwc.shape()[0] << ")\n";
+    std::cout << "[timing] model=" << args.model << " load_s=" << secs(t0, t1)
+              << " generate_s=" << secs(t1, t2) << " save_s=" << secs(t2, t3)
+              << " total_s=" << secs(t0, t3) << "\n";
     pipe.close();
     return 0;
   } catch (const std::exception& e) {

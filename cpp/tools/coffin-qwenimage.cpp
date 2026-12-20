@@ -15,6 +15,7 @@
 
 #include "coffin/qwenimage.hpp"
 
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -135,7 +136,13 @@ int main(int argc, char** argv) {
     opt.negative_prompt = args.negative;
     opt.seed = args.seed;
 
+    using Clock = std::chrono::steady_clock;
+    auto secs = [](Clock::time_point a, Clock::time_point b) {
+      return std::chrono::duration<double>(b - a).count();
+    };
+    auto t0 = Clock::now();
     coffin::qwenimage::Pipeline pipe(args.model);
+    auto t1 = Clock::now();
     coffin::qwenimage::ImageData img;
 
     if (!args.image.empty()) {
@@ -144,10 +151,15 @@ int main(int argc, char** argv) {
       std::cout << "[qwenimage] running prompt: " << args.prompt << "\n";
       img = pipe.t2i(args.prompt, opt);
     }
+    auto t2 = Clock::now();
 
     coffin::qwenimage::write_image(args.out, img);
+    auto t3 = Clock::now();
     std::cout << "[qwenimage] saved " << args.out << " (" << img.width << "x"
               << img.height << ")\n";
+    std::cout << "[timing] model=" << args.model << " load_s=" << secs(t0, t1)
+              << " generate_s=" << secs(t1, t2) << " save_s=" << secs(t2, t3)
+              << " total_s=" << secs(t0, t3) << "\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << "[qwenimage] error: " << e.what() << "\n";
