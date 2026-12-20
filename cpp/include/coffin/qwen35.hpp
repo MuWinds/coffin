@@ -3,6 +3,7 @@
 
 #include "coffin/json.hpp"
 #include "coffin/model.hpp"
+#include "coffin/parallel.hpp"
 #include "coffin/weights.hpp"
 
 #include <memory>
@@ -54,9 +55,15 @@ class Qwen35 : public Model {
  public:
   // Load from a checkpoint directory (raw or pre-quantised).
   Qwen35(const std::string& model_dir, int max_seq, bool quant = true, int rows = 1);
+  // Load with an explicit parallel topology (TP / EP / PP); 环境变量在缺省路径读取。
+  Qwen35(const std::string& model_dir, int max_seq, bool quant, int rows,
+         const ParallelConfig& pc);
   // Build from an in-memory weight store (tests / custom loaders).
   Qwen35(const Qwen35Config& cfg, WeightStore weights, const std::string& model_dir,
          int max_seq, int rows = 1);
+  // Build from an in-memory weight store with an explicit parallel topology.
+  Qwen35(const Qwen35Config& cfg, WeightStore weights, const std::string& model_dir,
+         int max_seq, int rows, const ParallelConfig& pc);
 
   ~Qwen35() override;
 
@@ -96,7 +103,8 @@ class Qwen35 : public Model {
   struct Impl;
   std::unique_ptr<Impl> impl_;
   static void build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
-                    const std::string& model_dir, int max_seq, int rows);
+                    const std::string& model_dir, int max_seq, int rows,
+                    const ParallelConfig& pc);
   // 普通前向与投机校验前向共用的层间算术；保留最后 keep 个位置的 logits，
   // want_hidden 为真时同时收残差流 hidden。
   VerifyResult run_forward(const ForwardRequest& req, int keep, bool want_hidden);

@@ -45,6 +45,12 @@ struct CliArgs {
   long long seed = 0;
   bool has_seed = false;
   bool help = false;
+  // 并行拓扑（TP / EP / PP）；缺省全 1 即单卡。
+  int tp = 1;
+  int ep = 1;
+  int pp = 1;
+  int rank = 0;
+  int world = 1;
 };
 
 void print_usage(const char* prog) {
@@ -76,6 +82,12 @@ void print_usage(const char* prog) {
       << "      --spec-k <n>          speculative decoding draft width (default: 0 = off)\n"
       << "      --backend <name>      compute backend: cpu | hip | corex (default: COFFIN_BACKEND or cpu)\n"
       << "      --arch <name>         override architecture auto-detection\n"
+      << "Parallelism (TP / EP / PP; env COFFIN_TP/COFFIN_EP/COFFIN_PP/COFFIN_RANK/COFFIN_WORLD):\n"
+      << "      --tp <n>              tensor parallel degree (default: 1)\n"
+      << "      --ep <n>              expert parallel degree (default: 1)\n"
+      << "      --pp <n>              pipeline parallel degree (default: 1)\n"
+      << "      --rank <i>            this rank id in [0, world) (default: 0)\n"
+      << "      --world <n>           total rank count (default: 1; must equal tp*ep*pp)\n"
       << "  -h, --help                show this help\n";
 }
 
@@ -151,6 +163,16 @@ int parse_args(int argc, char** argv, CliArgs& a) {
       a.model = need_value("--model");
     } else if (key == "--arch") {
       a.architecture = need_value("--arch");
+    } else if (key == "--tp") {
+      if (!parse_int(need_value("--tp"), a.tp)) { std::cerr << "error: invalid --tp\n"; return 2; }
+    } else if (key == "--ep") {
+      if (!parse_int(need_value("--ep"), a.ep)) { std::cerr << "error: invalid --ep\n"; return 2; }
+    } else if (key == "--pp") {
+      if (!parse_int(need_value("--pp"), a.pp)) { std::cerr << "error: invalid --pp\n"; return 2; }
+    } else if (key == "--rank") {
+      if (!parse_int(need_value("--rank"), a.rank)) { std::cerr << "error: invalid --rank\n"; return 2; }
+    } else if (key == "--world") {
+      if (!parse_int(need_value("--world"), a.world)) { std::cerr << "error: invalid --world\n"; return 2; }
     } else if (key == "--backend") {
       a.backend = need_value("--backend");
     } else if (key == "-p" || key == "--prompt") {
@@ -309,9 +331,23 @@ int main(int argc, char** argv) {
   sc.max_num_seqs = args.max_num_seqs;
   sc.spec_k = args.spec_k;
 
+  // 并行拓扑：先读环境变量，CLI 显式参数覆盖；校验组合合法性。
+  coffin::ParallelConfig pc = coffin::parallel_config_from_env();
+  pc.tp = args.tp;
+  pc.ep = args.ep;
+  pc.pp = args.pp;
+  pc.rank = args.rank;
+  pc.world = args.world;
+  try {
+    pc.validate();
+  } catch (const std::exception& e) {
+    std::cerr << "error: invalid parallel configuration: " << e.what() << "\n";
+    return 1;
+  }
+
   std::unique_ptr<coffin::Model> model;
   try {
-    model = coffin::create_model(args.model, args.max_seq, args.quant, 1, args.architecture);
+    model = coffin::create_model(args.model, args.max_seq, args.quant, 1, args.architecture, pc);
   } catch (const std::exception& e) {
     std::cerr << "error: failed to load model: " << e.what() << "\n";
     return 1;

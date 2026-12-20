@@ -108,6 +108,13 @@ std::vector<std::string> registered_architectures() { return registered_keys(); 
 std::unique_ptr<Model> create_model(const std::string& model_dir, int max_seq,
                                     bool quant, int rows,
                                     const std::string& architecture) {
+  return create_model(model_dir, max_seq, quant, rows, architecture, ParallelConfig{});
+}
+
+std::unique_ptr<Model> create_model(const std::string& model_dir, int max_seq,
+                                    bool quant, int rows,
+                                    const std::string& architecture,
+                                    const ParallelConfig& pc) {
   Json config;
   try {
     config = Json::parse_file(model_dir + "/config.json");
@@ -119,9 +126,10 @@ std::unique_ptr<Model> create_model(const std::string& model_dir, int max_seq,
   if (arch.empty()) arch = detect_architecture(config);
 
   if (arch == "qwen3_5") {
-    return std::unique_ptr<Model>(new Qwen35(model_dir, max_seq, quant, rows));
+    return std::unique_ptr<Model>(new Qwen35(model_dir, max_seq, quant, rows, pc));
   }
   if (arch == "qwen4exp") {
+    // Qwen4Exp 暂未接入并行拓扑：单卡行为保持不变，pc 仅作记录。
     return std::unique_ptr<Model>(new Qwen4Exp(model_dir, max_seq, quant, rows));
   }
 

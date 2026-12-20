@@ -4,6 +4,7 @@
 #include "coffin/json.hpp"
 #include "coffin/kv_cache.hpp"
 #include "coffin/model_types.hpp"
+#include "coffin/parallel.hpp"
 
 #include <memory>
 #include <string>
@@ -97,6 +98,11 @@ std::vector<std::string> registered_architectures();
 std::unique_ptr<Model> create_model(const std::string& model_dir, int max_seq,
                                     bool quant = true, int rows = 1,
                                     const std::string& architecture = "");
+// 带显式并行拓扑的工厂重载；pc 为默认单卡配置时行为与上一重载一致。
+std::unique_ptr<Model> create_model(const std::string& model_dir, int max_seq,
+                                    bool quant, int rows,
+                                    const std::string& architecture,
+                                    const ParallelConfig& pc);
 ModelInfo describe_model(const std::string& model_dir, const std::string& architecture = "");
 
 }  // namespace coffin

@@ -31,6 +31,11 @@ struct ServerArgs {
   bool enable_thinking = false;
   bool verbose = false;
   bool help = false;
+  int tp = 1;
+  int ep = 1;
+  int pp = 1;
+  int rank = 0;
+  int world = 1;
 };
 
 void print_usage(const char* prog) {
@@ -56,7 +61,22 @@ void print_usage(const char* prog) {
       << "                            default completion tokens (default: 1024)\n"
       << "      --enable-thinking     enable the model reasoning segment\n"
       << "      --verbose             verbose logging\n"
+      << "Parallelism (TP / EP / PP; env COFFIN_TP/COFFIN_EP/COFFIN_PP/COFFIN_RANK/COFFIN_WORLD):\n"
+      << "      --tp <n>              tensor parallel degree (default: 1)\n"
+      << "      --ep <n>              expert parallel degree (default: 1)\n"
+      << "      --pp <n>              pipeline parallel degree (default: 1)\n"
+      << "      --rank <i>            this rank id in [0, world) (default: 0)\n"
+      << "      --world <n>           total rank count (default: 1; must equal tp*ep*pp)\n"
       << "  -h, --help                show this help\n";
+}
+
+// 取下一个位置参数；缺失时打印错误并退出（与现有分支一致）。
+std::string next_arg(int argc, char** argv, int& i, const char* name) {
+  if (i + 1 >= argc) {
+    std::cerr << "error: " << name << " requires a value\n";
+    std::exit(2);
+  }
+  return argv[++i];
 }
 
 bool parse_int(const std::string& s, int& out) {
@@ -178,6 +198,21 @@ int parse_args(int argc, char** argv, ServerArgs& a) {
       a.enable_thinking = true;
     } else if (key == "--verbose") {
       a.verbose = true;
+    } else if (key == "--tp") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--tp");
+      if (!parse_int(value, a.tp)) { std::cerr << "error: invalid --tp\n"; return 2; }
+    } else if (key == "--ep") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--ep");
+      if (!parse_int(value, a.ep)) { std::cerr << "error: invalid --ep\n"; return 2; }
+    } else if (key == "--pp") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--pp");
+      if (!parse_int(value, a.pp)) { std::cerr << "error: invalid --pp\n"; return 2; }
+    } else if (key == "--rank") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--rank");
+      if (!parse_int(value, a.rank)) { std::cerr << "error: invalid --rank\n"; return 2; }
+    } else if (key == "--world") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--world");
+      if (!parse_int(value, a.world)) { std::cerr << "error: invalid --world\n"; return 2; }
     } else {
       std::cerr << "error: unknown argument: " << arg << "\n";
       return 2;
@@ -225,6 +260,11 @@ int main(int argc, char** argv) {
   cfg.default_max_tokens = args.default_max_tokens;
   cfg.enable_thinking = args.enable_thinking;
   cfg.verbose = args.verbose;
+  cfg.parallel.tp = args.tp;
+  cfg.parallel.ep = args.ep;
+  cfg.parallel.pp = args.pp;
+  cfg.parallel.rank = args.rank;
+  cfg.parallel.world = args.world;
 
   try {
     return coffin::run_server(cfg);

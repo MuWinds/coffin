@@ -2,6 +2,7 @@
 #pragma once
 
 #include "coffin/engine.hpp"
+#include "coffin/parallel.hpp"
 
 #include <string>
 
@@ -31,6 +32,9 @@ struct ServerConfig {
   bool enable_thinking = false;
   int default_max_tokens = 1024;
   bool verbose = false;
+
+  // 并行拓扑（TP / EP / PP）；默认单卡。缺省路径会再读环境变量。
+  ParallelConfig parallel;
 
   EngineConfig to_engine_config() const;
 };

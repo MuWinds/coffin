@@ -494,9 +494,23 @@ int run_server(const ServerConfig& cfg) {
     return 1;
   }
 
+  // 并行拓扑：环境变量为底，ServerConfig 显式值覆盖。
+  ParallelConfig pc = parallel_config_from_env();
+  pc.tp = cfg.parallel.tp;
+  pc.ep = cfg.parallel.ep;
+  pc.pp = cfg.parallel.pp;
+  pc.rank = cfg.parallel.rank;
+  pc.world = cfg.parallel.world;
+  try {
+    pc.validate();
+  } catch (const std::exception& e) {
+    std::cerr << "[server] invalid parallel configuration: " << e.what() << "\n";
+    return 1;
+  }
+
   std::unique_ptr<Model> model;
   try {
-    model = create_model(cfg.model_dir, cfg.max_seq, cfg.quant, 1, cfg.architecture);
+    model = create_model(cfg.model_dir, cfg.max_seq, cfg.quant, 1, cfg.architecture, pc);
   } catch (const std::exception& e) {
     std::cerr << "[server] failed to load model: " << e.what() << "\n";
     return 1;

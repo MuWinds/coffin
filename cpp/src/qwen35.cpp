@@ -8,6 +8,7 @@
 #include "coffin/mm.hpp"
 #include "coffin/model.hpp"
 #include "coffin/ops.hpp"
+#include "coffin/parallel.hpp"
 #include "coffin/tensor.hpp"
 #include "coffin/weights.hpp"
 
@@ -57,6 +58,13 @@ struct Qwen35::Impl {
   std::string model_dir;
   int max_seq = 0;
   int rows = 1;
+  ParallelConfig pc;  // 本 rank 的 TP / EP / PP 拓扑
+
+  // PP 本地层区间 [layer_begin, layer_end)；embed / 输出头归属。
+  int layer_begin = 0;
+  int layer_end = 0;
+  bool owns_embed = true;
+  bool owns_head = true;
 
   TiedEmbedding embed;
   TiedEmbedding lm_head;
@@ -69,6 +77,8 @@ struct Qwen35::Impl {
     LinearWeight o_proj;
     RMSNorm q_norm;
     RMSNorm k_norm;
+    int local_nh = 0;   // TP 后本 rank 持有的 query 头数
+    int local_nkv = 0;  // TP 后本 rank 持有的 KV 头数
   };
 
   struct LinearLayer {
@@ -111,8 +121,13 @@ struct Qwen35::Impl {
     int shared_inter = 0;   // shared expert intermediate S
     // Dense expert stacks, row-major [E, N, K]:
     //   gate_up_stack [E, 2I, H], down_stack [E, H, I].
+    // EP 下只保留本 rank 那段专家；TP 下栈内 N/K 已按 tp 切分。
     std::vector<float> gate_up_stack;
     std::vector<float> down_stack;
+    int e_begin = 0;     // 本 rank 负责的全局专家号区间 [e_begin, e_end)
+    int e_end = 0;
+    int gu_row = 0;      // 每个专家 gate_up 元素数（TP 后 2*(I/tp)*H）
+    int dn_row = 0;      // 每个专家 down 元素数（TP 后 H*(I/tp)）
     FullLayer full;
     LinearLayer lin;
   };
@@ -240,27 +255,52 @@ Qwen35Config Qwen35Config::from_json(const Json& text_config) {
 // ---------------------------------------------------------------------------
 
 void Qwen35::build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
-                   const std::string& model_dir, int max_seq, int rows) {
+                   const std::string& model_dir, int max_seq, int rows,
+                   const ParallelConfig& pc) {
   im.cfg = cfg;
   im.model_dir = model_dir;
   im.max_seq = max_seq;
   im.rows = std::max(1, rows);
+  im.pc = pc;
+
+  const int tp = pc.tp;
+  const int tpr = pc.tp_rank();
+  const int ep = pc.ep;
+  const int epr = pc.ep_rank();
+  const int pp = pc.pp;
+  const int ppr = pc.pp_rank();
+
+  // PP 层区间：层数除不尽时前面的段多拿一层（与 Python layer_range 一致）。
+  {
+    const int n = cfg.num_hidden_layers;
+    const int size = n / pp;
+    const int extra = n % pp;
+    im.layer_begin = ppr * size + std::min(ppr, extra);
+    im.layer_end = im.layer_begin + size + (ppr < extra ? 1 : 0);
+  }
+  im.owns_embed = (pp <= 1 || ppr == 0);
+  im.owns_head = (pp <= 1 || ppr == pp - 1);
 
   const std::string base = "model.language_model.";
-  im.embed = TiedEmbedding::from_store(weights, join_path(base, "embed_tokens.weight"));
+  if (im.owns_embed) {
+    im.embed = TiedEmbedding::from_store(weights, join_path(base, "embed_tokens.weight"));
+  }
 
   const bool has_lm_head = weights.has("lm_head.weight");
   im.has_lm_head = has_lm_head;
   im.cfg.has_lm_head = has_lm_head;
-  if (has_lm_head) {
-    im.lm_head = TiedEmbedding::from_store(weights, "lm_head.weight");
-    im.head_tied = false;
-  } else {
-    im.lm_head = im.embed;
-    im.head_tied = true;
+  if (im.owns_head) {
+    if (has_lm_head) {
+      im.lm_head = TiedEmbedding::from_store(weights, "lm_head.weight");
+      im.head_tied = false;
+    } else {
+      // 绑定词嵌入：末段未必持有 embed（PP 下 embed 在 rank0），这里直接把
+      // embed_tokens 权重复制到 lm_head，避免空头产生全零 logits。
+      im.lm_head = TiedEmbedding::from_store(weights, join_path(base, "embed_tokens.weight"));
+      im.head_tied = true;
+    }
+    im.final_norm = RMSNorm::from_zero_centered(weights.tensor(join_path(base, "norm.weight")));
   }
-
-  im.final_norm = RMSNorm::from_zero_centered(weights.tensor(join_path(base, "norm.weight")));
 
   int full_idx = 0;
   int lin_idx = 0;
@@ -268,6 +308,15 @@ void Qwen35::build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
     Impl::Layer layer;
     const std::string p = join_path(base, "layers." + std::to_string(i) + ".");
     layer.type = cfg.layer_types[i];
+
+    // PP 非本段的层不读权重：层对象留空（type 清空），前向与状态初始化都会跳过。
+    // 占位池索引保持与全局层号对齐，避免前向按 li 越界。
+    if (i < im.layer_begin || i >= im.layer_end) {
+      layer.type.clear();
+      im.layers.push_back(std::move(layer));
+      im.full_pool_of_layer.push_back(-1);
+      continue;
+    }
 
     layer.in_ln = RMSNorm::from_zero_centered(weights.tensor(join_path(p, "input_layernorm.weight")));
     layer.post_ln = RMSNorm::from_zero_centered(
@@ -281,70 +330,137 @@ void Qwen35::build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
       layer.num_experts = E;
       layer.top_k = cfg.num_experts_per_tok;
       layer.inter = I;
+      // 路由器与共享专家在所有 rank 上各留一份：各 rank 必须选出同一批专家，
+      // 否则按子集归约出来的 MoE 输出是错的。
       layer.router = proj(weights, join_path(p, "mlp.gate.weight"));
-      layer.shared_gate_up = LinearWeight::concat(
-          {proj(weights, join_path(p, "mlp.shared_expert.gate_proj.weight")),
-           proj(weights, join_path(p, "mlp.shared_expert.up_proj.weight"))});
+      LinearWeight shared_gate = proj(weights, join_path(p, "mlp.shared_expert.gate_proj.weight"));
+      LinearWeight shared_up = proj(weights, join_path(p, "mlp.shared_expert.up_proj.weight"));
+      if (tp > 1) {
+        // gate / up 各自按输出维切，再拼接；不能先拼接再沿 N 切（会把 gate、up
+        // 整段错配到不同 rank）。
+        shared_gate = shard_column(shared_gate, tpr, tp);
+        shared_up = shard_column(shared_up, tpr, tp);
+      }
+      layer.shared_gate_up = LinearWeight::concat({shared_gate, shared_up});
       layer.shared_down = proj(weights, join_path(p, "mlp.shared_expert.down_proj.weight"));
+      if (tp > 1) layer.shared_down = shard_row(layer.shared_down, tpr, tp);
       layer.shared_gate_w = dense_f32(weights, join_path(p, "mlp.shared_expert_gate.weight"));
       layer.shared_inter = static_cast<int>(layer.shared_down.k);
 
+      // 先把整栈读成稠密向量，再按 EP 切专家号、按 TP 切栈内 N/K。
+      std::vector<float> gu_full;
+      std::vector<float> dn_full;
       const std::string gu_stack = join_path(p, "mlp.experts.gate_up_stack");
       if (weights.has(gu_stack)) {
-        layer.gate_up_stack = dense_f32(weights, gu_stack);
-        layer.down_stack = dense_f32(weights, join_path(p, "mlp.experts.down_stack"));
+        gu_full = dense_f32(weights, gu_stack);
+        dn_full = dense_f32(weights, join_path(p, "mlp.experts.down_stack"));
       } else {
-        layer.gate_up_stack.assign(static_cast<size_t>(E) * 2 * I * H, 0.0f);
-        layer.down_stack.assign(static_cast<size_t>(E) * H * I, 0.0f);
+        gu_full.assign(static_cast<size_t>(E) * 2 * I * H, 0.0f);
+        dn_full.assign(static_cast<size_t>(E) * H * I, 0.0f);
         for (int e = 0; e < E; ++e) {
-          const std::string ep = join_path(p, "mlp.experts." + std::to_string(e) + ".");
-          std::vector<float> gate = dense_f32(weights, join_path(ep, "gate_proj.weight"));
-          std::vector<float> up = dense_f32(weights, join_path(ep, "up_proj.weight"));
-          std::vector<float> down = dense_f32(weights, join_path(ep, "down_proj.weight"));
-          float* gu = layer.gate_up_stack.data() + static_cast<size_t>(e) * 2 * I * H;
+          const std::string ep_dir = join_path(p, "mlp.experts." + std::to_string(e) + ".");
+          std::vector<float> gate = dense_f32(weights, join_path(ep_dir, "gate_proj.weight"));
+          std::vector<float> up = dense_f32(weights, join_path(ep_dir, "up_proj.weight"));
+          std::vector<float> down = dense_f32(weights, join_path(ep_dir, "down_proj.weight"));
+          float* gu = gu_full.data() + static_cast<size_t>(e) * 2 * I * H;
           std::memcpy(gu, gate.data(), static_cast<size_t>(I) * H * sizeof(float));
           std::memcpy(gu + static_cast<size_t>(I) * H, up.data(),
                       static_cast<size_t>(I) * H * sizeof(float));
-          std::memcpy(layer.down_stack.data() + static_cast<size_t>(e) * H * I,
+          std::memcpy(dn_full.data() + static_cast<size_t>(e) * H * I,
                       down.data(), static_cast<size_t>(H) * I * sizeof(float));
         }
       }
+
+      // EP 专家区间：连续切分，本段首专家可直接按栈首轴读一段。
+      const int e_local = E / ep;
+      layer.e_begin = epr * e_local;
+      layer.e_end = layer.e_begin + e_local;
+      const int I_tp = tp > 1 ? I / tp : I;
+      layer.gu_row = 2 * I_tp * H;
+      layer.dn_row = H * I_tp;
+      layer.gate_up_stack.assign(static_cast<size_t>(e_local) * layer.gu_row, 0.0f);
+      layer.down_stack.assign(static_cast<size_t>(e_local) * layer.dn_row, 0.0f);
+      for (int j = 0; j < e_local; ++j) {
+        const int e = layer.e_begin + j;
+        const float* gu_src = gu_full.data() + static_cast<size_t>(e) * 2 * I * H;
+        float* gu_dst = layer.gate_up_stack.data() + static_cast<size_t>(j) * layer.gu_row;
+        const float* dn_src = dn_full.data() + static_cast<size_t>(e) * H * I;
+        float* dn_dst = layer.down_stack.data() + static_cast<size_t>(j) * layer.dn_row;
+        for (int ii = 0; ii < I_tp; ++ii) {
+          // gate 与 up 两段沿输出维（I 行）切：逐行拷到本地 I_tp 宽。
+          std::copy(gu_src + ii * H, gu_src + (ii + 1) * H, gu_dst + ii * H);
+          std::copy(gu_src + I * H + ii * H, gu_src + I * H + (ii + 1) * H,
+                    gu_dst + I_tp * H + ii * H);
+        }
+        // down 是行并行：沿输入维（K=I 列）切，按列拷到本地 I_tp 宽，
+        // 不能按行切（否则通道错位）。
+        for (int h = 0; h < H; ++h) {
+          std::copy(dn_src + h * I + tpr * I_tp, dn_src + h * I + (tpr + 1) * I_tp,
+                    dn_dst + h * I_tp);
+        }
+      }
     } else {
-      layer.gate_up = LinearWeight::concat(
-          {proj(weights, join_path(p, "mlp.gate_proj.weight")),
-           proj(weights, join_path(p, "mlp.up_proj.weight"))});
+      LinearWeight gate = proj(weights, join_path(p, "mlp.gate_proj.weight"));
+      LinearWeight up = proj(weights, join_path(p, "mlp.up_proj.weight"));
+      if (tp > 1) {
+        // gate / up 各自按输出维切后再拼接（同 shared expert 的处理）。
+        gate = shard_column(gate, tpr, tp);
+        up = shard_column(up, tpr, tp);
+      }
+      layer.gate_up = LinearWeight::concat({gate, up});
       layer.down = proj(weights, join_path(p, "mlp.down_proj.weight"));
+      if (tp > 1) layer.down = shard_row(layer.down, tpr, tp);
     }
 
     if (layer.type == "linear_attention") {
       Impl::LinearLayer& lin = layer.lin;
-      lin.qkvzb_a = LinearWeight::concat(
-          {proj(weights, join_path(p, "linear_attn.in_proj_qkv.weight")),
-           proj(weights, join_path(p, "linear_attn.in_proj_z.weight")),
-           proj(weights, join_path(p, "linear_attn.in_proj_b.weight")),
-           proj(weights, join_path(p, "linear_attn.in_proj_a.weight"))});
+      auto qkv = proj(weights, join_path(p, "linear_attn.in_proj_qkv.weight"));
+      auto z = proj(weights, join_path(p, "linear_attn.in_proj_z.weight"));
+      auto b = proj(weights, join_path(p, "linear_attn.in_proj_b.weight"));
+      auto a = proj(weights, join_path(p, "linear_attn.in_proj_a.weight"));
+      if (tp > 1) {
+        qkv = shard_column(qkv, tpr, tp);
+        z = shard_column(z, tpr, tp);
+        b = shard_column(b, tpr, tp);
+        a = shard_column(a, tpr, tp);
+      }
+      lin.qkvzb_a = LinearWeight::concat({qkv, z, b, a});
       lin.out_proj = proj(weights, join_path(p, "linear_attn.out_proj.weight"));
+      if (tp > 1) lin.out_proj = shard_row(lin.out_proj, tpr, tp);
 
-      // Gated RMSNorm keeps the raw per-head gain (standard RMSNorm, not zero-centred).
+      // Gated RMSNorm 权重是逐 dv 通道的，与 value 头数无关：TP 只切头，dv 段在
+      // 各 rank 完整保留，不能再按 tp 切（否则归一化越界、输出错乱）。
       const Tensor& nw = weights.tensor(join_path(p, "linear_attn.norm.weight"));
       lin.norm.gain = nw.to_f32_vec();
       lin.norm.width = lin.norm.gain.size();
 
       const Tensor& conv = weights.tensor(join_path(p, "linear_attn.conv1d.weight"));
-      const int64_t conv_dim = conv.shape()[0];
       int64_t kernel = cfg.linear_conv_kernel_dim;
       if (conv.dim() == 3) kernel = conv.shape()[2];
-      lin.conv_w = Tensor::from_f32(conv.to_f32_vec(), {conv_dim, kernel});
+      // 先压平成 2-D [conv_dim, kernel]，再沿输出维按 TP 切行。
+      Tensor conv2d = Tensor::from_f32(conv.to_f32_vec(), {conv.shape()[0], kernel});
+      if (tp > 1) {
+        lin.conv_w = slice_rows(conv2d, tpr, tp);
+      } else {
+        lin.conv_w = std::move(conv2d);
+      }
 
       lin.A_log = weights.tensor(join_path(p, "linear_attn.A_log")).to_f32_vec();
       lin.dt_bias = weights.tensor(join_path(p, "linear_attn.dt_bias")).to_f32_vec();
+      if (tp > 1) {
+        const int nv_l = static_cast<int>(lin.A_log.size()) / tp;
+        lin.A_log.assign(lin.A_log.begin() + tpr * nv_l,
+                         lin.A_log.begin() + (tpr + 1) * nv_l);
+        lin.dt_bias.assign(lin.dt_bias.begin() + tpr * nv_l,
+                           lin.dt_bias.begin() + (tpr + 1) * nv_l);
+      }
       lin.neg_expA.resize(lin.A_log.size());
       for (size_t j = 0; j < lin.A_log.size(); ++j) {
         lin.neg_expA[j] = -std::exp(lin.A_log[j]);
       }
 
-      lin.num_k = cfg.linear_num_key_heads;
-      lin.num_v = cfg.linear_num_value_heads;
+      lin.num_k = cfg.linear_num_key_heads / tp;
+      lin.num_v = cfg.linear_num_value_heads / tp;
       lin.dk = cfg.linear_key_head_dim;
       lin.dv = cfg.linear_value_head_dim;
       lin.kernel = static_cast<int>(kernel);
@@ -356,15 +472,23 @@ void Qwen35::build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
       im.full_pool_of_layer.push_back(-1);
     } else {
       Impl::FullLayer& full = layer.full;
-      full.qkv = LinearWeight::concat(
-          {proj(weights, join_path(p, "self_attn.q_proj.weight")),
-           proj(weights, join_path(p, "self_attn.k_proj.weight")),
-           proj(weights, join_path(p, "self_attn.v_proj.weight"))});
+      auto q = proj(weights, join_path(p, "self_attn.q_proj.weight"));
+      auto k = proj(weights, join_path(p, "self_attn.k_proj.weight"));
+      auto v = proj(weights, join_path(p, "self_attn.v_proj.weight"));
+      if (tp > 1) {
+        q = shard_column(q, tpr, tp);
+        k = shard_column(k, tpr, tp);
+        v = shard_column(v, tpr, tp);
+      }
+      full.qkv = LinearWeight::concat({q, k, v});
       full.o_proj = proj(weights, join_path(p, "self_attn.o_proj.weight"));
+      if (tp > 1) full.o_proj = shard_row(full.o_proj, tpr, tp);
       full.q_norm = RMSNorm::from_zero_centered(
           weights.tensor(join_path(p, "self_attn.q_norm.weight")));
       full.k_norm = RMSNorm::from_zero_centered(
           weights.tensor(join_path(p, "self_attn.k_norm.weight")));
+      full.local_nh = cfg.num_attention_heads / tp;
+      full.local_nkv = cfg.num_key_value_heads / tp;
       im.full_pool_of_layer.push_back(full_idx++);
     }
 
@@ -403,7 +527,11 @@ void Qwen35::build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
   }
 }
 
-Qwen35::Qwen35(const std::string& model_dir, int max_seq, bool quant, int rows) {
+Qwen35::Qwen35(const std::string& model_dir, int max_seq, bool quant, int rows)
+    : Qwen35(model_dir, max_seq, quant, rows, parallel_config_from_env()) {}
+
+Qwen35::Qwen35(const std::string& model_dir, int max_seq, bool quant, int rows,
+               const ParallelConfig& pc) {
   impl_ = std::make_unique<Impl>();
   impl_->model_dir = model_dir;
   impl_->max_seq = max_seq;
@@ -421,13 +549,18 @@ Qwen35::Qwen35(const std::string& model_dir, int max_seq, bool quant, int rows) 
   Qwen35Config cfg = Qwen35Config::from_json(tc);
 
   WeightStore ws = load_weights(model_dir, quant, {"model.language_model.", "lm_head.", "mtp."});
-  build(*impl_, cfg, std::move(ws), model_dir, max_seq, rows);
+  build(*impl_, cfg, std::move(ws), model_dir, max_seq, rows, pc);
 }
 
 Qwen35::Qwen35(const Qwen35Config& cfg, WeightStore weights,
-               const std::string& model_dir, int max_seq, int rows) {
+               const std::string& model_dir, int max_seq, int rows)
+    : Qwen35(cfg, std::move(weights), model_dir, max_seq, rows, parallel_config_from_env()) {}
+
+Qwen35::Qwen35(const Qwen35Config& cfg, WeightStore weights,
+               const std::string& model_dir, int max_seq, int rows,
+               const ParallelConfig& pc) {
   impl_ = std::make_unique<Impl>();
-  build(*impl_, cfg, std::move(weights), model_dir, max_seq, rows);
+  build(*impl_, cfg, std::move(weights), model_dir, max_seq, rows, pc);
 }
 
 Qwen35::~Qwen35() = default;
@@ -451,7 +584,12 @@ void Qwen35::enable_paging(int num_blocks, int block_size, int rows) {
 
   int n_full = 0;
   for (int v : im.full_pool_of_layer) if (v >= 0) ++n_full;
-  im.kv.reset(new PagedKVCache(n_full, im.cfg.num_key_value_heads, im.cfg.head_dim,
+  // TP 下本 rank 只持有局部 KV 头数：KV 池必须按局部 nkv 分配，否则注意力
+  // 按全局 nkv 步长寻址会读错槽位。
+  const int pool_nkv = im.pc.tp > 1
+                           ? im.cfg.num_key_value_heads / im.pc.tp
+                           : im.cfg.num_key_value_heads;
+  im.kv.reset(new PagedKVCache(n_full, pool_nkv, im.cfg.head_dim,
                                num_blocks, block_size, im.max_seq, im.rows));
   if (im.mtp) {
     im.mtp_kv.reset(new PagedKVCache(1, im.cfg.num_key_value_heads, im.cfg.head_dim,
@@ -577,8 +715,6 @@ VerifyResult Qwen35::run_forward(const ForwardRequest& req, int keep, bool want_
 
   const int hidden = im.cfg.hidden_size;
   const int vocab = im.cfg.vocab_size;
-  const int nh = im.cfg.num_attention_heads;
-  const int nkv = im.cfg.num_key_value_heads;
   const int hd = im.cfg.head_dim;
   const int rot = im.cfg.rotary_dim;
   const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
@@ -586,19 +722,21 @@ VerifyResult Qwen35::run_forward(const ForwardRequest& req, int keep, bool want_
 const int half = rot / 2;
   const int total = static_cast<int>(req.tokens.size());
   keep = std::max(1, std::min(keep, total));
+  const auto& pc = im.pc;
+  auto comm = current_comm();
+  const int n = total;
 
   // 多模态切片：把落在本块内的图像嵌入按绝对位置对齐，占位 token 的文本嵌入随后被覆盖。
   const MMInput* mm = req.mm.get();
   const bool has_mm = mm && mm->has_image();
-  const int chunk_len = total;
   std::vector<float> mm_embeds;
-  std::vector<int> embed_row(chunk_len, -1);
+  std::vector<int> embed_row(total, -1);
   if (has_mm) {
-    mm_embeds = slice_embeds(*mm, req.start_pos, req.start_pos + chunk_len);
+    mm_embeds = slice_embeds(*mm, req.start_pos, req.start_pos + total);
     int local_row = 0;
     for (const auto& sp : mm->spans) {
       const int a = std::max(sp.first, req.start_pos);
-      const int b = std::min(sp.second, req.start_pos + chunk_len);
+      const int b = std::min(sp.second, req.start_pos + total);
       for (int p = a; p < b; ++p) {
         embed_row[p - req.start_pos] = local_row++;
       }
@@ -606,26 +744,40 @@ const int half = rot / 2;
   }
   std::vector<float> mrope_cos(rot), mrope_sin(rot);
 
-  std::vector<float> x(hidden), res(hidden), mlp_in(hidden), h(hidden), tmp(hidden);
-  std::vector<float> mlp_out(hidden);
-  std::vector<float> gate_up_buf(2 * im.cfg.intermediate_size);
+  // 每个 token 一条隐状态；stage 0 由 embedding 填入，其余 stage 由上游 relay。
+  std::vector<std::vector<float>> acts(n, std::vector<float>(hidden));
+  if (pc.pp <= 1 || pc.pp_rank() == 0) {
+    for (int ti = 0; ti < n; ++ti) {
+      im.embed.lookup(req.tokens[ti], acts[ti].data());
+      if (embed_row[ti] >= 0) {
+        // 覆盖图像占位 token 的文本嵌入（视觉塔输出按绝对位置对齐）。
+        std::memcpy(acts[ti].data(), mm_embeds.data() + embed_row[ti] * hidden,
+                    hidden * sizeof(float));
+      }
+    }
+  } else {
+    std::vector<float> buf(static_cast<size_t>(n) * hidden);
+    comm->relay_recv(buf, pc.pp_rank() - 1);
+    for (int ti = 0; ti < n; ++ti) {
+      std::copy(buf.begin() + ti * hidden, buf.begin() + (ti + 1) * hidden,
+                acts[ti].begin());
+    }
+  }
 
-  VerifyResult result;
+VerifyResult result;
   result.logits.resize(keep);
   if (want_hidden) result.hidden.resize(total);
+  std::vector<float> res(hidden), mlp_in(hidden), h(hidden), tmp(hidden), mlp_out(hidden);
 
-  for (size_t ti = 0; ti < req.tokens.size(); ++ti) {
-    const int pos = req.start_pos + static_cast<int>(ti);
-    im.embed.lookup(req.tokens[ti], x.data());
-    if (embed_row[ti] >= 0) {
-      // 覆盖图像占位 token 的文本嵌入（视觉塔输出按绝对位置对齐）。
-      std::memcpy(x.data(), mm_embeds.data() + embed_row[ti] * hidden,
-                  hidden * sizeof(float));
-    }
+  for (int ti = 0; ti < total; ++ti) {
+    const int pos = req.start_pos + ti;
+    float* x = acts[ti].data();
 
     for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
       Impl::Layer& layer = im.layers[li];
-      layer.in_ln.apply(x.data(), 1, tmp.data());
+      // PP 非本段的层在 build 阶段留空，这里直接跳过。
+      if (layer.type.empty()) continue;
+      layer.in_ln.apply(x, 1, tmp.data());
 
       if (layer.type == "linear_attention") {
         Impl::LinearLayer& lin = layer.lin;
@@ -666,8 +818,15 @@ const int half = rot / 2;
         std::vector<float> gated(num_v * dv);
         lin.norm.apply(delta_out.data(), z, num_v, gated.data());
         lin.out_proj.project(gated.data(), 1, h.data());
+        // 行并行：本地部分和需在 TP 组内全归约。
+        if (pc.tp > 1 && comm) {
+          std::vector<float> partial = h;
+          comm->all_reduce_sum(partial, h);
+        }
       } else {
         Impl::FullLayer& full = layer.full;
+        const int nh = full.local_nh > 0 ? full.local_nh : im.cfg.num_attention_heads;
+        const int nkv = full.local_nkv > 0 ? full.local_nkv : im.cfg.num_key_value_heads;
         const int qg_n = nh * 2 * hd;
         std::vector<float> fused(static_cast<size_t>(qg_n) + nkv * hd + nkv * hd);
         full.qkv.project(tmp.data(), 1, fused.data());
@@ -725,6 +884,11 @@ const int half = rot / 2;
                               static_cast<int64_t>(pos + 1), nh, nkv, hd, scale,
                               attn_out.data());
         full.o_proj.project(attn_out.data(), 1, h.data());
+        // 行并行：o_proj 本地部分和全归约到完整隐藏态。
+        if (pc.tp > 1 && comm) {
+          std::vector<float> partial = h;
+          comm->all_reduce_sum(partial, h);
+        }
       }
 
       // Residual: res = x + h; mlp_in = post_ln(res); x = res + mlp(mlp_in).
@@ -732,14 +896,22 @@ const int half = rot / 2;
       layer.post_ln.apply(res.data(), 1, mlp_in.data());
 
       if (!layer.is_moe) {
+        // gate_up 沿输出维融合 gate+up：本地中间维由 n/2 给出（k 是隐藏维）。
+        const int I_local = static_cast<int>(layer.gate_up.n / 2);
+        std::vector<float> gate_up_buf(2 * I_local);
         layer.gate_up.project(mlp_in.data(), 1, gate_up_buf.data());
         float* gate = gate_up_buf.data();
-        float* up = gate_up_buf.data() + im.cfg.intermediate_size;
-        backend().silu_mul(gate, up, im.cfg.intermediate_size, up);
+        float* up = gate_up_buf.data() + I_local;
+        backend().silu_mul(gate, up, I_local, up);
         layer.down.project(up, 1, mlp_out.data());
+        if (pc.tp > 1 && comm) {
+          std::vector<float> partial = mlp_out;
+          comm->all_reduce_sum(partial, mlp_out);
+        }
       } else {
-        const int E = layer.num_experts, I = layer.inter, S = layer.shared_inter;
-        // Router: dense logits -> fp32 softmax -> top-k -> renormalise.
+        const int E = layer.num_experts;
+        // Router: dense logits -> fp32 softmax -> top-k -> renormalise。
+        // 路由器在所有 rank 复制，各 rank 选出同一批专家。
         std::vector<float> rlogits(E);
         layer.router.project(mlp_in.data(), 1, rlogits.data());
         const float mx = *std::max_element(rlogits.begin(), rlogits.end());
@@ -767,42 +939,72 @@ const int half = rot / 2;
         for (int j = 0; j < top_k; ++j) wgt[j] /= wsum;
 
         // Shared expert: sigmoid(x . w_gate) * down(silu(gate) * up).
-        std::vector<float> sgu(2 * S);
+        const int S_local = static_cast<int>(layer.shared_gate_up.n / 2);
+        std::vector<float> sgu(2 * S_local);
         layer.shared_gate_up.project(mlp_in.data(), 1, sgu.data());
-        backend().silu_mul(sgu.data(), sgu.data() + S, S, sgu.data() + S);
+        backend().silu_mul(sgu.data(), sgu.data() + S_local, S_local, sgu.data() + S_local);
         std::vector<float> shared_out(hidden);
-        layer.shared_down.project(sgu.data() + S, 1, shared_out.data());
+        layer.shared_down.project(sgu.data() + S_local, 1, shared_out.data());
+        if (pc.tp > 1 && comm) {
+          std::vector<float> partial = shared_out;
+          comm->all_reduce_sum(partial, shared_out);
+        }
         float gbias = 0.0f;
         for (int c = 0; c < hidden; ++c) gbias += mlp_in[c] * layer.shared_gate_w[c];
         const float gate_scalar = 1.0f / (1.0f + std::exp(-gbias));
         for (int c = 0; c < hidden; ++c) shared_out[c] *= gate_scalar;
 
-        // Routed experts: weighted top-k sum of down(silu(gate) * up).
+        // Routed experts：只计算本 rank 拥有的专家；其余专家的贡献由对应 rank
+        // 给出，EP 组内全归约合并。空选区（本 rank 一个选中专家都没有）时
+        // routed 保持全零，不报错。
+        const int I_local = layer.gu_row / (2 * hidden);
         std::vector<float> routed(hidden, 0.0f);
-        std::vector<float> gu(2 * I), dh(hidden);
+        std::vector<float> gu(2 * I_local), dh(hidden);
         for (int j = 0; j < top_k; ++j) {
           const int e = sel[j];
-          const float* gu_base = layer.gate_up_stack.data() + static_cast<size_t>(e) * 2 * I * hidden;
-          proj_slice(gu_base, 2 * I, hidden, mlp_in.data(), gu.data());
-          backend().silu_mul(gu.data(), gu.data() + I, I, gu.data() + I);
-          const float* dn_base = layer.down_stack.data() + static_cast<size_t>(e) * hidden * I;
-          proj_slice(dn_base, hidden, I, gu.data() + I, dh.data());
+          if (e < layer.e_begin || e >= layer.e_end) continue;
+          const int local = e - layer.e_begin;
+          const float* gu_base = layer.gate_up_stack.data() +
+                                 static_cast<size_t>(local) * layer.gu_row;
+          proj_slice(gu_base, 2 * I_local, hidden, mlp_in.data(), gu.data());
+          backend().silu_mul(gu.data(), gu.data() + I_local, I_local, gu.data() + I_local);
+          const float* dn_base = layer.down_stack.data() +
+                                 static_cast<size_t>(local) * layer.dn_row;
+          proj_slice(dn_base, hidden, I_local, gu.data() + I_local, dh.data());
           for (int c = 0; c < hidden; ++c) routed[c] += wgt[j] * dh[c];
+        }
+        // TP 按中间维切专家、EP 按专家号切专家，两种情形都要在组内归约
+        // 合并 routed 输出；单卡时直接使用本地结果。
+        if ((pc.tp > 1 || pc.ep > 1) && comm) {
+          std::vector<float> partial = routed;
+          comm->all_reduce_sum(partial, routed);
         }
         for (int c = 0; c < hidden; ++c) mlp_out[c] = routed[c] + shared_out[c];
       }
       for (int c = 0; c < hidden; ++c) x[c] = res[c] + mlp_out[c];
     }
 
-    // 层栈结束：x 是该位置的残差流 hidden。草稿链种子取这里；校验 logits
+// 层栈结束：x 是该位置的残差流 hidden。草稿链种子取这里；校验 logits
     // 只对最后 keep 个位置算，不为整段 prompt 都过 lm_head。
-    if (want_hidden) result.hidden[ti] = x;
-    if (ti >= total - keep) {
-      std::vector<float> logits(vocab);
-      im.final_norm.apply(x.data(), 1, tmp.data());
-      im.lm_head.project(tmp.data(), 1, logits.data());
-      result.logits[ti - (total - keep)] = std::move(logits);
+    if (want_hidden) result.hidden[ti] = acts[ti];
+    if (pc.pp <= 1 || pc.pp_rank() == pc.pp - 1) {
+      if (ti >= total - keep) {
+        std::vector<float> logits(vocab);
+        im.final_norm.apply(acts[ti].data(), 1, tmp.data());
+        im.lm_head.project(tmp.data(), 1, logits.data());
+        result.logits[ti - (total - keep)] = std::move(logits);
+      }
     }
+  }
+
+  // PP：非末段把整条 chunk 的隐状态 relay 给下一段，返回空 logits。
+  if (pc.pp > 1 && pc.pp_rank() < pc.pp - 1) {
+    std::vector<float> buf(static_cast<size_t>(n) * hidden);
+    for (int ti = 0; ti < n; ++ti) {
+      std::copy(acts[ti].begin(), acts[ti].end(), buf.begin() + ti * hidden);
+    }
+    comm->relay_send(buf, pc.pp_rank() + 1);
+    return result;
   }
   return result;
 }
