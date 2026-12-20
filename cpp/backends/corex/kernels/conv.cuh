@@ -34,9 +34,9 @@ __global__ void conv1d_silu_kernel(const float* __restrict__ w, const T* __restr
 
 // Sequence chunk: thread keeps the ring in registers; only the last segment
 // writes the final state back.
-template <typename T>
+template <typename Tx>
 __global__ void conv1d_silu_seq_kernel(const float* __restrict__ w,
-                                       const T* __restrict__ x,
+                                       const Tx* __restrict__ x,
                                        float* __restrict__ state,
                                        float* __restrict__ out, int C, int T,
                                        int ldx, int seg) {
@@ -51,7 +51,7 @@ __global__ void conv1d_silu_seq_kernel(const float* __restrict__ w,
   const float w2 = wc[2];
   const float w3 = wc[3];
   float* s = state + (size_t)c * CONV_STATE;
-  const T* xp = x + c;
+  const Tx* xp = x + c;
   float* o = out + c;
   float s0, s1, s2;
   if (blockIdx.y == 0) {
@@ -63,14 +63,14 @@ __global__ void conv1d_silu_seq_kernel(const float* __restrict__ w,
     s1 = 0.f;
     s2 = 0.f;
     for (int t = max(0, t0 - CONV_STATE); t < t0; ++t) {
-      const float x3 = CxScalar<T>::to_float(xp[(size_t)t * ldx]);
+      const float x3 = CxScalar<Tx>::to_float(xp[(size_t)t * ldx]);
       s0 = s1;
       s1 = s2;
       s2 = x3;
     }
   }
   for (int t = t0; t < t1; ++t) {
-    const float x3 = CxScalar<T>::to_float(xp[(size_t)t * ldx]);
+    const float x3 = CxScalar<Tx>::to_float(xp[(size_t)t * ldx]);
     const float acc = fmaf(w0, s0, fmaf(w1, s1, fmaf(w2, s2, w3 * x3)));
     o[(size_t)t * C] = acc / (1.f + __expf(-acc));
     s0 = s1;

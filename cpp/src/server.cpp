@@ -568,7 +568,11 @@ int run_server(const ServerConfig& cfg) {
 
   while (!g_stop.load()) {
     sockaddr_in client;
+#ifdef _WIN32
     int clen = static_cast<int>(sizeof(client));
+#else
+    socklen_t clen = static_cast<socklen_t>(sizeof(client));
+#endif
     socket_t fd = accept(listen_fd, reinterpret_cast<sockaddr*>(&client), &clen);
     if (fd == kInvalidSocket) {
 #ifdef _WIN32
