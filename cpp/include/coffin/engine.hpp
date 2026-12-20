@@ -2,6 +2,7 @@
 #pragma once
 
 #include "coffin/block_manager.hpp"
+#include "coffin/mm.hpp"
 #include "coffin/model.hpp"
 
 #include <set>
@@ -66,6 +67,9 @@ struct Sequence {
   int num_tokens() const { return static_cast<int>(token_ids.size()); }
   int num_generated() const { return static_cast<int>(token_ids.size()) - num_prompt_tokens; }
   bool finished() const { return status == SequenceStatus::FINISHED; }
+
+  // 该请求的多模态载荷；纯文本为 nullptr。随序列一起抢占/恢复，不跨请求共享可变状态。
+  std::shared_ptr<const MMInput> mm;
 };
 
 struct EngineEvent {
@@ -90,6 +94,9 @@ class LLMEngine {
 
   Sequence* add_request(const std::vector<int>& token_ids,
                         const SamplingParams& params = SamplingParams());
+  // 带多模态载荷的准入入口；旧签名行为不变（等价于 mm=nullptr 的纯文本请求）。
+  Sequence* add_request(const std::vector<int>& token_ids, const SamplingParams& params,
+                        std::shared_ptr<const MMInput> mm);
 
   // Runs one engine iteration. Returns emitted events: a new token for every
   // sequence that sampled one, and a finished event when a sequence retires.
@@ -99,6 +106,11 @@ class LLMEngine {
   // Returns generated tokens (prompt excluded).
   std::vector<int> generate(const std::vector<int>& prompt_tokens,
                             const SamplingParams& params,
+                            std::string* stop_reason = nullptr);
+  // 带多模态载荷的便捷入口。
+  std::vector<int> generate(const std::vector<int>& prompt_tokens,
+                            const SamplingParams& params,
+                            std::shared_ptr<const MMInput> mm,
                             std::string* stop_reason = nullptr);
 
   void clear_prefix_cache();

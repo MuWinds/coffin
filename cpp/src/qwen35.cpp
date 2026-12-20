@@ -5,6 +5,7 @@
 
 #include "coffin/backend.hpp"
 #include "coffin/kv_cache.hpp"
+#include "coffin/mm.hpp"
 #include "coffin/model.hpp"
 #include "coffin/ops.hpp"
 #include "coffin/tensor.hpp"
@@ -150,6 +151,9 @@ struct Qwen35::Impl {
   // RoPE tables [max_seq, rotary_dim] fp32.
   std::vector<float> cos_table;
   std::vector<float> sin_table;
+  // 共享频率轴 [half] 与 mRoPE T/H/W 频率数（多模态前向合成三轴 cos/sin 用）。
+  std::vector<float> inv_freq;
+  std::vector<int64_t> mrope_section;
 
   bool paging_enabled = false;
 };
@@ -471,15 +475,16 @@ void Qwen35::enable_paging(int num_blocks, int block_size, int rows) {
   im.cos_table.assign(static_cast<size_t>(im.max_seq) * rot, 0.0f);
   im.sin_table.assign(static_cast<size_t>(im.max_seq) * rot, 0.0f);
   const int half = rot / 2;
-  std::vector<float> inv(half);
+  im.inv_freq.assign(half, 0.0f);
+  im.mrope_section = {11, 11, 10};
   for (int j = 0; j < half; ++j) {
     // inv_freq[j] = theta^-(2j/rotary_dim) = theta^-(j/half), matching ops.rope.
     const double freq = static_cast<double>(j) / static_cast<double>(half);
-    inv[j] = static_cast<float>(1.0 / std::pow(im.cfg.rope_theta, freq));
+    im.inv_freq[j] = static_cast<float>(1.0 / std::pow(im.cfg.rope_theta, freq));
   }
   for (int t = 0; t < im.max_seq; ++t) {
     for (int j = 0; j < half; ++j) {
-      const float f = static_cast<float>(t) * inv[j];
+      const float f = static_cast<float>(t) * im.inv_freq[j];
       im.cos_table[t * rot + j] = std::cos(f);
       im.sin_table[t * rot + j] = std::sin(f);
       im.cos_table[t * rot + half + j] = im.cos_table[t * rot + j];
@@ -574,6 +579,26 @@ std::vector<float> Qwen35::forward(const ForwardRequest& req) {
   const int rot = im.cfg.rotary_dim;
   const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
   const int row = req.row;
+  const int half = rot / 2;
+
+  // 多模态切片：把落在本块内的图像嵌入按绝对位置对齐，占位 token 的文本嵌入随后被覆盖。
+  const MMInput* mm = req.mm.get();
+  const bool has_mm = mm && mm->has_image();
+  const int chunk_len = static_cast<int>(req.tokens.size());
+  std::vector<float> mm_embeds;
+  std::vector<int> embed_row(chunk_len, -1);
+  if (has_mm) {
+    mm_embeds = slice_embeds(*mm, req.start_pos, req.start_pos + chunk_len);
+    int local_row = 0;
+    for (const auto& sp : mm->spans) {
+      const int a = std::max(sp.first, req.start_pos);
+      const int b = std::min(sp.second, req.start_pos + chunk_len);
+      for (int p = a; p < b; ++p) {
+        embed_row[p - req.start_pos] = local_row++;
+      }
+    }
+  }
+  std::vector<float> mrope_cos(rot), mrope_sin(rot);
 
   std::vector<float> x(hidden), res(hidden), mlp_in(hidden), h(hidden), tmp(hidden);
   std::vector<float> mlp_out(hidden);
@@ -582,6 +607,11 @@ std::vector<float> Qwen35::forward(const ForwardRequest& req) {
   for (size_t ti = 0; ti < req.tokens.size(); ++ti) {
     const int pos = req.start_pos + static_cast<int>(ti);
     im.embed.lookup(req.tokens[ti], x.data());
+    if (embed_row[ti] >= 0) {
+      // 覆盖图像占位 token 的文本嵌入（视觉塔输出按绝对位置对齐）。
+      std::memcpy(x.data(), mm_embeds.data() + embed_row[ti] * hidden,
+                  hidden * sizeof(float));
+    }
 
     for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
       Impl::Layer& layer = im.layers[li];
@@ -645,8 +675,23 @@ std::vector<float> Qwen35::forward(const ForwardRequest& req) {
         full.q_norm.apply(q_raw.data(), nh, qn.data());
         full.k_norm.apply(k_in, nkv, kn.data());
 
-        const float* cos_row = im.cos_table.data() + pos * rot;
-        const float* sin_row = im.sin_table.data() + pos * rot;
+        // mRoPE：prompt 内的 token 用显式三轴位置合成 cos/sin；生成阶段（pos >=
+        // prompt_len）退回一维表，下标叠 rope_delta。纯文本路径逐位不变。
+        const float* cos_row;
+        const float* sin_row;
+        if (has_mm && pos < mm->prompt_len) {
+          const int t = mm->positions[0 * mm->prompt_len + pos];
+          const int hh = mm->positions[1 * mm->prompt_len + pos];
+          const int ww = mm->positions[2 * mm->prompt_len + pos];
+          mrope_cos_sin(t, hh, ww, im.inv_freq.data(), half, im.mrope_section,
+                        mrope_cos.data(), mrope_sin.data());
+          cos_row = mrope_cos.data();
+          sin_row = mrope_sin.data();
+        } else {
+          const int dpos = has_mm ? pos + req.rope_delta : pos;
+          cos_row = im.cos_table.data() + dpos * rot;
+          sin_row = im.sin_table.data() + dpos * rot;
+        }
         std::vector<float> q_out(nh * hd), k_out(nkv * hd);
         backend().rope_apply(qn.data(), kn.data(), cos_row, sin_row, 1, nh, nkv, hd, rot,
                              q_out.data(), k_out.data());

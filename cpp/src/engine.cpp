@@ -7,6 +7,8 @@
 
 #include "coffin/engine.hpp"
 
+#include "coffin/mm.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -105,6 +107,20 @@ void LLMEngine::Impl::release_seq(Sequence& s) {
   model->reset_row(0);
 }
 
+namespace {
+
+// 为前缀 ``[0, len)`` 生成媒体 id 键；纯文本全 0。不同图片的相同占位 token 会被
+// 不同 digest 派生的 id 隔开，避免错误命中共享前缀。
+std::vector<std::int64_t> media_key_for(const Sequence& s, int len) {
+  std::vector<std::int64_t> ids(len, 0);
+  if (!s.mm || !s.mm->has_image()) return ids;
+  const std::vector<std::int64_t> full = media_ids(*s.mm);
+  for (int i = 0; i < len && i < static_cast<int>(full.size()); ++i) ids[i] = full[i];
+  return ids;
+}
+
+}  // namespace
+
 void LLMEngine::Impl::begin_prefill(Sequence& s) {
   model->reset_row(0);
   // Release any blocks held from a previous (preempted) admission before the
@@ -118,8 +134,9 @@ void LLMEngine::Impl::begin_prefill(Sequence& s) {
     for (size_t i = 0; i + 1 < s.token_ids.size(); ++i) {
       key.push_back(s.token_ids[i]);
     }
+    const std::vector<std::int64_t> media = media_key_for(s, static_cast<int>(key.size()));
     const bool require_states = model->supports_linear_states();
-    MatchResult m = bm->match_prefix(key, require_states);
+    MatchResult m = bm->match_prefix(key, require_states, &media);
 
     // A match without a state snapshot is not adoptable for a hybrid model:
     // the KV blocks belong to a prefix whose recurrent state we cannot
@@ -164,7 +181,8 @@ void LLMEngine::Impl::insert_prefix(Sequence& s) {
       it == states_by_seq.end()
           ? std::map<int, std::shared_ptr<const LinearStateSnapshot>>{}
           : it->second;
-  bm->insert(key, blocks, states);
+  const std::vector<std::int64_t> media = media_key_for(s, full);
+  bm->insert(key, blocks, states, &media);
 }
 
 void LLMEngine::Impl::preempt(Sequence& v) {
@@ -344,6 +362,8 @@ void LLMEngine::Impl::run_decode(Sequence& s, std::vector<EngineEvent>& events) 
   req.start_pos = s.num_cached_tokens;
   req.row = 0;
   req.slot_row = bm->pool().slot_row(0);
+  req.mm = s.mm;
+  req.rope_delta = s.mm ? s.mm->rope_delta : 0;
   std::vector<float> logits = model->forward(req);
 
   const int tok = sample(logits, s);
@@ -376,6 +396,8 @@ void LLMEngine::Impl::run_prefill(Sequence& s, int budget,
   req.start_pos = start_cursor;
   req.row = 0;
   req.slot_row = bm->pool().slot_row(0);
+  req.mm = s.mm;
+  req.rope_delta = s.mm ? s.mm->rope_delta : 0;
   std::vector<float> logits = model->forward(req);
 
   s.prefill_cursor = end;
@@ -432,6 +454,24 @@ void LLMEngine::build() {
 
 Sequence* LLMEngine::add_request(const std::vector<int>& token_ids,
                                  const SamplingParams& params) {
+  return add_request(token_ids, params, nullptr);
+}
+
+Sequence* LLMEngine::add_request(const std::vector<int>& token_ids,
+                                 const SamplingParams& params,
+                                 std::shared_ptr<const MMInput> mm) {
+  if (token_ids.empty()) throw std::runtime_error("add_request: empty token ids");
+  if (mm && mm->has_image()) {
+    // 几何与 digest 校验；不合法的多模态载荷直接报错，不进入调度。
+    mm->validate();
+    if (mm->prompt_len != static_cast<int>(token_ids.size())) {
+      throw std::runtime_error("add_request: mm prompt_len (" +
+                                std::to_string(mm->prompt_len) + ") 与 token 数 (" +
+                                std::to_string(token_ids.size()) + ") 不一致");
+    }
+  } else {
+    mm.reset();  // 空占位统一按纯文本处理
+  }
   Sequence s;
   s.token_ids = token_ids;
   s.num_prompt_tokens = static_cast<int>(token_ids.size());
@@ -440,6 +480,7 @@ Sequence* LLMEngine::add_request(const std::vector<int>& token_ids,
   s.id = impl_->next_id++;
   s.status = SequenceStatus::WAITING;
   s.row = 0;
+  s.mm = std::move(mm);
   impl_->seqs.push_back(std::move(s));
   Sequence* p = &impl_->seqs.back();
   impl_->n_requests++;
@@ -518,7 +559,14 @@ std::vector<EngineEvent> LLMEngine::step() {
 std::vector<int> LLMEngine::generate(const std::vector<int>& prompt_tokens,
                                     const SamplingParams& params,
                                     std::string* stop_reason) {
-  Sequence* s = add_request(prompt_tokens, params);
+  return generate(prompt_tokens, params, nullptr, stop_reason);
+}
+
+std::vector<int> LLMEngine::generate(const std::vector<int>& prompt_tokens,
+                                    const SamplingParams& params,
+                                    std::shared_ptr<const MMInput> mm,
+                                    std::string* stop_reason) {
+  Sequence* s = add_request(prompt_tokens, params, std::move(mm));
   while (!s->finished()) {
     (void)step();
   }

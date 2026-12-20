@@ -96,7 +96,7 @@ C++ 实现是独立成体系的：不依赖 Python 运行时、不提供 Python 
 | LLMEngine（分块预填充、分页、前缀复用、采样、超时） | ✅ | ✅（单流为主；`max_num_seqs>1` 依次调度；仅 presence penalty） |
 | Qwen3.5 稠密模型（GDN 线性注意力 + GQA 全注意力） | ✅ | ✅ golden 对齐（argmax 31/31，最大 logit 差 ~1e-2） |
 | Qwen3.5 MoE（SparseMoE） | ✅ | ✅ router softmax/top-k/renorm、shared expert（sigmoid 门）、routed experts 加权求和；dense / int8-nk / q8-moe 三维栈；golden 对齐 |
-| Qwen3.5 Vision tower | ✅ | ✅ 独立 `VisionTower`（patch/pos embed 双线性重采样、2D RoPE、ViT 块、merger）fp32 精确对齐；未接入引擎多模态调度；无 resize/归一化预处理 |
+| Qwen3.5 Vision tower | ✅ | ✅ 独立 `VisionTower`（patch/pos embed 双线性重采样、2D RoPE、ViT 块、merger）fp32 精确对齐；**多模态调度已接入**：`MMInput`（嵌入/三维 mRoPE 位置/rope_delta/digest/spans）随 `Sequence` 调度，占位位置注入嵌入、全注意力按三轴 mRoPE 旋转，前缀缓存按 digest 媒体 id 加盐；文本模型暂不自带 ViT 权重加载，调用方先跑塔再传入嵌入；无 resize/补边/多帧预处理 |
 | Qwen3.5 MTP | ✅ | ⏳ 仅模型侧 `has_mtp()` + 单步 `mtp_step()`（独立草稿 KV 池）；投机调度/批草稿/图捕获未移植（`spec_k>0` 明确报错） |
 | Qwen4-Exp 模型族 | ✅ | 🟡 P0 文本主链路完成并注册（`qwen4exp`）：config、GatedResidual 多流残差、分组零中心 RMSNorm、GDN、稠密 GQA 回退、MoE、RoPE、PagedKVCache、snapshot/restore；tiny golden 20/20 token 一致（参考为同公式 torch 镜像）。**QSA 稀疏 indexer、ngram/PLE、MTP、vision 未实现；attention 层为稠密回退** |
 | Qwen-Image 扩散管线 | ✅ | 🟡 调度器 / VAE / DiT / Text（纯文本塔）对齐 tiny golden；`Pipeline::t2i` 端到端出图（`coffin-qwenimage`，复用 `coffin::Tokenizer`）；`i2i` 为简化路径（VAE latent 条件）；**Qwen3-VL 视觉塔/patch merger/图像槽位未实现；真实大权重未联调** |

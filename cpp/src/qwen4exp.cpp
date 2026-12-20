@@ -15,6 +15,7 @@
 #include "coffin/model.hpp"
 #include "coffin/ops.hpp"
 #include "coffin/tensor.hpp"
+#include "coffin/mm.hpp"
 #include "coffin/weights.hpp"
 
 #include <algorithm>
@@ -610,6 +611,9 @@ std::vector<float> Qwen4Exp::forward(const ForwardRequest& req) {
   if (!im.paging_enabled) throw std::runtime_error("Qwen4Exp::forward: enable_paging() first");
   if (req.tokens.empty()) throw std::runtime_error("Qwen4Exp::forward: empty token batch");
   if (req.slot_row == nullptr) throw std::runtime_error("Qwen4Exp::forward: slot_row is null");
+  if (req.mm && req.mm->has_image()) {
+    throw std::runtime_error("Qwen4Exp::forward: 多模态输入尚未移植，当前仅支持纯文本");
+  }
 
   const Qwen4ExpConfig& c = im.cfg;
   const int H = c.hidden_size;

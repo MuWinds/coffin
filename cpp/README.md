@@ -172,6 +172,37 @@ std::string text = tok.decode(out, /*skip_special=*/true);
 `enable_paging()` → `forward(ForwardRequest{tokens, start_pos, row, slot_row})` → last-token logits，
 以及 `snapshot_linear_state()/restore_linear_state()`。
 
+### 多模态（图像）接入
+
+C++ 侧的图像输入值类型在 `include/coffin/mm.hpp`（实现 `src/mm.cpp`），与 Python
+`utils/mm_input.py` 对齐。一个带图请求由以下部分描述：
+
+* `MMInput::embeds`：`[n_image_tokens, hidden]` 视觉塔嵌入（行主序），按 prompt 绝对位置排列；
+* `MMInput::positions`：`[3, prompt_len]` 三维 mRoPE 位置（T/H/W 三轴）；
+* `MMInput::rope_delta`：`max(pos)+1-prompt_len`，解码阶段旋转表下标叠加该偏移；
+* `MMInput::digest` / `MMInput::spans`：内容 digest 与每张图的绝对占位区间；
+* 辅助函数：`find_image_spans`、`mrope_positions`、`image_digest`、`media_id_for`、
+  `media_ids`、`make_mm`、`slice_embeds`、`mrope_cos_sin`；可选前端
+  `pixel_values_from_rgb` / `grid_from_image`。
+
+调度语义：
+
+* `LLMEngine::add_request(token_ids, params, mm)` 准入带图请求；旧的两参重载行为不变
+  （等价于 `mm=nullptr` 的纯文本请求）。`Sequence` 持有一份不可变的 `MMInput`，抢占/恢复时随序列保留。
+* `ForwardRequest` 携带 `mm` 与 `rope_delta`；分块 prefill 时按绝对 prompt 位置切片嵌入与位置，
+  跨块边界的图像 token 注入、mRoPE 位置、rope_delta 与线性状态快照保持一致。
+* 前缀缓存键用 digest 派生的媒体 id 给块键加盐：两张占位 token 相同但内容不同的图片不会命中同一前缀。
+* `Qwen35` 前向在占位位置覆盖文本嵌入，全注意力层按三轴 mRoPE 旋转；无 mm 时走原一维 RoPE 路径，
+  逐位/数值不变。`Qwen4Exp` 收到 mm 输入会抛出清晰的“尚未移植”错误。
+* 投机解码（`spec_k>0`）在 `build()` 即被拒绝；多序列并发由调度器按序列隔离 mm 载荷。
+
+已知限制：
+
+* 文本模型暂不自带 ViT 权重加载；调用方先用 `VisionTower` 跑出嵌入（或直接构造嵌入），再通过
+  `MMInput` 传入。内置的 `pixel_values_from_rgb` 只做整图切片 + 归一化，不含按长宽比 resize、
+  补边、多帧堆叠等 processor 预处理；CLI/server 尚未开放图片输入字段。
+* mRoPE 频率分段取默认 `(11,11,10)`；如 checkpoint 配置了自定义 `mrope_section`，需在模型侧读取。
+
 ## 与 Python 实现的数值口径差异
 
 * C++ 全部使用 **fp32 激活**计算；Python 参考后端用 bf16 激活。算子级误差约 1e-5~1e-4，
@@ -183,7 +214,9 @@ std::string text = tok.decode(out, /*skip_special=*/true);
 
 ## 测试
 
-`cpp/build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **127** 条用例：
+`cpp/build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **141** 条用例：
 核心/JSON/dtype/tensor、全部 CPU 算子（对照 Python golden）、safetensors/int8 量化/权重加载、
-分页 KV 缓存/基数树/块管理、LLMEngine 调度与采样、Qwen3.5 稠密/MoE/Vision/MTP（golden）、Qwen4-Exp（golden）、
+分页 KV 缓存/基数树/块管理、LLMEngine 调度与采样、Qwen3.5 稠密/MoE/Vision/MTP（golden）、
+多模态输入辅助函数与引擎端到端（注入区分、分块/整段一致、digest 前缀隔离、重复一致、纯文本回归）、
+Qwen4-Exp（golden）、
 Qwen-Image 与 MOSS-Image 各模块（golden + 端到端小图）、分词/对话协议/OpenAI 路由、后端选择。

@@ -1,9 +1,9 @@
 // Coffin.cpp -- Qwen3.5 vision tower (ViT) standalone port.
 //
 // Ports models/qwen35/vision.py (CPU reference, fp32 activations). The tower is
-// exposed as a standalone class: the text ForwardRequest carries tokens only, so
-// image embeddings are produced here and spliced into the prompt by the caller
-// (engine multi-modal scheduling is not wired in this build).
+// exposed as a standalone class; the engine scheduler consumes the resulting
+// embeddings through coffin::MMInput (see mm.hpp), injecting them at image
+// placeholder positions during prefill.
 #pragma once
 
 #include "coffin/json.hpp"
