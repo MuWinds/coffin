@@ -115,7 +115,7 @@ struct TestFixture {
 
   TestFixture() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir = fs::temp_directory_path() / ("coffin_server_test_" + std::to_string(now));
+    dir = coffin::test::test_tmp_root() / ("coffin_server_test_" + std::to_string(now));
     fs::create_directories(dir);
     write_tokenizer(dir / "tokenizer.json");
 

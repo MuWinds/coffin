@@ -18,9 +18,7 @@ using namespace coffin;
 namespace {
 
 std::string tmp_dir(const std::string& name) {
-  auto dir = std::filesystem::temp_directory_path() / "coffin-cpp-test" / name;
-  std::filesystem::create_directories(dir);
-  return dir.string();
+  return coffin::test::test_tmp_path(name).string();
 }
 
 void cleanup_dir(const std::string& dir) {

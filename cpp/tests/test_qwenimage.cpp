@@ -126,7 +126,7 @@ TEST(qwenimage_pipeline_smoke) {
 
   // PNG round-trip: encode, decode, pixels must match.
   namespace fs = std::filesystem;
-  fs::path tmp = fs::temp_directory_path() / "qwenimage_smoke.png";
+  fs::path tmp = test::test_tmp_root() / "qwenimage_smoke.png";
   write_png(tmp.string(), img);
   ImageData back = read_image(tmp.string());
   CHECK_EQ(back.width, img.width);
@@ -162,7 +162,7 @@ TEST(qwenimage_t2i_end_to_end) {
 
   // PNG round-trip: encode, decode, pixels match exactly.
   namespace fs = std::filesystem;
-  fs::path tmp = fs::temp_directory_path() / "qwenimage_t2i.png";
+  fs::path tmp = test::test_tmp_root() / "qwenimage_t2i.png";
   write_png(tmp.string(), img);
   ImageData back = read_image(tmp.string());
   CHECK_EQ(back.width, img.width);
@@ -193,7 +193,7 @@ TEST(qwenimage_i2i_smoke) {
       cond.pixels[(i * 32 + j) * 3 + 2] = static_cast<uint8_t>(((i + j) * 3) & 0xff);
     }
   namespace fs = std::filesystem;
-  fs::path tmp = fs::temp_directory_path() / "qwenimage_i2i_cond.png";
+  fs::path tmp = test::test_tmp_root() / "qwenimage_i2i_cond.png";
   write_png(tmp.string(), cond);
 
   ImageData img = pipe.i2i("make it brighter", tmp.string(), opt);
@@ -204,7 +204,7 @@ TEST(qwenimage_i2i_smoke) {
   ImageData again = pipe.i2i("make it brighter", tmp.string(), opt);
   CHECK_VEC_NEAR(img.pixels, again.pixels, 0.0f);
 
-  fs::path out = fs::temp_directory_path() / "qwenimage_i2i.png";
+  fs::path out = test::test_tmp_root() / "qwenimage_i2i.png";
   write_png(out.string(), img);
   ImageData back = read_image(out.string());
   CHECK_VEC_NEAR(back.pixels, img.pixels, 0.0f);

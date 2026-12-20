@@ -2,7 +2,9 @@
 #pragma once
 
 #include <cmath>
+#include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <ostream>
 #include <sstream>
@@ -66,6 +68,24 @@ inline std::string loc(const char* file, int line) {
   s += ":";
   s += std::to_string(line);
   return s;
+}
+
+// Root for scratch files the tests create. Honours ``COFFIN_TEST_TMP`` so a
+// restricted sandbox (where the OS temp dir is not writable for child processes)
+// can redirect scratch to a project-local writable folder; otherwise it falls
+// back to the system temp directory, matching the historical behaviour.
+inline std::filesystem::path test_tmp_root() {
+  if (const char* e = std::getenv("COFFIN_TEST_TMP"); e != nullptr && *e != '\0')
+    return std::filesystem::path(e);
+  return std::filesystem::temp_directory_path() / "coffin-cpp-test";
+}
+
+// Ensure ``root/name`` exists and return it as a path.
+inline std::filesystem::path test_tmp_path(const std::string& name) {
+  std::filesystem::path d = test_tmp_root() / name;
+  std::error_code ec;
+  std::filesystem::create_directories(d, ec);
+  return d;
 }
 
 }  // namespace test
