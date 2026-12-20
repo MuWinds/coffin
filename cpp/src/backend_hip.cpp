@@ -1,8 +1,8 @@
 // Coffin.cpp -- HIP backend factory + host wrapper.
 //
 // Module: coffin/engine。Backend 接口吃的是 host 指针；本文件在 COFFIN_HAVE_HIP
-// 打开时，为每个算子分配临时 device 缓冲、拷入输入、启动 kernel、拷出输出。权重
-// int8 存储每次随输入上传，暂不做常驻缓存（后续按 shape 基准测试再加）。
+// 打开时，按 host 标识把权重常驻设备缓存，激活缓冲按需扩容复用，再启动 kernel、
+// 拷出输出。
 //
 // Constraints:
 //   * COFFIN_HAVE_HIP 关闭时，本 TU 不包含任何 HIP 头，工厂返回 nullptr 并给出
@@ -12,11 +12,13 @@
 
 #include "coffin/backend_accel.hpp"
 #include "coffin/ops.hpp"
+#include "coffin/weight_cache.hpp"
 
 #ifdef COFFIN_HAVE_HIP
 
 #include <hip/hip_runtime.h>
 
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,6 +46,15 @@ struct HipBuf {
   HipBuf(const HipBuf&) = delete;
   HipBuf& operator=(const HipBuf&) = delete;
   HipBuf(HipBuf&& o) noexcept : ptr(o.ptr), bytes(o.bytes) { o.ptr = nullptr; }
+  HipBuf& operator=(HipBuf&& o) noexcept {
+    if (this != &o) {
+      if (ptr) hipFree(ptr);
+      ptr = o.ptr;
+      bytes = o.bytes;
+      o.ptr = nullptr;
+    }
+    return *this;
+  }
   ~HipBuf() {
     if (ptr) hipFree(ptr);
   }
@@ -78,6 +89,7 @@ class HipBackend : public Backend {
   const char* name() const override { return "hip"; }
 
   void linear(const LinearWeight& w, const float* x, int64_t m, float* out) override;
+  void linear_seq(const LinearWeight& w, const float* x, int64_t m, float* out) override;
   void rms_norm(const float* x, const float* gain, int64_t rows, int64_t cols, float eps,
                 float* out) override;
   void add_rms_norm(float* x, const float* add, const float* gain, int64_t rows, int64_t cols,
@@ -95,6 +107,10 @@ class HipBackend : public Backend {
   void attn_paged(const float* q, const float* gate, const int8_t* kpool, const int8_t* vpool,
                   const float* kscale, const float* vscale, const int64_t* slots, int64_t n,
                   int64_t nh, int64_t nkv, int64_t hd, float scale, float* out) override;
+  void attn_prefill(const float* q, const float* gate, const int8_t* kpool,
+                    const int8_t* vpool, const float* kscale, const float* vscale,
+                    const int64_t* slots, int64_t q_rows, int64_t nh, int64_t nkv,
+                    int64_t hd, float scale, float* out) override;
   void conv1d_silu(const float* conv_w, const float* x, float* conv_state, int64_t C, int64_t K,
                    float* out) override;
   void conv1d_silu_seq(const float* conv_w, const float* x, int64_t T, int64_t C, int64_t K,
@@ -111,31 +127,78 @@ class HipBackend : public Backend {
                          float* out, float* record, int64_t slot) override;
   void delta_commit(const float* base, const float* record, int64_t steps, int64_t num_v,
                     int64_t dk, int64_t dv, float* state) override;
+
+ private:
+  // 设备权重驻留缓存：同一 LinearWeight 只上传一次；后端析构时一并释放。
+  WeightDeviceCache<HipBuf> weight_cache_;
+  WeightDeviceCache<HipBuf> scale_cache_;
+  // 复用激活缓冲（按需扩容），避免每算子 malloc/free。
+  HipBuf xbuf_;
+  size_t xbuf_bytes_ = 0;
+  HipBuf ybuf_;
+  size_t ybuf_bytes_ = 0;
+
+  HipBuf& ensure(HipBuf& buf, size_t bytes, size_t& cap);
 };
+
+HipBuf& HipBackend::ensure(HipBuf& buf, size_t bytes, size_t& cap) {
+  if (cap >= bytes) return buf;
+  buf = HipBuf(bytes);
+  cap = bytes;
+  return buf;
+}
 
 // ---- projection -------------------------------------------------------------
 
 void HipBackend::linear(const LinearWeight& w, const float* x, int64_t m, float* out) {
   if (w.n <= 0 || w.k <= 0) return;
+  const HipBuf* W;
+  const HipBuf* S = nullptr;
+
   if (!w.quantized) {
-    HipBuf W = dev_copy(w.dense_ptr(), static_cast<size_t>(w.n * w.k));
-    HipBuf X = dev_copy(x, static_cast<size_t>(m * w.k));
-    HipBuf O(static_cast<size_t>(m * w.n) * sizeof(float));
-    hipops::hip_linear_dense(static_cast<const float*>(W.ptr), static_cast<const float*>(X.ptr),
-                             m, w.n, w.k, static_cast<float*>(O.ptr));
-    check_hip("linear dense");
-    O.download(out);
+    const WeightCacheKey key{w.dense_ptr(), w.n, w.k, false};
+    W = weight_cache_.find(key);
+    if (W == nullptr) {
+      HipBuf tmp(static_cast<size_t>(w.n) * w.k * sizeof(float));
+      tmp.upload(w.dense_ptr(), static_cast<size_t>(w.n) * w.k);
+      W = &weight_cache_.get_or_insert(key, std::move(tmp));
+    }
   } else {
-    HipBuf Q = dev_copy(w.q_ptr(), static_cast<size_t>(w.n * w.k));
-    HipBuf S = dev_copy(w.scale_ptr(), static_cast<size_t>(w.n));
-    HipBuf X = dev_copy(x, static_cast<size_t>(m * w.k));
-    HipBuf O(static_cast<size_t>(m * w.n) * sizeof(float));
-    hipops::hip_linear_i8(static_cast<const int8_t*>(Q.ptr), static_cast<const float*>(S.ptr),
+    const WeightCacheKey key{w.q_ptr(), w.n, w.k, true};
+    W = weight_cache_.find(key);
+    if (W == nullptr) {
+      HipBuf tmp(static_cast<size_t>(w.n) * w.k);
+      tmp.upload(w.q_ptr(), static_cast<size_t>(w.n) * w.k);
+      W = &weight_cache_.get_or_insert(key, std::move(tmp));
+    }
+    const WeightCacheKey skey{w.scale_ptr(), w.n, 0, true};
+    S = scale_cache_.find(skey);
+    if (S == nullptr) {
+      HipBuf tmp(static_cast<size_t>(w.n) * sizeof(float));
+      tmp.upload(w.scale_ptr(), static_cast<size_t>(w.n));
+      S = &scale_cache_.get_or_insert(skey, std::move(tmp));
+    }
+  }
+
+  auto& X = ensure(xbuf_, static_cast<size_t>(m) * w.k * sizeof(float), xbuf_bytes_);
+  X.upload(x, static_cast<size_t>(m) * w.k);
+  auto& O = ensure(ybuf_, static_cast<size_t>(m) * w.n * sizeof(float), ybuf_bytes_);
+
+  if (!w.quantized) {
+    hipops::hip_linear_dense(static_cast<const float*>(W->ptr), static_cast<const float*>(X.ptr),
+                             m, w.n, w.k, static_cast<float*>(O.ptr));
+  } else {
+    hipops::hip_linear_i8(static_cast<const int8_t*>(W->ptr), static_cast<const float*>(S->ptr),
                            static_cast<const float*>(X.ptr), m, w.n, w.k,
                            static_cast<float*>(O.ptr));
-    check_hip("linear i8");
-    O.download(out);
   }
+  check_hip("linear");
+  O.download(out);
+}
+
+void HipBackend::linear_seq(const LinearWeight& w, const float* x, int64_t m, float* out) {
+  // 整批 GEMM 已在 linear 内实现，这里显式对齐批量接口语义。
+  linear(w, x, m, out);
 }
 
 // ---- norms ------------------------------------------------------------------
@@ -285,6 +348,42 @@ void HipBackend::attn_paged(const float* q, const float* gate, const int8_t* kpo
   O.download(out);
 }
 
+// 多 token 因果 prefill：紧凑上传 slots[0..q_rows-1] 引用的池行，整批一次内核。
+void HipBackend::attn_prefill(const float* q, const float* gate, const int8_t* kpool,
+                               const int8_t* vpool, const float* kscale, const float* vscale,
+                               const int64_t* slots, int64_t q_rows, int64_t nh, int64_t nkv,
+                               int64_t hd, float scale, float* out) {
+  if (q_rows <= 0 || nh <= 0 || nkv <= 0 || hd <= 0) return;
+  const size_t row_kv = static_cast<size_t>(nkv) * static_cast<size_t>(hd);
+  const size_t row_s = static_cast<size_t>(nkv);
+  HipBuf Q = dev_copy(q, static_cast<size_t>(q_rows * nh * hd));
+  HipBuf G = dev_copy(gate, static_cast<size_t>(q_rows * nh * hd));
+  HipBuf KP(static_cast<size_t>(q_rows) * row_kv * sizeof(int8_t));
+  HipBuf VP(static_cast<size_t>(q_rows) * row_kv * sizeof(int8_t));
+  HipBuf KS(static_cast<size_t>(q_rows) * row_s * sizeof(float));
+  HipBuf VS(static_cast<size_t>(q_rows) * row_s * sizeof(float));
+  for (int64_t j = 0; j < q_rows; ++j) {
+    const int64_t slot = slots[j];
+    hipMemcpy(static_cast<int8_t*>(KP.ptr) + j * row_kv, kpool + slot * row_kv,
+              row_kv * sizeof(int8_t), hipMemcpyHostToDevice);
+    hipMemcpy(static_cast<int8_t*>(VP.ptr) + j * row_kv, vpool + slot * row_kv,
+              row_kv * sizeof(int8_t), hipMemcpyHostToDevice);
+    hipMemcpy(static_cast<float*>(KS.ptr) + j * row_s, kscale + slot * row_s,
+              row_s * sizeof(float), hipMemcpyHostToDevice);
+    hipMemcpy(static_cast<float*>(VS.ptr) + j * row_s, vscale + slot * row_s,
+              row_s * sizeof(float), hipMemcpyHostToDevice);
+  }
+  HipBuf SL = dev_copy(slots, static_cast<size_t>(q_rows));
+  HipBuf O(static_cast<size_t>(q_rows * nh * hd) * sizeof(float));
+  hipops::hip_attn_prefill(static_cast<const float*>(Q.ptr), static_cast<const float*>(G.ptr),
+                           static_cast<const int8_t*>(KP.ptr), static_cast<const int8_t*>(VP.ptr),
+                           static_cast<const float*>(KS.ptr), static_cast<const float*>(VS.ptr),
+                           static_cast<const int64_t*>(SL.ptr), q_rows, nh, nkv, hd, scale,
+                           static_cast<float*>(O.ptr));
+  check_hip("attn_prefill");
+  O.download(out);
+}
+
 // ---- depthwise causal conv1d + SiLU -------------------------------------------
 
 void HipBackend::conv1d_silu(const float* conv_w, const float* x, float* conv_state, int64_t C,
@@ -381,15 +480,23 @@ void HipBackend::delta_step_record(const float* q, const float* k, const float* 
   HipBuf BE = dev_copy(beta, static_cast<size_t>(num_v));
   HipBuf GG = dev_copy(g, static_cast<size_t>(num_v));
   HipBuf ST = dev_copy(state, static_cast<size_t>(num_v * dk * dv));
-  HipBuf RC(static_cast<size_t>(num_v * (dk + dv + 1)) * sizeof(float));
   HipBuf O(static_cast<size_t>(num_v * dv) * sizeof(float));
+  // 接口不带总槽位数；只传输当前 slot 这一行，设备缓冲为单行 scratch，内核按
+  // row=0、slot=0 写入，避免把整段 record 前缀反复上传下载。
+  const int64_t rec_stride = dk + dv + 1;
+  const size_t row_bytes = static_cast<size_t>(num_v) * rec_stride * sizeof(float);
+  HipBuf RC(row_bytes);
+  std::vector<float> row(static_cast<size_t>(num_v) * rec_stride);
+  std::memcpy(row.data(), record + static_cast<size_t>(slot) * num_v * rec_stride, row_bytes);
+  RC.upload(row.data(), row.size());
   hipops::hip_delta_step_record(static_cast<const float*>(Q.ptr), static_cast<const float*>(K.ptr),
                            static_cast<const float*>(V.ptr), static_cast<const float*>(BE.ptr),
                            static_cast<const float*>(GG.ptr), static_cast<float*>(ST.ptr), num_v,
-                           dk, dv, static_cast<float*>(O.ptr), static_cast<float*>(RC.ptr), slot);
+                           dk, dv, static_cast<float*>(O.ptr), static_cast<float*>(RC.ptr), 0);
   check_hip("delta_step_record");
   ST.download(state);
-  RC.download(record);
+  RC.download(row.data());
+  std::memcpy(record + static_cast<size_t>(slot) * num_v * rec_stride, row.data(), row_bytes);
   O.download(out);
 }
 

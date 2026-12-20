@@ -49,6 +49,7 @@ cmake --build cpp/build
 | `mrope_apply` | `k_mrope` | 每 (row, head) 一线程；sections 拆三段频率 |
 | `kv_quant` | `k_kv_quant` | 每行一线程；`scale=max(|row|)/127`，下限 1e-5 |
 | `attn_paged` | `k_attn_paged` | 每头一 block；共享内存存 n 槽分数 + denom；gate 在加权 V 后逐元素乘 |
+| `attn_prefill` | `k_attn_prefill` | 每 (query 行, 头) 一 block；因果前缀 0..t，共享内存存 q_rows 槽分数 + denom |
 | `conv1d_silu` | `k_conv1d_silu` | 每通道一线程；状态左移并追加 x |
 | `conv1d_silu_seq` | `k_conv_seq_out` + `k_conv_seq_state` | 每 (t,c) 一线程出窗；第二 kernel 跨块更新状态 |
 | `delta_prologue` | `k_delta_prologue` | 每 value 头一线程；q/k L2 归一化，beta/g 建缓冲 |
@@ -61,13 +62,14 @@ cmake --build cpp/build
 **本机（Windows，无 HIP SDK）：**
 
 - `backend_hip.cpp` 在 **未定义** `COFFIN_HAVE_HIP` 的情况下通过 g++ 语法检查
-  （不含任何 HIP 头）；工厂返回 nullptr。
+  （不含任何 HIP 头）；工厂返回 nullptr。定义 `COFFIN_HAVE_HIP` 后，用桩
+  `hip_runtime.h` 做了主机侧 `-fsyntax-only` 解析检查。
 - 默认 g++/CMake 构建不受 HIP 片段影响。
 
 **尚未验证（需要 HIP 工具链 + GPU）：**
 
 - `hip_ops.hip` 未用 hipcc 编译过；kernel 语法为人工核对，未跑设备。
-- 未与 CPU 后端 / golden 数据做数值对拍。
+- 未与 CPU 后端 / golden 数据做数值对拍；`attn_prefill`、权重驻留缓存待真机验证。
 
 ## 后续验证步骤
 
@@ -81,8 +83,8 @@ cmake --build cpp/build
 
 ## 已知风险 / 限制
 
-- **权重暂不常驻缓存**：每次 `linear` 随输入上传 dense/int8 权重；热路径后续
-  再加 device 常驻与 shape 基准测试。
+- **权重驻留缓存（已落地）**：同一 LinearWeight 按 host 标识缓存设备缓冲，
+  只上传一次；激活 x/y 缓冲复用。K/V 池与状态张量仍按算子上传，池常驻为后续优化。
 - **注意力紧凑拷贝**：接口未传池总槽位数，host 层只上传 `slots[]` 引用到的行，
   kernel 按紧凑行号寻址；重复引用同一槽位时上传重复行（小 n 下可接受）。
 - **舍入一致性**：`kv_quant` 用设备 `rintf`（就近偶数）对齐 CPU `std::nearbyintf`；

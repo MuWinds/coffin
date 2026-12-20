@@ -49,6 +49,7 @@ if(COFFIN_ENABLE_COREX)
   set(COREX_KERNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/backends/corex/kernels")
   set(COREX_KERNEL_SOURCES
     "${COREX_KERNEL_DIR}/gemv.cu"
+    "${COREX_KERNEL_DIR}/seq_gemm.cu"
     "${COREX_KERNEL_DIR}/norm.cu"
     "${COREX_KERNEL_DIR}/attn.cu"
     "${COREX_KERNEL_DIR}/attn_slice.cu"

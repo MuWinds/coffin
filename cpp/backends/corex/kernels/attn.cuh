@@ -98,3 +98,38 @@ __host__ inline int kv_quant_threads(int N) {
   while (t < N && t < 1024) t <<= 1;
   return t;
 }
+
+// 三轴 mRoPE：sections 为 device 上的 3 段频率拆分，配对 (j, j+rot/2)。
+// 轴 d 占 [lo, hi) 个频率，cos/sin 按 [row, 3, rotary_dim] 取轴切片；与 CPU
+// 参考 rope.py apply_mrope 的分段与配对一致。
+template <typename T>
+__global__ void mrope_apply_kernel(const T* __restrict__ q, const T* __restrict__ k,
+                                   const float* __restrict__ cos, const float* __restrict__ sin,
+                                   T* __restrict__ q_out, T* __restrict__ k_out,
+                                   int nh, int nkv, int hd, int rot,
+                                   const int64_t* __restrict__ sections) {
+  const int h = blockIdx.x;
+  const int r = blockIdx.y;
+  const bool is_k = blockIdx.z != 0;
+  const T* src = is_k ? k : q;
+  T* dst = is_k ? k_out : q_out;
+  const int heads = is_k ? nkv : nh;
+  const int half = rot >> 1;
+  const size_t base = ((size_t)r * heads + h) * hd;
+
+  for (int i = threadIdx.x; i < hd; i += blockDim.x) dst[base + i] = src[base + i];
+
+  int64_t lo = 0;
+  for (int d = 0; d < 3; ++d) {
+    const int64_t hi = lo + sections[d];
+    const float* cd = cos + ((size_t)r * 3 + d) * rot;
+    const float* sd = sin + ((size_t)r * 3 + d) * rot;
+    for (int j = lo + threadIdx.x; j < hi; j += blockDim.x) {
+      const float a = CxScalar<T>::to_float(src[base + j]);
+      const float b = CxScalar<T>::to_float(src[base + j + half]);
+      dst[base + j] = CxScalar<T>::from_float(a * cd[j] - b * sd[j]);
+      dst[base + j + half] = CxScalar<T>::from_float(b * cd[j] + a * sd[j]);
+    }
+    lo = hi;
+  }
+}

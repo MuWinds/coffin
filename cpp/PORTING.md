@@ -88,8 +88,8 @@ C++ 实现是独立成体系的：不依赖 Python 运行时、不提供 Python 
 | 能力 | Python | C++ v0.2 |
 |---|---|---|
 | CPU 参考后端（全部算子） | ✅ | ✅ 单线程 fp32，算子级/pipeline golden 对齐 |
-| HIP 后端 | ✅ | ✅ 代码完成（`Backend` 16 方法全覆盖 + `backends/hip/*.hip` 内核 + `cmake/hip.cmake`）；本机无 HIP SDK，**未编译/未在 GPU 上验证**，见 `backends/hip/README.md` |
-| CoreX 后端 | ✅ | ✅ 代码完成（16 方法，15 个内核 + `mrope_apply` 宿主回退；`backends/corex/**` + `cmake/corex.cmake`）；本机无 CoreX 工具链，**未编译/未在设备上验证**，见 `backends/corex/README.md` |
+| HIP 后端 | ✅ | ✅ 代码完成（`Backend` 16 方法 + 批量扩展接口，`backends/hip/*.hip` 内核 + `cmake/hip.cmake`；权重驻留缓存、激活缓冲复用、整批 GEMM、多 token prefill 注意力）；本机无 HIP SDK，**未编译/未在 GPU 上验证**，见 `backends/hip/README.md` |
+| CoreX 后端 | ✅ | ✅ 代码完成（16 方法 + 批量扩展接口，整批 GEMM、设备 mRoPE、decode/prefill 注意力；`backends/corex/**` + `cmake/corex.cmake`）；本机无 CoreX 工具链，**未编译/未在设备上验证**，见 `backends/corex/README.md` |
 | 后端运行时选择 | ✅ | ✅ `--backend cpu\|hip\|corex`、`COFFIN_BACKEND` 环境变量、`backend_registry.hpp`（`available_backends/create_backend/select_backend`） |
 | safetensors / int8-nk 预量化读写（含 q8-moe 索引） | ✅ | ✅（dense 写 f32；量化策略比 Python 更保守：不量化 embed/lm_head/norm/conv1d/visual/路由门） |
 | PagedKVCache / RadixCache / BlockManager | ✅ | ✅ |
@@ -104,8 +104,8 @@ C++ 实现是独立成体系的：不依赖 Python 运行时、不提供 Python 
 | TP / EP / PP 分布式并行、运行时 socket 分层 | ✅ | ⏳ 未迁移（服务端进程内嵌引擎） |
 | 分桶图捕获、GPU 性能优化 | ✅ | ⏳ 未迁移（`capture/graph_ready` 保留空实现） |
 
-测试基线：`coffin-tests` 共 127 条用例全部通过（CPU 默认构建）。HIP/CoreX 的 GPU 路径与真实大权重
-推理属于未验证区域，已在各自 README 与上表标注。
+测试基线：`coffin-tests` 共 131 条用例全部通过（CPU 默认构建，含缓存簿记与批量接口 CPU 回退对照）。
+HIP/CoreX 的 GPU 路径与真实大权重推理属于未验证区域，已在各自 README 与上表标注。
 
 ## 头文件速览（实现前先读）
 

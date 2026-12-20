@@ -52,6 +52,19 @@ int coffin_gemv_nk_dense(const void* wtn, const void* x, int x_code,
                          long long N, long long K, void* y, int threads,
                          void* stream, char* err, int errlen);
 
+// ---- 批量 GEMM（多 token prefill）-----------------------------------------
+
+// 整批 GEMM：y [M, N] = x [M, K] @ W^T，int8-nk 权重，逐行 fp32 scale。
+// 与逐行 GEMV 同一数值口径，区别是一次启动覆盖 M 行，避免每 token 一次内核。
+int coffin_gemm_seq_i8(const void* wtn, const void* x, int x_code, const void* scale,
+                       long long M, long long N, long long K, void* y, int threads,
+                       int width, void* stream, char* err, int errlen);
+
+// 整批 GEMM：y [M, N] = x [M, K] @ W^T，dense fp32 权重。
+int coffin_gemm_seq_dense(const void* wtn, const void* x, int x_code,
+                          long long M, long long N, long long K, void* y, int threads,
+                          void* stream, char* err, int errlen);
+
 // ---- norms ---------------------------------------------------------------
 
 int coffin_rms_norm(const void* xp, const void* wp, void* yp, int m, int n,
@@ -78,6 +91,14 @@ int coffin_rope_apply(const void* qp, const void* kp, const void* cosp,
                      long long nh, long long nkv, long long hd, long long rot,
                      void* stream, char* errbuf, int errlen);
 
+// 三轴 mRoPE 设备内核：cos/sin [rows, 3, rotary_dim]，sections [3] 为 device 上的
+// 频率段拆分。配对与轴分段与 CPU 参考 / rope.py apply_mrope 一致。
+int coffin_mrope_apply(const void* qp, const void* kp, const void* cosp,
+                       const void* sinp, const void* sections, void* q_outp,
+                       void* k_outp, long long m, long long nh, long long nkv,
+                       long long hd, long long rot, void* stream, char* err,
+                       int errlen);
+
 int coffin_kv_quant(const void* xp, void* out_qp, void* out_sp, long long m,
                     long long n, long long pitch, int code, void* stream,
                     char* errbuf, int errlen);
@@ -92,6 +113,13 @@ int coffin_attn_slice(const void* q, const void* gate, const void* kc, const voi
                       const void* ks, const void* vs, void* out,
                       const void* slots, int n, int nh, int nkv, int hd, int rep,
                       float scale, void* stream, char* err, int errlen);
+
+// 多 token 因果 prefill 注意力：q/gate [Q, nh, hd]，slots[t] 为位置 t 的池槽位；
+// query t 只 attend 历史 0..t。GQA 分组、int8 K/V 池、sigmoid 门控与 decode 路径一致。
+int coffin_attn_prefill(const void* q, const void* gate, const void* kc, const void* vc,
+                        const void* ks, const void* vs, void* out,
+                        const void* slots, int q_rows, int nh, int nkv, int hd,
+                        int rep, float scale, void* stream, char* err, int errlen);
 
 // ---- depthwise causal conv1d + SiLU --------------------------------------
 

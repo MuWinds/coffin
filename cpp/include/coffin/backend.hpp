@@ -115,7 +115,41 @@ class Backend {
   // state: [num_v, dk, dv] output.
   virtual void delta_commit(const float* base, const float* record, int64_t steps,
                             int64_t num_v, int64_t dk, int64_t dv, float* state) = 0;
+
+  // ---- 批量 / 序列扩展（可选后端覆盖；默认回退到现有逐 token 路径）----
+  // 多 token 线性投影：out[m,N] = x[m,K] @ W^T。默认直接委托 linear()，后端可在
+  // 设备上走整批 GEMM 而不是逐行 GEMV。
+  virtual void linear_seq(const LinearWeight& w, const float* x, int64_t m, float* out);
+
+  // 多 token 因果 prefill 注意力。q/gate [q_rows, nh, hd]；slots[t] 是 prefill
+  // 位置 t 的池槽位；query t 只 attend 历史 0..t（因果掩码）。默认回退：逐 token
+  // 调 attn_paged，前缀取该 token 之前的全部历史。
+  virtual void attn_prefill(const float* q, const float* gate,
+                            const int8_t* kpool, const int8_t* vpool,
+                            const float* kscale, const float* vscale,
+                            const int64_t* slots, int64_t q_rows,
+                            int64_t nh, int64_t nkv, int64_t hd, float scale,
+                            float* out);
 };
+
+// 默认回退实现：整批线性退化为现有 linear()，语义一致。
+inline void Backend::linear_seq(const LinearWeight& w, const float* x, int64_t m,
+                                float* out) {
+  linear(w, x, m, out);
+}
+
+// 默认回退：逐 query 行调单 token paged 注意力，前缀为因果历史 0..t。
+inline void Backend::attn_prefill(const float* q, const float* gate,
+                                  const int8_t* kpool, const int8_t* vpool,
+                                  const float* kscale, const float* vscale,
+                                  const int64_t* slots, int64_t q_rows,
+                                  int64_t nh, int64_t nkv, int64_t hd, float scale,
+                                  float* out) {
+  for (int64_t t = 0; t < q_rows; ++t) {
+    attn_paged(q + t * nh * hd, gate + t * nh * hd, kpool, vpool, kscale, vscale,
+               slots, t + 1, nh, nkv, hd, scale, out + t * nh * hd);
+  }
+}
 
 // Global backend accessor. Defaults to the built-in CPU backend; set_backend(nullptr)
 // restores it. Not thread-safe to swap while kernels are running.

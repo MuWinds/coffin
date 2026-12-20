@@ -5,8 +5,8 @@
 //
 // Build split:
 //   * When COFFIN_HAVE_COREX is defined (cmake/corex.cmake, COFFIN_ENABLE_COREX=ON)
-//     the file compiles the real CorexBackend: host-side per-op RAII device
-//     buffers, kernel entries from backends/corex/kernels through the C ABI in
+//     the file compiles the real CorexBackend: 设备权重驻留缓存 + 复用激活缓冲，
+//     kernel entries from backends/corex/kernels through the C ABI in
 //     backends/corex/include/coffin/corex/corex_abi.h.
 //   * When the CoreX SDK was not compiled in, this TU contains no CoreX/private
 //     headers at all: create_corex_backend() returns nullptr and reports that the
@@ -19,6 +19,7 @@
 #include "coffin/backend_accel.hpp"
 #include "coffin/ops.hpp"
 #include "coffin/dtype.hpp"
+#include "coffin/weight_cache.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -76,6 +77,8 @@ class CxOpContext {
 };
 
 //: CoreX backend. One device handle and one non-default stream per instance.
+//: 权重按 host 标识驻留设备缓存，激活缓冲按需扩容复用，避免每算子重复上传权重、
+//: 重复 malloc/free 激活。
 class CorexBackend : public Backend {
  public:
   CorexBackend() = default;
@@ -83,6 +86,7 @@ class CorexBackend : public Backend {
   const char* name() const override { return "corex"; }
 
   void linear(const LinearWeight& w, const float* x, int64_t m, float* out) override;
+  void linear_seq(const LinearWeight& w, const float* x, int64_t m, float* out) override;
   void rms_norm(const float* x, const float* gain, int64_t rows, int64_t cols,
                 float eps, float* out) override;
   void add_rms_norm(float* x, const float* add, const float* gain, int64_t rows,
@@ -103,6 +107,10 @@ class CorexBackend : public Backend {
                   const int8_t* vpool, const float* kscale, const float* vscale,
                   const int64_t* slots, int64_t n, int64_t nh, int64_t nkv,
                   int64_t hd, float scale, float* out) override;
+  void attn_prefill(const float* q, const float* gate, const int8_t* kpool,
+                    const int8_t* vpool, const float* kscale, const float* vscale,
+                    const int64_t* slots, int64_t q_rows, int64_t nh, int64_t nkv,
+                    int64_t hd, float scale, float* out) override;
   void conv1d_silu(const float* conv_w, const float* x, float* conv_state, int64_t C,
                    int64_t K, float* out) override;
   void conv1d_silu_seq(const float* conv_w, const float* x, int64_t T, int64_t C,
@@ -124,7 +132,29 @@ class CorexBackend : public Backend {
 
  private:
   corex::CxDevice device_;
+  // 设备权重驻留缓存：同一 LinearWeight 只上传一次；后端析构时一并释放。
+  WeightDeviceCache<corex::CxDeviceBuffer> weight_cache_;
+  WeightDeviceCache<corex::CxDeviceBuffer> scale_cache_;
+  // 复用激活缓冲（按需扩容），避免每算子 malloc/free。
+  corex::CxDeviceBuffer xbuf_;
+  size_t xbuf_bytes_ = 0;
+  corex::CxDeviceBuffer ybuf_;
+  size_t ybuf_bytes_ = 0;
+  // mRoPE sections 小缓冲复用。
+  corex::CxDeviceBuffer sections_buf_;
+  size_t sections_bytes_ = 0;
+
+  // 缓冲按需扩容：已够大则直接复用，否则重新分配并更新容量。
+  corex::CxDeviceBuffer& ensure(corex::CxDeviceBuffer& buf, size_t bytes, size_t& cap);
 };
+
+corex::CxDeviceBuffer& CorexBackend::ensure(corex::CxDeviceBuffer& buf, size_t bytes,
+                                            size_t& cap) {
+  if (cap >= bytes) return buf;
+  buf = corex::CxDeviceBuffer(bytes);
+  cap = bytes;
+  return buf;
+}
 
 // ---- projection -----------------------------------------------------------
 
@@ -132,33 +162,56 @@ void CorexBackend::linear(const LinearWeight& w, const float* x, int64_t m, floa
   if (w.n <= 0 || w.k <= 0) return;
   CxOpContext op(device_);
 
-  corex::CxDeviceBuffer wb;
-  corex::CxDeviceBuffer sb;
+  // 权重驻留：按 host 指针 + 形状 + 格式缓存设备缓冲，同一投影只上传一次。
+  WeightCacheKey key;
+  const corex::CxDeviceBuffer* wb;
+  const corex::CxDeviceBuffer* sb = nullptr;
   if (w.quantized) {
-    wb = op.upload(w.q.wq.i8(), (size_t)(w.n * w.k) * sizeof(int8_t));
-    sb = op.upload(w.q.scale.data(), (size_t)w.n * sizeof(float));
+    key = WeightCacheKey{w.q.wq.i8(), w.n, w.k, true};
+    wb = weight_cache_.find(key);
+    if (wb == nullptr) {
+      corex::CxDeviceBuffer tmp(static_cast<size_t>(w.n) * w.k);
+      tmp.copy_host_to_device(w.q.wq.i8(), static_cast<size_t>(w.n) * w.k);
+      wb = &weight_cache_.get_or_insert(key, std::move(tmp));
+    }
+    const WeightCacheKey skey{w.q.scale.data(), w.n, 0, true};
+    sb = scale_cache_.find(skey);
+    if (sb == nullptr) {
+      corex::CxDeviceBuffer tmp(static_cast<size_t>(w.n) * sizeof(float));
+      tmp.copy_host_to_device(w.q.scale.data(), static_cast<size_t>(w.n) * sizeof(float));
+      sb = &scale_cache_.get_or_insert(skey, std::move(tmp));
+    }
   } else {
-    wb = op.upload(w.dense.f32(), (size_t)(w.n * w.k) * sizeof(float));
+    key = WeightCacheKey{w.dense.f32(), w.n, w.k, false};
+    wb = weight_cache_.find(key);
+    if (wb == nullptr) {
+      corex::CxDeviceBuffer tmp(static_cast<size_t>(w.n) * w.k * sizeof(float));
+      tmp.copy_host_to_device(w.dense.f32(), static_cast<size_t>(w.n) * w.k * sizeof(float));
+      wb = &weight_cache_.get_or_insert(key, std::move(tmp));
+    }
   }
 
-  for (int64_t row = 0; row < m; ++row) {
-    const float* xr = x + row * w.k;
-    float* orow = out + row * w.n;
-    auto xb = op.upload(xr, (size_t)w.k * sizeof(float));
-    auto yb = op.alloc((size_t)w.n * sizeof(float));
-    if (!w.quantized) {
-      int rc = coffin_gemv_nk_dense(wb.ptr(), xb.ptr(), CX_KF32, w.n, w.k, yb.ptr(),
-                                    128, op.stream(), op.errbuf(), op.errlen());
-      op.check(rc, "linear/dense");
-    } else {
-      int rc = coffin_gemv_nk_i8(wb.ptr(), xb.ptr(), CX_KF32, sb.ptr(), w.n, w.k,
-                                 yb.ptr(), 128, 4, 4, op.stream(), op.errbuf(),
-                                 op.errlen());
-      op.check(rc, "linear/i8-nk");
-    }
-    yb.copy_device_to_host(orow, (size_t)w.n * sizeof(float));
+  // 整批激活一次上传，复用 x/y 缓冲。
+  auto& xb = ensure(xbuf_, static_cast<size_t>(m) * w.k * sizeof(float), xbuf_bytes_);
+  xb.copy_host_to_device(x, static_cast<size_t>(m) * w.k * sizeof(float));
+  auto& yb = ensure(ybuf_, static_cast<size_t>(m) * w.n * sizeof(float), ybuf_bytes_);
+
+  int rc;
+  if (!w.quantized) {
+    rc = coffin_gemm_seq_dense(wb->ptr(), xb.ptr(), CX_KF32, m, w.n, w.k, yb.ptr(), 128,
+                               op.stream(), op.errbuf(), op.errlen());
+  } else {
+    rc = coffin_gemm_seq_i8(wb->ptr(), xb.ptr(), CX_KF32, sb->ptr(), m, w.n, w.k, yb.ptr(),
+                             128, 4, op.stream(), op.errbuf(), op.errlen());
   }
+  op.check(rc, "linear");
+  yb.copy_device_to_host(out, static_cast<size_t>(m) * w.n * sizeof(float));
   op.finish();
+}
+
+void CorexBackend::linear_seq(const LinearWeight& w, const float* x, int64_t m, float* out) {
+  // 整批 GEMM 已在 linear 内实现，这里显式对齐批量接口语义。
+  linear(w, x, m, out);
 }
 
 // ---- norms ----------------------------------------------------------------
@@ -246,41 +299,32 @@ void CorexBackend::rope_apply(const float* q, const float* k, const float* cos,
   op.finish();
 }
 
-// mRoPE has no dedicated CoreX kernel in the Python backend; keep the reference
-// host scalar computation. Pairing and axis sections match CpuBackend exactly.
+// 三轴 mRoPE 设备内核：sections 上传到复用小缓冲，配对与轴分段与 CPU 参考一致。
 void CorexBackend::mrope_apply(const float* q, const float* k, const float* cos,
                                const float* sin, int64_t rows, int64_t nh, int64_t nkv,
                                int64_t hd, int64_t rotary_dim,
                                const std::vector<int64_t>& sections, float* q_out,
                                float* k_out) {
-  const int64_t half = rotary_dim / 2;
-  auto rotate_mrope = [&](const float* src, float* dst, const float* row_c,
-                          const float* row_s) {
-    for (int64_t i = 0; i < hd; ++i) dst[i] = src[i];
-    int64_t lo = 0;
-    for (int64_t d = 0; d < 3; ++d) {
-      const int64_t hi = lo + (d < static_cast<int64_t>(sections.size()) ? sections[d] : 0);
-      const float* cd = row_c + d * rotary_dim;
-      const float* sd = row_s + d * rotary_dim;
-      for (int64_t j = lo; j < hi; ++j) {
-        const float a = src[j];
-        const float b = src[j + half];
-        dst[j] = a * cd[j] - b * sd[j];
-        dst[j + half] = b * cd[j] + a * sd[j];
-      }
-      lo = hi;
-    }
-  };
-  for (int64_t r = 0; r < rows; ++r) {
-    const float* qr = q + r * nh * hd;
-    float* qor = q_out + r * nh * hd;
-    const float* rc = cos + r * 3 * rotary_dim;
-    const float* rs = sin + r * 3 * rotary_dim;
-    for (int64_t h = 0; h < nh; ++h) rotate_mrope(qr + h * hd, qor + h * hd, rc, rs);
-    const float* kr = k + r * nkv * hd;
-    float* kor = k_out + r * nkv * hd;
-    for (int64_t h = 0; h < nkv; ++h) rotate_mrope(kr + h * hd, kor + h * hd, rc, rs);
-  }
+  if (rows <= 0 || nh <= 0 || nkv <= 0 || hd <= 0 || rotary_dim <= 0) return;
+  if (sections.size() != 3) throw std::invalid_argument("mrope_apply: sections must be 3");
+  CxOpContext op(device_);
+
+  auto& sb = ensure(sections_buf_, sections.size() * sizeof(int64_t), sections_bytes_);
+  sb.copy_host_to_device(sections.data(), sections.size() * sizeof(int64_t));
+
+  auto qb = op.upload(q, (size_t)rows * nh * hd * sizeof(float));
+  auto kb = op.upload(k, (size_t)rows * nkv * hd * sizeof(float));
+  auto cosb = op.upload(cos, (size_t)rows * 3 * rotary_dim * sizeof(float));
+  auto sinb = op.upload(sin, (size_t)rows * 3 * rotary_dim * sizeof(float));
+  auto qoutb = op.alloc((size_t)rows * nh * hd * sizeof(float));
+  auto koutb = op.alloc((size_t)rows * nkv * hd * sizeof(float));
+  int rc = coffin_mrope_apply(qb.ptr(), kb.ptr(), cosb.ptr(), sinb.ptr(), sb.ptr(),
+                              qoutb.ptr(), koutb.ptr(), rows, nh, nkv, hd, rotary_dim,
+                              op.stream(), op.errbuf(), op.errlen());
+  op.check(rc, "mrope_apply");
+  qoutb.copy_device_to_host(q_out, (size_t)rows * nh * hd * sizeof(float));
+  koutb.copy_device_to_host(k_out, (size_t)rows * nkv * hd * sizeof(float));
+  op.finish();
 }
 
 // ---- KV cache quantisation ------------------------------------------------
@@ -333,6 +377,35 @@ void CorexBackend::attn_paged(const float* q, const float* gate, const int8_t* k
                              op.errbuf(), op.errlen());
   op.check(rc, "attn_paged");
   ob.copy_device_to_host(out, (size_t)nh * hd * sizeof(float));
+  op.finish();
+}
+
+// 多 token 因果 prefill：整批 query 一次内核，query t 只 attend 历史 0..t。
+void CorexBackend::attn_prefill(const float* q, const float* gate, const int8_t* kpool,
+                                const int8_t* vpool, const float* kscale,
+                                const float* vscale, const int64_t* slots,
+                                int64_t q_rows, int64_t nh, int64_t nkv, int64_t hd,
+                                float scale, float* out) {
+  if (q_rows <= 0 || nh <= 0 || nkv <= 0 || hd <= 0) return;
+  const int64_t rep = nh / nkv;
+  CxOpContext op(device_);
+  int64_t max_slot = 0;
+  for (int64_t j = 0; j < q_rows; ++j) max_slot = std::max(max_slot, slots[j]);
+  const int64_t nslots = max_slot + 1;
+  auto qb = op.upload(q, (size_t)q_rows * nh * hd * sizeof(float));
+  auto gateb = op.upload(gate, (size_t)q_rows * nh * hd * sizeof(float));
+  auto kpb = op.upload(kpool, (size_t)nslots * nkv * hd * sizeof(int8_t));
+  auto vpb = op.upload(vpool, (size_t)nslots * nkv * hd * sizeof(int8_t));
+  auto ksb = op.upload(kscale, (size_t)nslots * nkv * sizeof(float));
+  auto vsb = op.upload(vscale, (size_t)nslots * nkv * sizeof(float));
+  auto slotsb = op.upload(slots, (size_t)q_rows * sizeof(int64_t));
+  auto ob = op.alloc((size_t)q_rows * nh * hd * sizeof(float));
+  int rc = coffin_attn_prefill(qb.ptr(), gateb.ptr(), kpb.ptr(), vpb.ptr(), ksb.ptr(),
+                               vsb.ptr(), ob.ptr(), slotsb.ptr(), (int)q_rows, (int)nh,
+                               (int)nkv, (int)hd, (int)rep, scale, op.stream(),
+                               op.errbuf(), op.errlen());
+  op.check(rc, "attn_prefill");
+  ob.copy_device_to_host(out, (size_t)q_rows * nh * hd * sizeof(float));
   op.finish();
 }
 
@@ -444,18 +517,23 @@ void CorexBackend::delta_step_record(const float* q, const float* k, const float
   auto gb = op.upload(g, (size_t)num_v * sizeof(float));
   auto stateb = op.upload(state, (size_t)num_v * dk * dv * sizeof(float));
   auto outb = op.alloc((size_t)num_v * dv * sizeof(float));
-  // The interface does not carry the total slot count; record_width is the
-  // smallest value that bounds the current slot write (slot + 1).
-  auto recordb = op.upload(record, (size_t)(slot + 1) * num_v * rec_stride * sizeof(float));
+  // 接口不带总槽位数；只传输当前 slot 这一行，设备缓冲为单行 scratch，内核按
+  // row=0、slot=0 写入，避免把整段 record 前缀反复上传下载。
+  const size_t row_bytes = static_cast<size_t>(num_v) * rec_stride * sizeof(float);
+  auto recordb = op.alloc(row_bytes);
+  std::vector<float> row(recordb.bytes() / sizeof(float));
+  std::memcpy(row.data(), record + static_cast<size_t>(slot) * num_v * rec_stride,
+              row_bytes);
+  recordb.copy_host_to_device(row.data(), row_bytes);
   int rc = coffin_delta(qb.ptr(), kb.ptr(), vb.ptr(), betab.ptr(), gb.ptr(), stateb.ptr(),
-                        outb.ptr(), recordb.ptr(), (int)slot, (int)(slot + 1), 1,
-                        (int)num_v, (int)dk, (int)dv, op.stream(), op.errbuf(),
-                        op.errlen());
+                        outb.ptr(), recordb.ptr(), 0, 1, 1, (int)num_v, (int)dk, (int)dv,
+                        op.stream(), op.errbuf(), op.errlen());
   op.check(rc, "delta_step_record");
   stateb.copy_device_to_host(state, (size_t)num_v * dk * dv * sizeof(float));
   outb.copy_device_to_host(out, (size_t)num_v * dv * sizeof(float));
-  recordb.copy_device_to_host(record,
-                              (size_t)(slot + 1) * num_v * rec_stride * sizeof(float));
+  recordb.copy_device_to_host(row.data(), row_bytes);
+  std::memcpy(record + static_cast<size_t>(slot) * num_v * rec_stride, row.data(),
+              row_bytes);
   op.finish();
 }
 

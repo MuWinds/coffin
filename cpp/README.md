@@ -10,7 +10,8 @@ cpp/build/bin/coffin-server     -m <model_dir> --port 8080          # OpenAI 兼
 cpp/build/bin/coffin-quantize   --input <raw_ckpt> --output <dir>   # 离线 int8-nk 权重预量化
 cpp/build/bin/coffin-qwenimage  -m <model_dir> --prompt "..." --out x.png   # Qwen-Image 文生图/图生图
 cpp/build/bin/coffin-mossimage  -m <model_dir> --prompt "..." --out x.png   # MOSS-Image 文生图
-cpp/build/bin/coffin-tests                                          # 单元测试（127 条，golden 对齐参考实现）
+cpp/build/bin/coffin-tests                                          # 单元测试（131 条，golden 对齐参考实现）
+cpp/build/bin/bench_backend                                         # 后端性能探针：计时 linear / decode / prefill 注意力
 ```
 
 ## 特性
@@ -20,10 +21,12 @@ cpp/build/bin/coffin-tests                                          # 单元测�
   请求超时、OpenAI 兼容 HTTP/SSE 服务、字节级 BPE 分词与 ChatML / think / tool_call 解析。
 * **三种计算后端**（`include/coffin/backend.hpp` 的 `Backend` 纯虚接口 + 运行时选择）：
   * `cpu`：内置单线程 fp32 参考后端（默认，已完整验证）。
-  * `hip`：AMD HIP 后端，`src/backend_hip.cpp` + `backends/hip/*.hip` 内核，覆盖全部 16 个算子。
+  * `hip`：AMD HIP 后端，`src/backend_hip.cpp` + `backends/hip/*.hip` 内核，覆盖全部 16 个算子；
+    权重按 host 标识驻留设备缓存、激活缓冲复用，含整批 GEMM 与多 token 因果 prefill 注意力。
     需 `-DCOFFIN_ENABLE_HIP=ON` 且本机有 HIP 工具链才会编入；**代码已完成，尚未在 GPU 上编译/验证**。
-  * `corex`：CoreX 设备后端，`src/backend_corex.cpp` + `backends/corex/**`（15 个内核 + `mrope_apply` 宿主回退）。
-    需 `-DCOFFIN_ENABLE_COREX=ON` 与 CoreX SDK；**代码已完成，尚未在设备上编译/验证**。
+  * `corex`：CoreX 设备后端，`src/backend_corex.cpp` + `backends/corex/**`（整批 GEMM、设备 mRoPE、
+    decode/prefill 注意力）；权重驻留缓存与缓冲复用。需 `-DCOFFIN_ENABLE_COREX=ON` 与 CoreX SDK；
+    **代码已完成，尚未在设备上编译/验证**。
   * 选择方式：CLI/server 的 `--backend cpu|hip|corex`，或环境变量 `COFFIN_BACKEND`（默认 `cpu`）。
     未编入的加速后端会返回清晰报错并列出可用后端。
 * **模型族**（`coffin/models/` 全部四族均已移植到 C++）：
@@ -64,7 +67,7 @@ cmake --build cpp/build
 ctest --test-dir cpp/build --output-on-failure
 ```
 
-构建产物：`cpp/build/libcoffin.a`、`cpp/build/bin/{coffin-cli,coffin-server,coffin-quantize,coffin-qwenimage,coffin-mossimage,coffin-tests}`。
+构建产物：`cpp/build/libcoffin.a`、`cpp/build/bin/{coffin-cli,coffin-server,coffin-quantize,coffin-qwenimage,coffin-mossimage,coffin-tests,bench_backend}`。
 
 CMake 选项：
 

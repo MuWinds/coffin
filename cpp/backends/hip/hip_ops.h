@@ -63,6 +63,13 @@ void hip_attn_paged(const float* q, const float* gate, const int8_t* kc, const i
                     const float* ksc, const float* vsc, int64_t n, int64_t nh, int64_t nkv,
                     int64_t hd, float scale, float* out);
 
+// 多 token 因果 prefill：q/gate [q_rows, nh, hd]，slots[t] 为位置 t 的池槽位；
+// query t 只 attend 历史 0..t。kc/vc/ksc/vsc 为按 slots[] 紧凑后的池数据。
+void hip_attn_prefill(const float* q, const float* gate, const int8_t* kc, const int8_t* vc,
+                      const float* ksc, const float* vsc, const int64_t* slots,
+                      int64_t q_rows, int64_t nh, int64_t nkv, int64_t hd, float scale,
+                      float* out);
+
 // ---- depthwise causal conv1d + SiLU ----------------------------------------
 
 void hip_conv1d_silu(const float* conv_w, const float* x, float* conv_state, int64_t C,

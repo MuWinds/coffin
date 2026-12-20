@@ -233,6 +233,55 @@ __global__ void k_attn_paged(const float* q, const float* gate, const int8_t* kc
   }
 }
 
+// 多 token 因果 prefill：每个 (query 行 t, 头 h) 一个 block，只 attend 历史 0..t。
+// kc/vc/ksc/vsc 为按 slots[] 紧凑后的池数据，j 对应紧凑下标。
+__global__ void k_attn_prefill(const float* q, const float* gate, const int8_t* kc,
+                               const int8_t* vc, const float* ksc, const float* vsc,
+                               const int64_t* slots, int64_t q_rows, int64_t nh,
+                               int64_t nkv, int64_t hd, float scale, float* out) {
+  const int64_t h = blockIdx.x;
+  const int64_t t = blockIdx.y;
+  if (h >= nh) return;
+  const int64_t rep = nh / nkv;
+  const int64_t kh = h / rep;
+  const int64_t n = t + 1;
+  const float* qh = q + (t * nh + h) * hd;
+
+  extern __shared__ float scores[];
+  for (int64_t j = threadIdx.x; j < n; j += blockDim.x) {
+    const int8_t* krow = kc + (j * nkv + kh) * hd;
+    const float ks = ksc[j * nkv + kh];
+    float dot = 0.0f;
+    for (int64_t d = 0; d < hd; ++d) dot += qh[d] * static_cast<float>(krow[d]) * ks;
+    scores[j] = dot * scale;
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    float mx = -INFINITY;
+    for (int64_t j = 0; j < n; ++j) mx = fmaxf(mx, scores[j]);
+    float denom = 0.0f;
+    for (int64_t j = 0; j < n; ++j) {
+      scores[j] = expf(scores[j] - mx);
+      denom += scores[j];
+    }
+    scores[q_rows] = denom;  // 共享内存尾部存 denom（q_rows 槽分数 + 1 槽标量）
+  }
+  __syncthreads();
+  const float denom = scores[q_rows];
+
+  for (int64_t d = threadIdx.x; d < hd; d += blockDim.x) {
+    float acc = 0.0f;
+    for (int64_t j = 0; j < n; ++j) {
+      const int8_t* vrow = vc + (j * nkv + kh) * hd;
+      const float vs = vsc[j * nkv + kh];
+      acc += scores[j] * static_cast<float>(vrow[d]) * vs;
+    }
+    out[(t * nh + h) * hd + d] =
+        (denom > 0.0f ? acc / denom : 0.0f) * sigmoid_d(gate[(t * nh + h) * hd + d]);
+  }
+}
+
 // ---- depthwise causal conv1d + SiLU ---------------------------------------------
 
 __global__ void k_conv1d_silu(const float* conv_w, const float* x, float* conv_state,
@@ -462,6 +511,19 @@ void hip_attn_paged(const float* q, const float* gate, const int8_t* kc, const i
   // 共享内存：n 槽分数 + 1 槽 denom。
   const size_t smem = static_cast<size_t>(n + 1) * sizeof(float);
   k_attn_paged<<<nh, kBlock, smem>>>(q, gate, kc, vc, ksc, vsc, n, nh, nkv, hd, scale, out);
+}
+
+void hip_attn_prefill(const float* q, const float* gate, const int8_t* kc, const int8_t* vc,
+                      const float* ksc, const float* vsc, const int64_t* slots,
+                      int64_t q_rows, int64_t nh, int64_t nkv, int64_t hd, float scale,
+                      float* out) {
+  if (nh <= 0 || q_rows <= 0) return;
+  // 共享内存：q_rows 槽分数 + 1 槽 denom（每个 block 前缀长度 ≤ q_rows）。
+  const size_t smem = static_cast<size_t>(q_rows + 1) * sizeof(float);
+  k_attn_prefill<<<dim3(static_cast<unsigned int>(nh),
+                        static_cast<unsigned int>(q_rows)),
+                   kBlock, smem>>>(q, gate, kc, vc, ksc, vsc, slots, q_rows, nh, nkv, hd,
+                                   scale, out);
 }
 
 void hip_conv1d_silu(const float* conv_w, const float* x, float* conv_state, int64_t C,
