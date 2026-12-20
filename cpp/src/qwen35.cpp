@@ -561,7 +561,11 @@ void Qwen35::restore_linear_state(int row, const LinearStateSnapshot& snapshot) 
 // Forward
 // ---------------------------------------------------------------------------
 
-std::vector<float> Qwen35::forward(const ForwardRequest& req) {
+// 穿过主模型各层处理 ``req.tokens``，保留最后 ``keep`` 个位置的 logits；
+// ``want_hidden`` 为真时同时把每个位置的残差流 hidden 收进结果。
+// 普通前向与投机校验前向共用这一段层间算术，不能各写一份，否则线性注意力
+// 递推状态、KV 写入任一处错位就会静默算错。
+VerifyResult Qwen35::run_forward(const ForwardRequest& req, int keep, bool want_hidden) {
   Impl& im = *impl_;
   if (!im.paging_enabled) {
     throw std::runtime_error("Qwen35::forward: enable_paging() must be called before forward()");
@@ -579,12 +583,14 @@ std::vector<float> Qwen35::forward(const ForwardRequest& req) {
   const int rot = im.cfg.rotary_dim;
   const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
   const int row = req.row;
-  const int half = rot / 2;
+const int half = rot / 2;
+  const int total = static_cast<int>(req.tokens.size());
+  keep = std::max(1, std::min(keep, total));
 
   // 多模态切片：把落在本块内的图像嵌入按绝对位置对齐，占位 token 的文本嵌入随后被覆盖。
   const MMInput* mm = req.mm.get();
   const bool has_mm = mm && mm->has_image();
-  const int chunk_len = static_cast<int>(req.tokens.size());
+  const int chunk_len = total;
   std::vector<float> mm_embeds;
   std::vector<int> embed_row(chunk_len, -1);
   if (has_mm) {
@@ -603,6 +609,10 @@ std::vector<float> Qwen35::forward(const ForwardRequest& req) {
   std::vector<float> x(hidden), res(hidden), mlp_in(hidden), h(hidden), tmp(hidden);
   std::vector<float> mlp_out(hidden);
   std::vector<float> gate_up_buf(2 * im.cfg.intermediate_size);
+
+  VerifyResult result;
+  result.logits.resize(keep);
+  if (want_hidden) result.hidden.resize(total);
 
   for (size_t ti = 0; ti < req.tokens.size(); ++ti) {
     const int pos = req.start_pos + static_cast<int>(ti);
@@ -783,13 +793,30 @@ std::vector<float> Qwen35::forward(const ForwardRequest& req) {
       }
       for (int c = 0; c < hidden; ++c) x[c] = res[c] + mlp_out[c];
     }
-  }
 
-  std::vector<float> logits(vocab);
-  im.final_norm.apply(x.data(), 1, tmp.data());
-  im.lm_head.project(tmp.data(), 1, logits.data());
-  return logits;
+    // 层栈结束：x 是该位置的残差流 hidden。草稿链种子取这里；校验 logits
+    // 只对最后 keep 个位置算，不为整段 prompt 都过 lm_head。
+    if (want_hidden) result.hidden[ti] = x;
+    if (ti >= total - keep) {
+      std::vector<float> logits(vocab);
+      im.final_norm.apply(x.data(), 1, tmp.data());
+      im.lm_head.project(tmp.data(), 1, logits.data());
+      result.logits[ti - (total - keep)] = std::move(logits);
+    }
+  }
+  return result;
 }
+
+std::vector<float> Qwen35::forward(const ForwardRequest& req) {
+  return run_forward(req, 1, false).logits.front();
+}
+
+VerifyResult Qwen35::verify_forward(const ForwardRequest& req, int keep,
+                                    bool want_hidden) {
+  return run_forward(req, keep, want_hidden);
+}
+
+bool Qwen35::supports_speculative() const { return has_mtp(); }
 
 // ---------------------------------------------------------------------------
 // MTP draft head (model side only; speculative scheduling is engine's job)

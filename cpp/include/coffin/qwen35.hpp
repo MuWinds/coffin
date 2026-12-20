@@ -74,11 +74,17 @@ class Qwen35 : public Model {
   // Model-side MTP (multi-token prediction) head. Speculative decoding / draft
   // scheduling is driven by the engine; this only exposes the draft step.
   bool has_mtp() const override;
+  bool supports_speculative() const override;
   // One draft step: given the main model's hidden state `h_prev` for the current
   // accepted token and the token id `tok`, return (hidden, logits) for the next
   // token and advance the MTP KV at absolute position `pos`.
   std::pair<std::vector<float>, std::vector<float>> mtp_step(
       const std::vector<float>& h_prev, int tok, int pos);
+
+  // 校验前向：一次穿过各层处理 ``req.tokens``，保留最后 ``keep`` 个位置的
+  // logits；``want_hidden`` 为真时同时回填残差流 hidden（草稿链种子用）。
+  VerifyResult verify_forward(const ForwardRequest& req, int keep,
+                              bool want_hidden) override;
 
   // Single-sequence paged forward (prefill chunk or one decode token).
   std::vector<float> forward(const ForwardRequest& req) override;
@@ -91,6 +97,9 @@ class Qwen35 : public Model {
   std::unique_ptr<Impl> impl_;
   static void build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
                     const std::string& model_dir, int max_seq, int rows);
+  // 普通前向与投机校验前向共用的层间算术；保留最后 keep 个位置的 logits，
+  // want_hidden 为真时同时收残差流 hidden。
+  VerifyResult run_forward(const ForwardRequest& req, int keep, bool want_hidden);
 };
 
 }  // namespace coffin

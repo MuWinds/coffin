@@ -26,6 +26,7 @@ struct ServerArgs {
   int num_blocks = -1;
   int block_size = 64;
   int max_num_seqs = 1;
+  int spec_k = 0;
   int default_max_tokens = 1024;
   bool enable_thinking = false;
   bool verbose = false;
@@ -50,6 +51,7 @@ void print_usage(const char* prog) {
       << "      --num-blocks <n>      KV pool blocks (-1 = auto)\n"
       << "      --block-size <n>      tokens per block (default: 64)\n"
       << "      --max-num-seqs <n>    max batched sequences (default: 1)\n"
+      << "      --spec-k <n>          speculative decoding draft width (default: 0 = off)\n"
       << "      --default-max-tokens <n>\n"
       << "                            default completion tokens (default: 1024)\n"
       << "      --enable-thinking     enable the model reasoning segment\n"
@@ -160,6 +162,12 @@ int parse_args(int argc, char** argv, ServerArgs& a) {
         value = argv[++i];
       }
       if (!parse_int(value, a.max_num_seqs)) { std::cerr << "error: invalid --max-num-seqs\n"; return 2; }
+    } else if (key == "--spec-k") {
+      if (value.empty()) {
+        if (i + 1 >= argc) { std::cerr << "error: --spec-k requires a value\n"; return 2; }
+        value = argv[++i];
+      }
+      if (!parse_int(value, a.spec_k)) { std::cerr << "error: invalid --spec-k\n"; return 2; }
     } else if (key == "--default-max-tokens") {
       if (value.empty()) {
         if (i + 1 >= argc) { std::cerr << "error: --default-max-tokens requires a value\n"; return 2; }
@@ -213,6 +221,7 @@ int main(int argc, char** argv) {
   cfg.num_blocks = args.num_blocks;
   cfg.block_size = args.block_size;
   cfg.max_num_seqs = args.max_num_seqs;
+  cfg.spec_k = args.spec_k;
   cfg.default_max_tokens = args.default_max_tokens;
   cfg.enable_thinking = args.enable_thinking;
   cfg.verbose = args.verbose;

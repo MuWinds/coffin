@@ -32,11 +32,12 @@ cpp/build/bin/bench_backend                                         # 后端性�
 * **模型族**（`coffin/models/` 全部四族均已移植到 C++）：
   * **Qwen3.5**（`qwen35.hpp` / `qwen35.cpp`）：GDN 线性注意力 + GQA 全注意力 + partial RoPE + output gate；
     稠密与 **MoE**（router top-k、shared expert、routed experts）前向、tied/untied `lm_head`；
-    模型侧 **MTP**（`has_mtp()` / `mtp_step()`）与独立 **VisionTower**（`qwen35_vision.hpp`）。
+    模型侧 **MTP**（`has_mtp()` / `mtp_step()` / 校验多 token logits 与 hidden）+ 引擎单流
+    **投机解码**闭环（`--spec-k`）与独立 **VisionTower**（`qwen35_vision.hpp`）。
   * **Qwen4-Exp**（`qwen4exp.hpp` / `qwen4exp.cpp`，架构键 `qwen4exp`）：config、GatedResidual 多流残差、
     分组零中心 RMSNorm、GDN、全注意力、MoE、RoPE、PagedKVCache、线性状态 snapshot/restore；已注册到
-    `create_model()`。现状：主链路完成并通过 tiny golden；QSA 稀疏 indexer、ngram/PLE、MTP、vision 未实现
-    （注意力走稠密 GQA 回退）。
+    `create_model()`。现状：主链路完成并通过 tiny golden；带 MTP 草稿头装载（稠密 GQA 回退，缺权重清晰报错）；
+    QSA 稀疏 indexer、ngram/PLE、vision 未实现（注意力走稠密 GQA 回退）。
   * **Qwen-Image-2.1**（`qwenimage.hpp` + `qwenimage/*.hpp`）：FlowMatch 调度器、文本塔（纯文本）、
     32 层 single-stream DiT、VAE 编解码、`Pipeline::t2i()` 端到端（含内置 BPE 分词）、`i2i` 简化路径、
     最小 PNG/PPM 图像 IO；`coffin-qwenimage` CLI。缺口：Qwen3-VL 视觉塔/patch merger/图像槽位。

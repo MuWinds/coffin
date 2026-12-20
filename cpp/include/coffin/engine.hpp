@@ -26,7 +26,7 @@ struct EngineConfig {
   int max_num_seqs = 1;         // > 1 enables the paged batched scheduler
   int max_num_batched_tokens = 2048;
   bool graph = false;           // kept for config parity; CPU backend has no graph capture
-  int spec_k = 0;               // speculative decoding width (not implemented in v0.1; must be 0)
+  int spec_k = 0;               // 投机解码草稿宽度：每轮主模型校验 K+1 个 token；0 表示关闭
   double max_seconds = 0.0;     // per-request timeout (0 = none)
 
   // Resolves num_blocks and clamps derived fields.
@@ -134,6 +134,11 @@ class LLMEngine {
     int evicted_blocks = 0;
     double snapshot_mib = 0.0;
     int last_matched = 0;
+    // 投机解码统计：spec_steps 为跑过投机校验的轮数，spec_drafted 为累计草稿
+    // 份数，spec_accepted 为累计被主模型接受的草稿数。
+    int spec_steps = 0;
+    int spec_drafted = 0;
+    int spec_accepted = 0;
   };
   Stats stats() const;
 

@@ -17,6 +17,29 @@
 
 namespace coffin {
 
+// ---------------------------------------------------------------------------
+// Model 默认实现（投机相关）
+// ---------------------------------------------------------------------------
+
+VerifyResult Model::verify_forward(const ForwardRequest& req, int keep,
+                                   bool want_hidden) {
+  VerifyResult out;
+  (void)keep;
+  (void)want_hidden;
+  out.logits.push_back(forward(req));
+  return out;
+}
+
+std::pair<std::vector<float>, std::vector<float>> Model::mtp_step(
+    const std::vector<float>& /*h_prev*/, int /*tok*/, int /*pos*/) {
+  throw std::runtime_error("Model::mtp_step: this checkpoint has no MTP head");
+}
+
+std::pair<std::vector<float>, std::vector<float>> Model::mtp_step_with_embed(
+    const std::vector<float>& h_prev, int tok, int pos, bool /*add_embedding*/) {
+  return mtp_step(h_prev, tok, pos);
+}
+
 namespace {
 
 std::string to_lower(std::string s) {

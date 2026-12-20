@@ -391,7 +391,7 @@ EngineConfig ServerConfig::to_engine_config() const {
   ec.prefill_quantum = prefill_quantum;
   ec.max_num_seqs = max_num_seqs;
   ec.max_num_batched_tokens = max_num_batched_tokens;
-  ec.spec_k = 0;
+  ec.spec_k = spec_k;
   ec.max_seconds = max_seconds;
   ec.finalize();
   return ec;

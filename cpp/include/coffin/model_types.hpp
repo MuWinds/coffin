@@ -23,6 +23,15 @@ struct ForwardRequest {
   int rope_delta = 0;
 };
 
+// 一次投机校验前向保留下来的逐 token 结果。
+//
+// 主模型在一次前向里吃掉待定 token 加上 K 份草稿，校验步需要每个位置的
+// logits 来逐条比对草稿；hidden 只在草稿链种子位置需要。
+struct VerifyResult {
+  std::vector<std::vector<float>> logits;  // [keep][vocab]，末尾 keep 个位置、按位置顺序
+  std::vector<std::vector<float>> hidden;  // [total][hidden]，每个位置的残差流；want_hidden 为假时为空
+};
+
 // Recurrent + conv state of one linear-attention layer for one sequence row.
 struct LinearLayerState {
   int layer = -1;               // global layer index in the model

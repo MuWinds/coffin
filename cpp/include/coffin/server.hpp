@@ -26,6 +26,7 @@ struct ServerConfig {
   int prefill_quantum = 2048;
   int max_num_seqs = 1;
   int max_num_batched_tokens = 2048;
+  int spec_k = 0;  // 投机解码草稿宽度；0 关闭
   double max_seconds = 0.0;
   bool enable_thinking = false;
   int default_max_tokens = 1024;

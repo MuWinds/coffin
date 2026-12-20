@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace coffin {
@@ -47,6 +48,27 @@ class Model {
   virtual bool graph_ready() const { return false; }
   virtual void capture(int /*warmup*/ = 3) {}
   virtual bool has_mtp() const { return false; }
+
+  // 投机解码能力：模型是否自带可驱动的 MTP 草稿头。支持草稿链/校验的族返回真。
+  virtual bool supports_speculative() const { return false; }
+
+  // 校验前向：处理 ``req.tokens``，保留最后 ``keep`` 个位置的 logits；
+  // ``want_hidden`` 为真时同时回填对应残差流 hidden。默认实现退化为单 token
+  // 前向，只给末位 logits；支持投机的族覆写本方法以一次前向产出多份校验 logits。
+  virtual VerifyResult verify_forward(const ForwardRequest& req, int keep,
+                                      bool want_hidden);
+
+  // MTP 草稿单步：``h_prev`` 是主模型在最后接受 token 处的残差流 hidden，
+  // ``tok`` 是链上当前 token，``pos`` 是绝对位置；草稿头在 ``pos`` 写自己的
+  // 草稿 KV，返回 ``(hidden, logits)``。无 MTP 头时默认抛 RuntimeError。
+  virtual std::pair<std::vector<float>, std::vector<float>> mtp_step(
+      const std::vector<float>& h_prev, int tok, int pos);
+
+  // 带「嵌入残差是否并入残差流」开关的草稿单步（Qwen4-Exp MTP：仅链首步
+  // add_embedding=True，后续步为 False）。默认实现忽略该开关、直接走 3 参
+  // mtp_step；Qwen3.5 的 fc 本身拼接嵌入与 hidden，不需要这个区分。
+  virtual std::pair<std::vector<float>, std::vector<float>> mtp_step_with_embed(
+      const std::vector<float>& h_prev, int tok, int pos, bool add_embedding);
 
   // Linear-attention state snapshot / restore for one row.
   virtual LinearStateSnapshot snapshot_linear_state(int row) = 0;

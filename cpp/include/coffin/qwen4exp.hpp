@@ -66,6 +66,9 @@ struct Qwen4ExpConfig {
   std::vector<std::string> layer_types;
   int full_attention_interval = 4;
 
+  // MTP draft head: 0 表示 checkpoint 没有 mtp.* 权重；1 表示带一层草稿器。
+  int mtp_num_hidden_layers = 0;
+
   // ---- Derived geometry (computed in from_json) ----
   int hc_hidden_size = 0;  // hc_count * hidden_size
   int q_dim = 0;
@@ -105,6 +108,20 @@ class Qwen4Exp : public Model {
   // last token's logits [vocab_size].
   std::vector<float> forward(const ForwardRequest& req) override;
 
+  // MTP 草稿头：``h_prev`` 是主模型未塌缩的 4 路残差流 hidden（hc*H），
+  // ``tok`` 是链上当前 token，``pos`` 是绝对位置；返回 (sample[H], multi[hc*H])。
+  bool has_mtp() const override;
+  bool supports_speculative() const override;
+  VerifyResult verify_forward(const ForwardRequest& req, int keep,
+                              bool want_hidden) override;
+  std::pair<std::vector<float>, std::vector<float>> mtp_step(
+      const std::vector<float>& h_prev, int tok, int pos) override;
+  // Qwen4-Exp 草稿步：链首步把投影后的嵌入以单位权重并入 4 路残差流，
+  // 后续步不再并入（对应 Python MTP.run 的 add_embedding）。
+  std::pair<std::vector<float>, std::vector<float>> mtp_step_with_embed(
+      const std::vector<float>& h_prev, int tok, int pos,
+      bool add_embedding) override;
+
   LinearStateSnapshot snapshot_linear_state(int row) override;
   void restore_linear_state(int row, const LinearStateSnapshot& snapshot) override;
 
@@ -113,6 +130,9 @@ class Qwen4Exp : public Model {
   std::unique_ptr<Impl> impl_;
   static void build(Impl& im, const Qwen4ExpConfig& cfg, WeightStore weights,
                     const std::string& model_dir, int max_seq, int rows);
+  // 普通前向与投机校验前向共用的层间算术；保留最后 keep 个位置的 logits，
+  // want_hidden 为真时同时收未塌缩的 4 路残差流 hidden。
+  VerifyResult run_forward(const ForwardRequest& req, int keep, bool want_hidden);
 };
 
 }  // namespace coffin

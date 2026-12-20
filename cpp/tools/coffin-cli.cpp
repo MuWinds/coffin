@@ -38,6 +38,7 @@ struct CliArgs {
   int num_blocks = -1;
   int block_size = 64;
   int max_num_seqs = 1;
+  int spec_k = 0;
   bool chat = false;
   bool info = false;
   bool stream = false;
@@ -72,6 +73,7 @@ void print_usage(const char* prog) {
       << "      --num-blocks <n>      KV pool blocks (-1 = auto)\n"
       << "      --block-size <n>      tokens per block (default: 64)\n"
       << "      --max-num-seqs <n>    max batched sequences (default: 1)\n"
+      << "      --spec-k <n>          speculative decoding draft width (default: 0 = off)\n"
       << "      --backend <name>      compute backend: cpu | hip | corex (default: COFFIN_BACKEND or cpu)\n"
       << "      --arch <name>         override architecture auto-detection\n"
       << "  -h, --help                show this help\n";
@@ -199,6 +201,10 @@ int parse_args(int argc, char** argv, CliArgs& a) {
       if (!parse_int(need_value("--max-num-seqs"), a.max_num_seqs)) {
         std::cerr << "error: invalid --max-num-seqs\n"; return 2;
       }
+    } else if (key == "--spec-k") {
+      if (!parse_int(need_value("--spec-k"), a.spec_k)) {
+        std::cerr << "error: invalid --spec-k\n"; return 2;
+      }
     } else if (key == "--chat") {
       a.chat = true;
     } else if (key == "--info") {
@@ -301,6 +307,7 @@ int main(int argc, char** argv) {
   sc.num_blocks = args.num_blocks;
   sc.block_size = args.block_size;
   sc.max_num_seqs = args.max_num_seqs;
+  sc.spec_k = args.spec_k;
 
   std::unique_ptr<coffin::Model> model;
   try {

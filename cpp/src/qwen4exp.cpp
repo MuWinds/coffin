@@ -57,6 +57,16 @@ void grouped_rms_zero(const float* x, int hc, int H, const float* gain, float ep
   }
 }
 
+// Full-vector zero-centred RMSNorm: y = norm(x) * (1 + w), no grouping.
+// 对应 Python MTP 的 pre_fc_norm_embedding / pre_fc_norm_hidden（group_size=None）。
+void rms_zero_full(const float* x, int n, const float* gain, float eps, float* out) {
+  float mean = 0.0f;
+  for (int d = 0; d < n; ++d) mean += x[d] * x[d];
+  mean /= n;
+  const float inv = 1.0f / std::sqrt(mean + eps);
+  for (int d = 0; d < n; ++d) out[d] = x[d] * inv * gain[d];
+}
+
 // Gated norm (RMSNormGated): normalize then multiply act(gate). Plain gain w.
 void gated_norm(const float* x, const float* gain, const float* gate, int rows, int dv,
                 float eps, bool sigmoid_gate, float* out) {
@@ -145,6 +155,19 @@ struct Q4Layer {
   std::vector<float> down_stack; // [E, H, I]
 };
 
+// MTP 草稿头（对应 models/qwen4exp/mtp.py）：一层草稿 decoder + 两条投影分支
+// + 末端收口 mixer。草稿层注意力走与主干相同的稠密 GQA 回退，单独一块 KV 池。
+struct Q4Mtp {
+  LinearWeight fc_embedding;  // [H, H]，投影归一化后的 token 嵌入
+  LinearWeight fc_hidden;      // [H, H]，按 H 分支投影 4 路残差流
+  std::vector<float> pre_emb_gain;  // [H] plain RMSNorm 增益
+  std::vector<float> pre_hid_gain;   // [hcH] 按 H 分组的 plain RMSNorm 增益
+  Q4Hyper terminal;  // 末端收口，use_combine=False，没有写门
+  Q4Layer layer;     // 草稿 decoder 层（稠密 GQA 回退 + MoE）
+  std::unique_ptr<PagedKVCache> kv;
+  int seq_len = 0;
+};
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -182,6 +205,13 @@ Qwen4ExpConfig Qwen4ExpConfig::from_json(const Json& tc) {
 
   c.hc_count = tc.get_int("hc_count", 4);
   c.hc_lowrank = tc.get_int("hc_lowrank", 0);
+
+  // MTP 头：config.json 可能包在 "mtp" 子键里，也可能平铺在顶层。
+  c.mtp_num_hidden_layers = tc.get_int("mtp_num_hidden_layers", 0);
+  if (tc.contains("mtp") && tc["mtp"].is_object()) {
+    c.mtp_num_hidden_layers = tc["mtp"].get_int("num_hidden_layers",
+                                                c.mtp_num_hidden_layers);
+  }
 
   c.output_gate_type = tc.get_string("output_gate_type", "");
 
@@ -248,6 +278,8 @@ struct Qwen4Exp::Impl {
 
   std::vector<Q4Layer> layers;
   Q4Hyper terminal;  // collapse mixer, no write gate.
+
+  std::unique_ptr<Q4Mtp> mtp;  // MTP 草稿头；nullptr 表示 checkpoint 无 mtp.* 权重
 
   struct LinearState {
     std::vector<float> conv;      // [conv_dim, kernel-1]
@@ -321,6 +353,63 @@ void apply_injection(const float* h, const float* hyper, const float* inject, in
     float* op = out + c * H;
     for (int d = 0; d < H; ++d) op[d] = hp[d] + ic * h[d];
   }
+}
+
+// 稀疏 MoE 前向（路由专家 + 共享专家），主干层与 MTP 草稿层共用这一段算术。
+void q4_moe(const Q4Layer& l, const float* mixed, int H, bool norm_topk,
+            std::vector<float>& routed) {
+  routed.assign(H, 0.0f);
+  std::vector<float> rlogits(l.E);
+  l.router.project(mixed, 1, rlogits.data());
+  const float mx = *std::max_element(rlogits.begin(), rlogits.end());
+  std::vector<float> probs(l.E);
+  float psum = 0.0f;
+  for (int e = 0; e < l.E; ++e) {
+    probs[e] = std::exp(rlogits[e] - mx);
+    psum += probs[e];
+  }
+  for (int e = 0; e < l.E; ++e) probs[e] /= psum;
+
+  std::vector<int> order(l.E);
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int a, int b) {
+    return probs[a] > probs[b] || (probs[a] == probs[b] && a < b);
+  });
+  std::vector<int> sel(l.top_k);
+  std::vector<float> wgt(l.top_k);
+  float wsum = 0.0f;
+  for (int j = 0; j < l.top_k; ++j) {
+    sel[j] = order[j];
+    wgt[j] = probs[order[j]];
+    wsum += wgt[j];
+  }
+  if (norm_topk) {
+    for (int j = 0; j < l.top_k; ++j) wgt[j] /= wsum;
+  }
+
+  // Shared expert.
+  std::vector<float> sgu(2 * l.S);
+  l.shared_gate_up.project(mixed, 1, sgu.data());
+  silu_mul(sgu.data(), sgu.data() + l.S, l.S, sgu.data() + l.S);
+  std::vector<float> shared_out(H);
+  l.shared_down.project(sgu.data() + l.S, 1, shared_out.data());
+  float gbias = 0.0f;
+  for (int d = 0; d < H; ++d) gbias += mixed[d] * l.shared_gate_w[d];
+  const float gate_scalar = sigmoidf(gbias);
+  for (int d = 0; d < H; ++d) shared_out[d] *= gate_scalar;
+
+  // Routed experts.
+  std::vector<float> gu(2 * l.I), dh(H);
+  for (int j = 0; j < l.top_k; ++j) {
+    const int e = sel[j];
+    const float* gu_base = l.gu_stack.data() + static_cast<size_t>(e) * 2 * l.I * H;
+    proj_slice(gu_base, 2 * l.I, H, mixed, gu.data());
+    silu_mul(gu.data(), gu.data() + l.I, l.I, gu.data() + l.I);
+    const float* dn_base = l.down_stack.data() + static_cast<size_t>(e) * H * l.I;
+    proj_slice(dn_base, H, l.I, gu.data() + l.I, dh.data());
+    for (int d = 0; d < H; ++d) routed[d] += wgt[j] * dh[d];
+  }
+  for (int d = 0; d < H; ++d) routed[d] += shared_out[d];
 }
 
 }  // namespace
@@ -452,6 +541,76 @@ void Qwen4Exp::build(Impl& im, const Qwen4ExpConfig& cfg, WeightStore weights,
     im.layers.push_back(std::move(layer));
   }
   im.n_linear = lin_idx;
+
+  // ---- MTP 草稿头：checkpoint 带 mtp.* 权重才建；否则 has_mtp() 为假，引擎在
+  // 开启投机时给出清晰报错。草稿层注意力走与主干相同的稠密 GQA 回退。
+  if (weights.has("mtp.fc_embedding.weight")) {
+    auto mtp = std::make_unique<Q4Mtp>();
+    const int H = cfg.hidden_size;
+    const int hc = cfg.hc_count;
+    const int R = cfg.hc_lowrank;
+    const std::string mp = "mtp.layers.0.";
+
+    mtp->fc_embedding = lw(weights, "mtp.fc_embedding.weight");
+    mtp->fc_hidden = lw(weights, "mtp.fc_hidden.weight");
+    // 零中心权重：checkpoint 存相对 1 的偏移，装载时折成 1+w 增益。
+    auto fold1 = [](const Tensor& t) {
+      std::vector<float> g = t.to_f32_vec();
+      for (auto& v : g) v += 1.0f;
+      return g;
+    };
+    mtp->pre_emb_gain = fold1(wt(weights, "mtp.pre_fc_norm_embedding.weight"));
+    mtp->pre_hid_gain = fold1(wt(weights, "mtp.pre_fc_norm_hidden.weight"));
+    mtp->terminal = build_hyper(weights, "mtp.hyper_connection_mixer.", hc, H, R, false);
+
+    Q4Layer& dl = mtp->layer;
+    dl.type = "indexed_attention";
+    dl.attn_hyper = build_hyper(weights, mp + "attn_hyper_connection.", hc, H, R, true);
+    dl.mlp_hyper = build_hyper(weights, mp + "mlp_hyper_connection.", hc, H, R, true);
+
+    dl.E = cfg.num_experts;
+    dl.top_k = cfg.num_experts_per_tok;
+    dl.I = cfg.moe_intermediate_size;
+    dl.S = cfg.shared_expert_intermediate_size;
+    dl.router = lw(weights, mp + "mlp.gate.weight");
+    dl.shared_gate_up = LinearWeight::concat(
+        {lw(weights, mp + "mlp.shared_expert.gate_proj.weight"),
+         lw(weights, mp + "mlp.shared_expert.up_proj.weight")});
+    dl.shared_down = lw(weights, mp + "mlp.shared_expert.down_proj.weight");
+    dl.shared_gate_w = wt(weights, mp + "mlp.shared_expert_gate.weight").to_f32_vec();
+
+    const std::string gu3 = mp + "mlp.experts.gate_up_proj.weight";
+    const std::string dn3 = mp + "mlp.experts.down_proj.weight";
+    if (weights.has(gu3)) {
+      dl.gu_stack = wt(weights, gu3).to_f32_vec();
+      dl.down_stack = wt(weights, dn3).to_f32_vec();
+    } else {
+      dl.gu_stack.assign(static_cast<size_t>(dl.E) * 2 * dl.I * H, 0.0f);
+      dl.down_stack.assign(static_cast<size_t>(dl.E) * H * dl.I, 0.0f);
+      for (int e = 0; e < dl.E; ++e) {
+        const std::string ep = mp + "mlp.experts." + std::to_string(e) + ".";
+        std::vector<float> gate = wt(weights, ep + "gate_proj.weight").to_f32_vec();
+        std::vector<float> up = wt(weights, ep + "up_proj.weight").to_f32_vec();
+        std::vector<float> down = wt(weights, ep + "down_proj.weight").to_f32_vec();
+        float* gu = dl.gu_stack.data() + static_cast<size_t>(e) * 2 * dl.I * H;
+        std::memcpy(gu, gate.data(), static_cast<size_t>(dl.I) * H * sizeof(float));
+        std::memcpy(gu + static_cast<size_t>(dl.I) * H, up.data(),
+                    static_cast<size_t>(dl.I) * H * sizeof(float));
+        std::memcpy(dl.down_stack.data() + static_cast<size_t>(e) * H * dl.I,
+                    down.data(), static_cast<size_t>(H) * dl.I * sizeof(float));
+      }
+    }
+
+    dl.attn.qkv = LinearWeight::concat(
+        {lw(weights, mp + "self_attn.q_proj.weight"),
+         lw(weights, mp + "self_attn.k_proj.weight"),
+         lw(weights, mp + "self_attn.v_proj.weight")});
+    dl.attn.o_proj = lw(weights, mp + "self_attn.o_proj.weight");
+    dl.attn.q_norm = RMSNorm::from_zero_centered(wt(weights, mp + "self_attn.q_norm.weight"));
+    dl.attn.k_norm = RMSNorm::from_zero_centered(wt(weights, mp + "self_attn.k_norm.weight"));
+
+    im.mtp = std::move(mtp);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +670,13 @@ void Qwen4Exp::enable_paging(int num_blocks, int block_size, int rows) {
                                  num_blocks, block_size, im.max_seq, im.rows));
   }
 
+  // MTP 草稿层单独一块 KV 池（与主干任何一层都不共享），容量对齐主干。
+  if (im.mtp) {
+    im.mtp->kv.reset(new PagedKVCache(1, im.cfg.num_key_value_heads, im.cfg.head_dim,
+                                      num_blocks, block_size, im.max_seq, im.rows));
+    im.mtp->seq_len = 0;
+  }
+
   im.linear_states.assign(static_cast<size_t>(im.rows) * static_cast<size_t>(im.n_linear),
                           Impl::LinearState{});
   for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
@@ -554,23 +720,27 @@ void Qwen4Exp::reset() {
   Impl& im = *impl_;
   for (int r = 0; r < im.rows; ++r) {
     if (im.kv) im.kv->reset_row_table(r);
+    if (im.mtp && im.mtp->kv) im.mtp->kv->reset_row_table(r);
     for (int j = 0; j < im.n_linear; ++j) {
       Impl::LinearState& st = im.linear_states[r * im.n_linear + j];
       std::fill(st.conv.begin(), st.conv.end(), 0.0f);
       std::fill(st.recurrent.begin(), st.recurrent.end(), 0.0f);
     }
   }
+  if (im.mtp) im.mtp->seq_len = 0;
 }
 
 void Qwen4Exp::reset_row(int row) {
   Impl& im = *impl_;
   if (row < 0 || row >= im.rows) throw std::out_of_range("Qwen4Exp::reset_row: row out of range");
   if (im.kv) im.kv->reset_row_table(row);
+  if (im.mtp && im.mtp->kv) im.mtp->kv->reset_row_table(row);
   for (int j = 0; j < im.n_linear; ++j) {
     Impl::LinearState& st = im.linear_states[row * im.n_linear + j];
     std::fill(st.conv.begin(), st.conv.end(), 0.0f);
     std::fill(st.recurrent.begin(), st.recurrent.end(), 0.0f);
   }
+  if (im.mtp) im.mtp->seq_len = 0;
 }
 
 LinearStateSnapshot Qwen4Exp::snapshot_linear_state(int row) {
@@ -603,10 +773,132 @@ void Qwen4Exp::restore_linear_state(int row, const LinearStateSnapshot& snapshot
 }
 
 // ---------------------------------------------------------------------------
+// MTP 草稿单步（对应 models/qwen4exp/mtp.py 的 run）
+// ---------------------------------------------------------------------------
+
+std::pair<std::vector<float>, std::vector<float>> Qwen4Exp::mtp_step(
+    const std::vector<float>& h_prev, int tok, int pos) {
+  return mtp_step_with_embed(h_prev, tok, pos, true);
+}
+
+std::pair<std::vector<float>, std::vector<float>> Qwen4Exp::mtp_step_with_embed(
+    const std::vector<float>& h_prev, int tok, int pos, bool add_embedding) {
+  Impl& im = *impl_;
+  if (!im.mtp) throw std::runtime_error("Qwen4Exp::mtp_step: checkpoint has no MTP head");
+  Q4Mtp& m = *im.mtp;
+  const Qwen4ExpConfig& c = im.cfg;
+  const int H = c.hidden_size;
+  const int hc = c.hc_count;
+  const int hcH = c.hc_hidden_size;
+  const int nh = c.num_attention_heads;
+  const int nkv = c.num_key_value_heads;
+  const int hd = c.head_dim;
+  const int rot = c.rotary_dim;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+  if (static_cast<int>(h_prev.size()) != hcH) {
+    throw std::runtime_error("Qwen4Exp::mtp_step: hidden residual-stream width mismatch");
+  }
+
+  // embed(tok) -> pre_fc_norm_embedding -> fc_embedding = block_output (H)。
+  std::vector<float> embed(H);
+  im.embed.lookup(tok, embed.data());
+  std::vector<float> en(H);
+  rms_zero_full(embed.data(), H, m.pre_emb_gain.data(), c.rms_norm_eps, en.data());
+  std::vector<float> block_out(H);
+  m.fc_embedding.project(en.data(), 1, block_out.data());
+
+  // pre_fc_norm_hidden 是整条 hcH 向量做一次 RMSNorm（不按 H 分组），再经
+  // fc_hidden 各分支共享投影 = projected (hcH)。
+  std::vector<float> hid_n(hcH);
+  rms_zero_full(h_prev.data(), hcH, m.pre_hid_gain.data(), c.rms_norm_eps, hid_n.data());
+  std::vector<float> projected(hcH, 0.0f);
+  for (int cc = 0; cc < hc; ++cc) {
+    m.fc_hidden.project(hid_n.data() + cc * H, 1, projected.data() + cc * H);
+  }
+
+  // 仅链首步：投影后的嵌入以单位权重广播并进 4 路残差流（Python MTP.run 的
+  // add_embedding）；后续步不再叠加，否则嵌入会被重复累加进残差流。
+  if (add_embedding) {
+    for (int cc = 0; cc < hc; ++cc) {
+      for (int d = 0; d < H; ++d) projected[cc * H + d] += block_out[d];
+    }
+  }
+
+  Q4Layer& dl = m.layer;
+
+  // 注意力超连接读门。
+  std::vector<float> xn, mixed_a, inject_a;
+  hyper_read(dl.attn_hyper, projected.data(), hc, H, c.hc_lowrank, xn, mixed_a, inject_a);
+
+  // 稠密 GQA 回退（与主干 full-attn 层同一套算术），草稿层单独一块 KV 池。
+  std::vector<float> h_a(H);
+  {
+    const int qg_n = nh * 2 * hd;
+    std::vector<float> fused(qg_n + nkv * hd + nkv * hd);
+    dl.attn.qkv.project(mixed_a.data(), 1, fused.data());
+    const float* qg = fused.data();
+    const float* k_in = qg + qg_n;
+    const float* v_in = k_in + nkv * hd;
+
+    std::vector<float> q_raw(nh * hd), gate(nh * hd);
+    for (int hh = 0; hh < nh; ++hh) {
+      std::memcpy(q_raw.data() + hh * hd, qg + hh * 2 * hd, hd * sizeof(float));
+      std::memcpy(gate.data() + hh * hd, qg + hh * 2 * hd + hd, hd * sizeof(float));
+    }
+    std::vector<float> qn(nh * hd), kn(nkv * hd);
+    dl.attn.q_norm.apply(q_raw.data(), nh, qn.data());
+    dl.attn.k_norm.apply(k_in, nkv, kn.data());
+
+    const float* cos_row = im.cos_table.data() + pos * rot;
+    const float* sin_row = im.sin_table.data() + pos * rot;
+    std::vector<float> q_out(nh * hd), k_out(nkv * hd);
+    backend().rope_apply(qn.data(), kn.data(), cos_row, sin_row, 1, nh, nkv, hd, rot,
+                         q_out.data(), k_out.data());
+
+    std::vector<int8_t> k_i8(nkv * hd), v_i8(nkv * hd);
+    std::vector<float> k_s(nkv), v_s(nkv);
+    backend().kv_quant(k_out.data(), nkv, hd, k_i8.data(), k_s.data());
+    backend().kv_quant(v_in, nkv, hd, v_i8.data(), v_s.data());
+
+    const int64_t slot = m.seq_len;
+    m.kv->write_token(0, slot, k_i8.data(), k_s.data(), v_i8.data(), v_s.data());
+    std::vector<int64_t> slots(m.seq_len + 1);
+    for (int p = 0; p <= m.seq_len; ++p) slots[p] = p;
+
+    std::vector<float> attn_out(nh * hd);
+    backend().attn_paged(q_out.data(), gate.data(), m.kv->k_data(0), m.kv->v_data(0),
+                         m.kv->k_scale(0), m.kv->v_scale(0), slots.data(),
+                         static_cast<int64_t>(m.seq_len + 1), nh, nkv, hd, scale,
+                         attn_out.data());
+    dl.attn.o_proj.project(attn_out.data(), 1, h_a.data());
+  }
+
+  // 注意力写回。
+  std::vector<float> x_after_a(hcH);
+  apply_injection(h_a.data(), xn.data(), inject_a.data(), hc, H, x_after_a.data());
+
+  // MLP 超连接读门 + MoE。
+  std::vector<float> xn2, mixed_m, inject_m;
+  hyper_read(dl.mlp_hyper, x_after_a.data(), hc, H, c.hc_lowrank, xn2, mixed_m, inject_m);
+  std::vector<float> routed(H);
+  q4_moe(dl, mixed_m.data(), H, c.norm_topk_prob, routed);
+  std::vector<float> multi(hcH);
+  apply_injection(routed.data(), xn2.data(), inject_m.data(), hc, H, multi.data());
+
+  // 末端 combine_and_mix：multi 已写回，mixed = 末端读门塌缩结果。
+  std::vector<float> xn_t, mixed_t, inject_t;
+  hyper_read(m.terminal, multi.data(), hc, H, c.hc_lowrank, xn_t, mixed_t, inject_t);
+
+  ++m.seq_len;
+  return {mixed_t, multi};
+}
+
+// ---------------------------------------------------------------------------
 // Forward
 // ---------------------------------------------------------------------------
 
-std::vector<float> Qwen4Exp::forward(const ForwardRequest& req) {
+VerifyResult Qwen4Exp::run_forward(const ForwardRequest& req, int keep, bool want_hidden) {
   Impl& im = *impl_;
   if (!im.paging_enabled) throw std::runtime_error("Qwen4Exp::forward: enable_paging() first");
   if (req.tokens.empty()) throw std::runtime_error("Qwen4Exp::forward: empty token batch");
@@ -626,10 +918,14 @@ std::vector<float> Qwen4Exp::forward(const ForwardRequest& req) {
   const int hd = c.head_dim;
   const int rot = c.rotary_dim;
   const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+  const int total = static_cast<int>(req.tokens.size());
+  keep = std::max(1, std::min(keep, total));
 
   std::vector<float> x(hcH);  // residual stream
   std::vector<float> embed(H);
-  std::vector<float> logits(V);
+  VerifyResult result;
+  result.logits.resize(keep);
+  if (want_hidden) result.hidden.resize(total);
 
   for (size_t ti = 0; ti < req.tokens.size(); ++ti) {
     const int pos = req.start_pos + static_cast<int>(ti);
@@ -832,13 +1128,31 @@ std::vector<float> Qwen4Exp::forward(const ForwardRequest& req) {
       x.swap(x_after_mlp);
     }
 
-    // Terminal collapse mixer (use_combine=False): hcH -> H, no final norm.
-    std::vector<float> xn_t, mixed_t, inject_t;
-    hyper_read(im.terminal, x.data(), hc, H, c.hc_lowrank, xn_t, mixed_t, inject_t);
-    im.lm_head.project(mixed_t.data(), 1, logits.data());
+    // 未塌缩的 4 路残差流 x 即草稿链种子 hidden；末端 mixer 塌缩出单路过 lm_head。
+    if (want_hidden) result.hidden[ti] = x;
+    if (ti >= total - keep) {
+      std::vector<float> xn_t, mixed_t, inject_t;
+      hyper_read(im.terminal, x.data(), hc, H, c.hc_lowrank, xn_t, mixed_t, inject_t);
+      std::vector<float> logits(V);
+      im.lm_head.project(mixed_t.data(), 1, logits.data());
+      result.logits[ti - (total - keep)] = std::move(logits);
+    }
   }
 
-  return logits;
+  return result;
 }
+
+std::vector<float> Qwen4Exp::forward(const ForwardRequest& req) {
+  return run_forward(req, 1, false).logits.front();
+}
+
+VerifyResult Qwen4Exp::verify_forward(const ForwardRequest& req, int keep,
+                                       bool want_hidden) {
+  return run_forward(req, keep, want_hidden);
+}
+
+bool Qwen4Exp::has_mtp() const { return static_cast<bool>(impl_->mtp); }
+
+bool Qwen4Exp::supports_speculative() const { return has_mtp(); }
 
 }  // namespace coffin

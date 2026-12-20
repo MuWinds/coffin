@@ -36,6 +36,7 @@ void EngineConfig::finalize() {
     throw std::runtime_error("EngineConfig: max_num_batched_tokens must be > 0");
   }
   if (max_seq <= 0) throw std::runtime_error("EngineConfig: max_seq must be > 0");
+  if (spec_k < 0) throw std::runtime_error("EngineConfig: spec_k must be >= 0");
   if (max_num_seqs < 1) max_num_seqs = 1;
 
   // A quantum is never smaller than one block (mirrors Scheduler).
@@ -59,6 +60,15 @@ struct LLMEngine::Impl {
 
   int next_id = 1;
   bool built = false;
+
+  // 投机解码：spec_active 为真时解码轮走草稿链 + 主模型校验；last_hidden 是主
+  // 模型在最后接受 token 处的残差流 hidden，作为下一轮草稿链种子。单流引擎，
+  // 这些状态不需要按请求隔离。
+  bool spec_active = false;
+  std::vector<float> last_hidden;
+  int spec_steps = 0;
+  int spec_drafted = 0;
+  int spec_accepted = 0;
 
   int n_requests = 0;
   int n_prompt_tokens = 0;
@@ -89,6 +99,7 @@ struct LLMEngine::Impl {
   int sample(const std::vector<float>& logits, const Sequence& s);
   void commit_token(Sequence& s, int tok, std::vector<EngineEvent>& events);
   void run_decode(Sequence& s, std::vector<EngineEvent>& events);
+  void run_spec_decode(Sequence& s, std::vector<EngineEvent>& events);
   void run_prefill(Sequence& s, int budget, std::vector<EngineEvent>& events);
 };
 
@@ -362,13 +373,117 @@ void LLMEngine::Impl::run_decode(Sequence& s, std::vector<EngineEvent>& events) 
   req.start_pos = s.num_cached_tokens;
   req.row = 0;
   req.slot_row = bm->pool().slot_row(0);
-  req.mm = s.mm;
+req.mm = s.mm;
   req.rope_delta = s.mm ? s.mm->rope_delta : 0;
-  std::vector<float> logits = model->forward(req);
+  // 走校验前向而不是裸 forward：投机被容量/上下文条件挡回普通解码时，顺带把
+  // 末位 hidden 刷新成最新，下一轮投机草稿链才有正确种子。
+  VerifyResult vr = model->verify_forward(req, 1, spec_active);
+  const std::vector<float>& logits = vr.logits.front();
+  if (spec_active && !vr.hidden.empty()) last_hidden = vr.hidden.front();
 
   const int tok = sample(logits, s);
   commit_token(s, tok, events);
   ++s.num_cached_tokens;
+}
+
+namespace {
+// 贪心 argmax，用于草稿接受判定；采样温度由 sample() 负责，这里只比模型排序。
+int argmax_token(const std::vector<float>& v) {
+  int best = 0;
+  float bv = v[0];
+  for (int i = 1; i < static_cast<int>(v.size()); ++i) {
+    if (v[i] > bv) { bv = v[i]; best = i; }
+  }
+  return best;
+}
+}  // namespace
+
+void LLMEngine::Impl::run_spec_decode(Sequence& s, std::vector<EngineEvent>& events) {
+  const int K = cfg.spec_k;
+  const int ctx = s.num_cached_tokens;
+
+  // 多模态请求的占位位置/三维 mRoPE 由主前向单独处理，草稿头没有等价路径，退回普通解码。
+  if (s.mm && s.mm->has_image()) { run_decode(s, events); return; }
+  // 上下文 / 容量护栏：超界或抢不到块时退回普通单 token 解码，不静默算错。
+  if (ctx + K + 1 > cfg.max_seq) { run_decode(s, events); return; }
+  if (!ensure_capacity(s, ctx + K + 1)) { run_decode(s, events); return; }
+  bm->assign(s.block_table, 0);
+
+  // 1) 草稿链：种子 t0 是上一轮已提交的待定 token；主模型末位 hidden 作种子。
+  const int t0 = s.token_ids[ctx];
+  std::vector<int> drafts;
+  drafts.reserve(K);
+  std::vector<float> h = last_hidden;
+  int seed = t0;
+  for (int i = 0; i < K; ++i) {
+    // 链首步把投影嵌入并入残差流（Qwen4-Exp MTP 的 add_embedding），后续步不加。
+    auto [h_step, logits_step] =
+        model->mtp_step_with_embed(h, seed, ctx + i, i == 0);
+    drafts.push_back(argmax_token(logits_step));
+    h = std::move(h_step);
+    seed = drafts.back();
+  }
+
+  // 2) 主模型一次前向校验 K+1 个 token：[t0, d0, ..., dK-1]。
+  ForwardRequest req;
+  req.tokens.reserve(K + 1);
+  req.tokens.push_back(t0);
+  for (int d : drafts) req.tokens.push_back(d);
+  req.start_pos = ctx;
+  req.row = 0;
+  req.slot_row = bm->pool().slot_row(0);
+
+  LinearStateSnapshot snap = model->snapshot_linear_state(0);
+  VerifyResult vr = model->verify_forward(req, K + 1, true);
+
+  // 3) 逐条接受：verify_logits[j] 预测 tokens[j+1]，与草稿 d[j] 比对。
+  int accepted = 0;
+  for (int j = 0; j < K; ++j) {
+    if (argmax_token(vr.logits[j]) == drafts[j]) ++accepted; else break;
+  }
+  const int next_seed = sample(vr.logits[accepted], s);
+
+  // 4) 回滚线性状态到校验前，再把已接受前缀（含种子 t0）重放一遍，重建递推
+  //    状态；KV 只推进到 accepted+1，草稿区间之后的旧槽位下一轮覆写，不会被读。
+  model->restore_linear_state(0, snap);
+  ForwardRequest replay;
+  replay.tokens.reserve(accepted + 1);
+  replay.tokens.push_back(t0);
+  for (int j = 0; j < accepted; ++j) replay.tokens.push_back(drafts[j]);
+  replay.start_pos = ctx;
+  replay.row = 0;
+  replay.slot_row = bm->pool().slot_row(0);
+  model->forward(replay);
+
+  s.num_cached_tokens = ctx + accepted + 1;
+  if (!vr.hidden.empty()) last_hidden = vr.hidden[accepted];
+
+  // 5) 提交已接受草稿（t0 已在 token_ids 中），逐段处理 EOS / max_tokens。
+  for (int j = 0; j < accepted; ++j) {
+    const int d = drafts[j];
+    if (!s.params.ignore_eos && s.params.eos.count(d)) {
+      finish_seq(s, "eos");
+      release_seq(s);
+      events.push_back(EngineEvent{&s, -1, false, true});
+      return;
+    }
+    s.token_ids.push_back(d);
+    ++n_generated;
+    if (s.num_generated() >= s.params.max_tokens) {
+      finish_seq(s, "length");
+      release_seq(s);
+      events.push_back(EngineEvent{&s, d, true, true});
+      return;
+    }
+    events.push_back(EngineEvent{&s, d, true, false});
+  }
+
+  ++spec_steps;
+  spec_drafted += K;
+  spec_accepted += accepted;
+
+  // 6) 主模型在接受端点给出的下一个种子，按普通提交处理。
+  commit_token(s, next_seed, events);
 }
 
 void LLMEngine::Impl::run_prefill(Sequence& s, int budget,
@@ -396,9 +511,12 @@ void LLMEngine::Impl::run_prefill(Sequence& s, int budget,
   req.start_pos = start_cursor;
   req.row = 0;
   req.slot_row = bm->pool().slot_row(0);
-  req.mm = s.mm;
+req.mm = s.mm;
   req.rope_delta = s.mm ? s.mm->rope_delta : 0;
-  std::vector<float> logits = model->forward(req);
+  // 投机开启时最后一个分块走校验前向，顺带取末位 hidden 作为草稿链种子；
+  // 非投机模型的 verify_forward 默认退化为单 token 前向，行为不变。
+  VerifyResult vr = model->verify_forward(req, 1, spec_active);
+  const std::vector<float>& logits = vr.logits.front();
 
   s.prefill_cursor = end;
   s.num_cached_tokens = end;
@@ -415,6 +533,7 @@ void LLMEngine::Impl::run_prefill(Sequence& s, int budget,
   insert_prefix(s);
   s.status = SequenceStatus::RUNNING;
   s.num_cached_tokens = total;
+  if (spec_active && !vr.hidden.empty()) last_hidden = vr.hidden.back();
   const int tok = sample(logits, s);
   commit_token(s, tok, events);
 }
@@ -434,10 +553,28 @@ LLMEngine::~LLMEngine() = default;
 
 void LLMEngine::build() {
   if (impl_->built) return;  // idempotent: do not re-enable paging twice
+
   if (impl_->cfg.spec_k > 0) {
-    throw std::runtime_error(
-        "speculative decoding not migrated: spec_k must be 0 in v0.1");
+    // 本端口投机解码只支持单流：批量投机（spec_step_batch）尚未移植，多序列
+    // 同跑时草稿链 / 校验状态无法隔离，明确拒绝而不是静默串状态。
+    if (impl_->cfg.max_num_seqs > 1) {
+      throw std::runtime_error(
+          "speculative decoding currently supports a single sequence: set "
+          "max_num_seqs=1 (batch speculative decoding is not migrated)");
+    }
+    if (!impl_->model->supports_speculative() || !impl_->model->has_mtp()) {
+      throw std::runtime_error(
+          "checkpoint has no MTP head (missing mtp.* weights): spec_k requires "
+          "a model with speculative decoding support");
+    }
+    if (impl_->cfg.spec_k + 1 > impl_->model->max_seq()) {
+      throw std::runtime_error(
+          "spec_k exceeds the model context: K+1 verification width does not "
+          "fit max_seq");
+    }
+    impl_->spec_active = true;
   }
+
   // Always build the paged pool (forward writes K/V through the slot table),
   // attaching the radix prefix tree only when prefix caching is enabled.
   impl_->bm = std::make_unique<BlockManager>(
@@ -526,7 +663,9 @@ std::vector<EngineEvent> LLMEngine::step() {
   // Decode ahead of prefill: an already-producing request must not be blocked
   // by a freshly arrived prompt.
   for (Sequence* s : decode) {
-    if (!s->finished()) d.run_decode(*s, events);
+    if (s->finished()) continue;
+    if (d.spec_active) d.run_spec_decode(*s, events);
+    else d.run_decode(*s, events);
   }
 
   int budget = d.cfg.max_num_batched_tokens;
@@ -611,6 +750,9 @@ LLMEngine::Stats LLMEngine::stats() const {
   st.n_generated = impl_->n_generated;
   st.n_preempted = impl_->n_preempted;
   st.last_matched = impl_->last_matched;
+  st.spec_steps = impl_->spec_steps;
+  st.spec_drafted = impl_->spec_drafted;
+  st.spec_accepted = impl_->spec_accepted;
   if (impl_->bm) {
     BlockManager::Stats bs = impl_->bm->stats();
     st.blocks_used = bs.blocks_used;
