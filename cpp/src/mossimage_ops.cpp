@@ -211,8 +211,13 @@ void denorm_bn(const float* z, int64_t C, int64_t HW, const std::vector<float>& 
 void self_attention(const float* q, const float* k, const float* v, int64_t s, int64_t heads,
                     int64_t hd, float scale, bool causal, float* out) {
   const int64_t hdim = heads * hd;
-  std::vector<float> scores(static_cast<size_t>(s));
+#if defined(_OPENMP)
+  // One independent score buffer per head; parallelizing heads is the main
+  // CPU speedup for 42-layer real-weight MOSS DiT forwards.
+  #pragma omp parallel for schedule(static)
+#endif
   for (int64_t h = 0; h < heads; ++h) {
+    std::vector<float> scores(static_cast<size_t>(s));
     float* oh = out + h * hd;
     for (int64_t i = 0; i < s; ++i) {
       const float* qi = q + i * hdim + h * hd;

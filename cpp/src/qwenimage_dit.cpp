@@ -381,8 +381,13 @@ TensorF Dit::forward(const TensorF& joint, const TensorF& ctx, float t, const Di
     std::vector<float> vv = vw.data;
     std::vector<float> out_att(J * dim);
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+#if defined(_OPENMP)
+    // Heads are independent; parallelizing them removes the O(J^2*nh*hd)
+    // attention bottleneck on real 1024-token image latents.
+    #pragma omp parallel for schedule(static)
+#endif
     for (int h = 0; h < nh; ++h) {
-      std::vector<float> scores(J * J);
+      std::vector<float> scores(static_cast<size_t>(J) * J);
       for (int i = 0; i < J; ++i) {
         for (int j = 0; j < J; ++j) {
           float acc = 0.0f;
