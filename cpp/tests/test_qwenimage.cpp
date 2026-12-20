@@ -93,6 +93,29 @@ TEST(qwenimage_dit_matches_golden) {
   CHECK_VEC_NEAR(out.data, float_array(d["out"]), 1e-3f);
 }
 
+TEST(qwenimage_dit_plan_packs_target_when_s_vlm_small) {
+  // Text-only prompts have s_vlm far smaller than n_tgt. Rows appended past
+  // s_vlm must expand into the packed target slots (4 per row), otherwise
+  // prefix = seq - n_tgt goes negative and corrupts bound/qcausal.
+  std::vector<char> mask = {0, 0};
+  DitPlan plan({{1, 4, 4}}, mask, 2, 10000.0f);
+  CHECK_EQ(plan.n, 16);
+  CHECK_EQ(plan.n_tgt, 16);
+  CHECK_EQ(plan.seq, 18);
+  CHECK_EQ(plan.prefix, 2);
+  CHECK_EQ(plan.idx.size(), size_t(18));
+  CHECK_EQ(plan.idx[0], 0);
+  CHECK_EQ(plan.idx[1], 1);
+  CHECK_EQ(plan.idx[2], 2);
+  CHECK_EQ(plan.idx[17], 17);
+  CHECK_EQ(plan.bound[0], 2);
+  CHECK_EQ(plan.bound[1], 2);
+  for (int i = 2; i < plan.seq; ++i) {
+    CHECK_EQ(plan.bound[i], plan.seq);
+    CHECK_EQ(plan.qcausal[i], 0);
+  }
+}
+
 TEST(qwenimage_gemm_tiled_matches_serial_reference) {
   // 守的不变量：分块 OpenMP 路径（未开 OpenMP 时为串行回退）每个输出的 k
   // 累加顺序与串行参考一致，不允许跨线程归约重排引入数值差。

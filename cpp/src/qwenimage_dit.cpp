@@ -60,7 +60,9 @@ DitPlan::DitPlan(const std::vector<std::tuple<int, int, int>>& shapes,
   int64_t packed = 0;
   int64_t rows = s_vlm + n_tgt / kSlot;
   for (int64_t r = 0; r < rows; ++r) {
-    bool is_img = (r < s_vlm) && mask[r];
+    // Text rows may carry an image slot; rows appended past s_vlm are always
+    // the packed target latent slots (mirrors models/qwenimage/dit.py:120).
+    bool is_img = (r < s_vlm) ? (mask[static_cast<size_t>(r)] != 0) : true;
     if (is_img) {
       for (int k = 0; k < kSlot; ++k) {
         idx.push_back(s_vlm + packed);

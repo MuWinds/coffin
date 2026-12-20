@@ -359,7 +359,7 @@ def dit_plan(shapes, mask, s_vlm, theta=10000.0):
     idx, ids = [], []
     packed = 0
     for r in range(s_vlm + n_tgt // 4):
-        is_img = r < s_vlm and mask[r]
+        is_img = bool(mask[r]) if r < s_vlm else True
         if is_img:
             for _ in range(4):
                 idx.append(s_vlm + packed)
