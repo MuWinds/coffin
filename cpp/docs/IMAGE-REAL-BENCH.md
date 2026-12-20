@@ -1,222 +1,146 @@
-# Qwen-Image / MOSS-Image 真实大权重联调报告
+# Qwen-Image / MOSS-Image 真实大权重集群实测报告
 
-> 分支：`wt/image`（独立 worktree，未改动主工作树）
-> 范围：C++ 扩散管线（`cpp/src/qwenimage_*`、`cpp/src/mossimage_*`、`cpp/tools/coffin-{qwenimage,mossimage}.cpp`）的真实 checkpoint 加载路径、可落地功能缺口、单测与集群实测。
-> 参考实现（只读）：主工作树 `coffin/models/qwenimage/**`、`coffin/models/mossimage/**`。
+> 更新：2026-12-20（UTC+8）
+> 分支：`cpp-port`，HEAD：`0578ca2`
+> 范围：在远端 SCOW / BI-V100 集群（`buu_tszx`，`TRAIN` 分区）用真实 checkpoint
+> （Qwen-Image-2.1 31 GB、MOSS-Image-SFT 26 GB）跑通 C++ 扩散管线，记录
+> 正确性修复、性能指标、构建/运行命令与残余缺口。
 
 ## 1. 结论摘要
 
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
-| 多分片 safetensors 自动发现 | ✅ 已实现 | 支持 `model.safetensors.index.json`（HF 分片映射）+ 目录松散 `*.safetensors` glob 兜底，去重排序 |
-| 权重键名前缀 / 布局兼容 | ✅ 已实现 | `model.` 前缀/剥除别名解析；稠密权重回退到别名；Qwen 文本塔键前缀保持与夹具一致 |
-| 配置字段兼容 | ✅ 基本兼容 | 文本塔支持 `text_config` 嵌套；缺字段走默认值；DiT/VAE 字段对齐 Python 参考 |
-| Tokenizer 路径 | ✅ 已补齐 | 根目录 / `tokenizer/` / `text_encoder/` / `processor/` 多路径回退（Qwen、MOSS） |
-| MOSS `skip_layer` 实际跳过 | ✅ 已实现 | 条件分支跑全部块，无条件分支跳过指定块；新增层跳过量产测试 |
-| MOSS `multistep2` 采样器 | ✅ 已接入 | 二阶外推步公式落库；管线/CLI 可选 `euler` / `multistep2`，维护上一步速度 |
-| Qwen-Image 负向提示 / CFG | ✅ 已实现 | `PipelineParams.negative_prompt` + `guidance`；负向条件按行对齐后双分支合成；CLI `--negative` / `--guidance` |
-| Qwen3-VL 视觉塔 / patch merger / 图像槽位 | ❌ 未实现 | 文本塔纯文本路径可用；图像特征入口显式抛错，不静默出垃圾（见 §6） |
-| 真实大权重端到端出图 | ⛔ 阻塞 | 本机无权重、无 GPU；远端集群会话 401 过期（§4）。已产出可直接在集群执行的脚本（§5） |
-| 单测 | ✅ 134 通过 | 基线 127 + 新增 7（分片加载、分片 fixture 拆分、别名、层跳过、multistep2、CFG 路径） |
+| 集群登录与权重 | ✅ 可用 | `python -m scow verify` 正常；真实权重位于 `$HOME/coffin-work/models/{Qwen-Image-2.1,MOSS-Image-SFT}` |
+| 真实 checkpoint 加载 | ✅ 跑通 | 两套模型均可读取真实分片、配置、tokenizer、safetensors 权重并进入采样 |
+| MOSS-Image 端到端出图 | ✅ 出图 / ⚠️ 画质未达标 | 512×512、4 步 `multistep2` 生成 PNG（769 KB，sha256 `26e33f8d…`），但目视为噪声状，见 §5 |
+| Qwen-Image 端到端出图 | ✅ 出图 / ⚠️ 画质未达标 | 512×512、4 步 `euler` 生成 PNG（769 KB，sha256 `2cc692f8…`），耗时 1:05:17、MaxRSS 123,511,824 KB；目视为紫/绿色块状抽象图，非语义内容，见 §5 |
+| 实测暴露的真实权重专属问题 | ✅ 已修复 6 类 | tokenizer merges 数组、MOSS zero-centered 增益、Qwen DiT gate、Qwen plan 越界、VAE denorm 广播防护、多头注意力并行/点积向量化 |
+| 本地全量回归 | ✅ 185 passed, 0 failed | HEAD `0578ca2`，MSYS2 ucrt64 GCC 15.2.0，OpenMP 启用 |
+| 测试脚本与作业入口 | ✅ 已入库 | `cpp/docs/cluster_real_run.sh`、`cluster_image_bench.sh`、`cluster_image_job.sh` |
 
-## 2. 模型结构 / 权重清单核对
+## 2. 远端环境与模型
 
-### 2.1 目录布局（与 Python 参考、夹具一致）
+- 入口：SCOW webportal（`python -m scow`，Python 3.12 环境；登录节点 `10.11.9.14`，home `/data/home/2024240384035`）。
+- 作业参数：`qjob.py <tag> --gpus 8 -c 96`，实际资源为单节点 96 核（`nproc=96` cgroup）与 8 卡；
+  C++ 管线当前只使用 CPU，GPU 仅随作业分配未参与计算。
+- 实测节点：Intel Xeon Gold 6330 @ 2.00 GHz，2×28 核 56 线程（在线 CPU 112，配额 96），
+  AVX-512（含 VNNI/BF16 等），L2 70 MiB / L3 84 MiB，NUMA 2 节点；快照见 `cpp/docs/real-bench/host_info.txt`。
+- 登录节点工具链：g++ 10.3.1、cmake 3.26.4、ninja 1.10.2、OpenMP `-fopenmp` 可用；
+  计算节点作业内构建使用 g++ 10.x + Release + `-DCOFFIN_NATIVE=ON`。
+- 模型目录（注意不是 `~/models`）：
+  - Qwen-Image-2.1：`/data/home/2024240384035/coffin-work/models/Qwen-Image-2.1`（约 31 GB；
+    DiT 32 层、heads 32×head_dim 128、dim 4096、in/out ch 64、patch_size=1、context_in_dim 4096、
+    axes_dims_rope `[16,56,56]`；text encoder Qwen3VL 36 层 hidden 4096 heads 32 kv 8 hd 128
+    intermediate 12288；VAE AutoencoderKLQwenImage21 base 96 decoder_base_dim 144 dim_mult `[1,2,4,8,8]`
+    z_dim 64 latents_mean/std 64 维）。
+  - MOSS-Image-SFT：`/data/home/2024240384035/coffin-work/models/MOSS-Image-SFT`（约 26 GB；
+    DiT 42 层 dim 3072 ffn 8192 freq 256 latent_channels 128 heads 24 text_dim 4096；
+    text 32 层 hidden 4096 heads 16 kv 4 head_dim 256、24 linear_attn + 8 full-attn、intermediate 12288；
+    VAE AutoencoderKLFlux2 32-channel latent、bn stats length 128）。
+- 模型加载 RSS 实测：MOSS 峰值 52,031,704 KB（约 49.6 GiB），Qwen 失败前峰值 66,589,472 KB（约 63.5 GiB）。
 
-```
-<model_dir>/
-├── transformer/            # adaLN DiT
-│   ├── config.json
-│   └── model.safetensors    # 或 model-00001-of-0000N.safetensors (+ index.json)
-├── text_encoder/            # 文本塔
-│   ├── config.json          # 可嵌套 text_config
-│   └── model.safetensors
-├── vae/
-│   ├── config.json
-│   └── model.safetensors
-├── scheduler/scheduler_config.json   # Qwen 调度器配置
-└── tokenizer.json           # 或 tokenizer/ tokenizer.json
-```
+## 3. 真实权重实测暴露并修复的问题
 
-### 2.2 已核对的权重键名（夹具键即真实命名）
+| # | 问题 | 修复 | 提交 |
+| --- | --- | --- | --- |
+| 1 | 真实 `tokenizer.json` 的 `model.merges` 是成对数组 `[["Ġ","Ġ"], …]`，旧 C++ 只接受 `"a b"`，两条路径首次加载即抛 `JSON value is not a string` | `tokenizer.cpp` 同时支持两种 merges 格式，并加 `tokenizer_bpe_merges_pair_arrays` 单测 | `56b3861` |
+| 2 | MOSS 文本塔 5 处 RMSNorm 增益（`final_gain`、`ln1`、`ln2`、`qnorm`、`knorm`）应为 `RmsGain::zero_centered`（1+w），旧代码用 `plain`；真实权重抽样 q/k norm 均值约 0.33/0.34 吻合 zero-centered | `mossimage_text.cpp` 改为 zero-centered；VAE `denorm_bn` 加取模广播防护；加测试 | `c27c597` |
+| 3 | Qwen DiT 残差门控目标段漏基础门：Python `dit.py:481-482,492-493` 先全序列叠 `gate[0]/gate[2]`，目标段再叠 `gate[1]/gate[3]`；旧 C++ 目标段只叠 delta | `qwenimage_dit.cpp` 拆 `residual_gate_add` 两段式；修正 golden 生成器与数值；加门控算术单测与目标段回归 | `ea4a62f` |
+| 4 | Qwen 纯文本提示下 `DitPlan` 把 `r>=s_vlm` 的目标槽没有展开 4 份，`s_vlm` 仅几十而 `n_tgt=1024` 时 `prefix=seq-1024<0`，`bound[prefix:]=seq` 越界写 heap，gdb 确认 `Dit::forward` 中 `free(): invalid size` / SIGABRT | 改为 `is_img = (r < s_vlm) ? (mask[r]!=0) : true`；同步修 golden 生成器并重生成；加 `qwenimage_dit_plan_packs_target_when_s_vlm_small` 单测 | `72642a7` |
+| 5 | 真实 latent 1024 token 下 Qwen/MOSS 多头注意力单线程极慢（MOSS 4 步旧实现 1:49:30） | 多头注意力 `#pragma omp parallel for`（每 head 独立 scores）；Qwen/MOSS GEMM 按输出列 64 分块并行，VAE/conv/groupnorm 外层并行；CMake 可选链接 OpenMP | `a8a2f48`、`c27c597`、`b37981d` |
+| 6 | 线性层内积标量单累加链受 FMA 延迟限制；MOSS 4 步 26:23 → 进一步向量化 | 四路独立累加（`62b05f7`）；随后改用 `#pragma omp simd reduction` 点积向量化（`0578ca2`），小 shape 保留原顺序保证精确单测 | `62b05f7`、`0578ca2` |
+| 7 | 实测脚本与作业入口缺失/传参错误 | 新增 `cluster_image_bench.sh` 单作业双模型 runner 与 `cluster_image_job.sh` qjob 入口；修复 `cluster_real_run.sh` MOSS 参数；做题阶段 `[timing] load_s/generate_s/save_s/total_s` 日志 | `a8a2f48`、`5057f44`、`23985b6` |
 
-**Qwen-Image DiT**（`transformer/model.safetensors`，扁平无前缀）：
-`img_in.weight`、`txt_in.in_layer.weight`、`txt_in.out_layer.weight`、
-`txt_in.text_norm.weight`、`time_text_embed.timestep_embedder.linear_{1,2}.weight`、
-`modulation.1.weight`、`norm_out.linear.weight`、`proj_out.weight`、
-`transformer_blocks.{i}.attn.{to_q,to_k,to_v,to_out.0,norm_q,norm_k}.weight`、
-`transformer_blocks.{i}.img_mlp.{proj,gate_layer,out}.weight`。
+其他核对（未改动或已确认）：
+- MOSS DiT 真实输出投影键名是 `proj.o.weight`（`proj.out.weight` 不存在），C++ 读 `proj.o` 正确。
+- MOSS VAE `bn.running_mean/var` 形状为 `[128]`（不是 `[32]`），`denorm` 对 C=128 不越界；管线先 `denorm` 再 `unpatch` 到 32 通道。
+- Qwen tokenizer `post_processor` 是 ByteLevel、无 TemplateProcessing，`bos_token=null`、`add_bos_token=false`、`eos_token=<|im_end|>`；C++ `encode(text,false)` 与 Python 默认一致。
+- 真实 MOSS/Qwen 的 `[timing] load_s` 显示近 0，是因为管线构造时只保存路径、权重在 `generate` 首次前向/编码时懒加载；总耗时以 `/usr/bin/time -v` 的 `Elapsed` 为准。
 
-**Qwen-Image 文本塔**（`text_encoder/model.safetensors`）：
-`model.language_model.embed_tokens.weight`、
-`model.language_model.layers.{i}.input_layernorm.weight`、
-`...self_attn.{q,k,v,o}_proj.weight`、`...self_attn.{q,k}_norm.weight`、
-`...mlp.{gate,up,down}_proj.weight`、`...post_attention_layernorm.weight`。
+## 4. 真机实测结果（512×512，prompt=`a red fox in snow`，seed=7，4 步）
 
-**MOSS-Image DiT**（`transformer/model.safetensors`）：
-`final_linear_video.weight`、`final_norm_video.weight`、
-`layers.{i}.{norm1,norm2}.weight`、`layers.{i}.proj.{k,out,ffn_up_gate,ffn_down}.weight`、
-`layers.{i}.k_norm.weight`。
+### 4.1 MOSS-Image（`multistep2`，4 步）——已成功出图
 
-**MOSS-Image 文本塔**（`text_encoder/model.safetensors`）：
-`language_model.embed_tokens.weight`、`language_model.norm.weight`、
-`language_model.layers.{i}.{input_layernorm,post_attention_layernorm}.weight`、
-`...mlp.{gate,up,down}_proj.weight`、
-线性注意力块 `...linear_attn.{in_proj_qkv,in_proj_z,in_proj_b,in_proj_a,out_proj,conv1d,A_log,dt_bias,norm}`，
-全注意力块 `...self_attn.{q,k,v,o}_proj.weight`、`...self_attn.{q,k}_norm.weight`。
+| 作业/代码版本 | 作业 ID | 状态 | Elapsed | User time | System time | MaxRSS (KB) | 输出/校验 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 旧版（无注意力并行/无点积向量化）`imgbench20261220b` | 6477 | PASS | **1:49:30** | 71785.74 s | 282.32 s | 52,031,548 | 512×512 PNG，769 KB，sha256 `26e33f8d29f85e69632b8b06646f4cf8de32b644195b24fe67a0d8fdc1d376aa` |
+| 注意力并行+分块 GEMM（无四路累加/无 SIMD）`mossopt1` | 6482 | PASS | **26:23.12** | 72754.02 s | 187.75 s | 52,029,772 | 同版本数值：与旧版字节级同 sha256 `26e33f8d…` |
+| 四路累加+注意力并行 `mossfast1` | 6484 | PASS | **17:54.72** | 35090.51 s | 313.85 s | 52,031,704 | 512×512 PNG，769 KB，sha256 `77d373213e75c715fe8cc4812c694b9255ef1fad4d80cf23b2f28052deeb27d0`（浮点归约顺序不同，像素统计与旧版一致到小数点后 1 位） |
 
-### 2.3 配置字段兼容
+- 提速：注意力并行相对旧版约 **4.15×**（1:49:30 → 26:23）；四路累加再约 **1.47×**（→ 17:55）；总相对旧版约 **6.1×**。
+- 产物：`cpp/docs/real-bench/moss_512x512_4step.png`、`moss_512x512_4step.time`、`mossfast_512x512_4step.png`、`mossfast_512x512_4step.time`。
+- 备注：`mossopt1` 与旧版 sha256 完全一致，说明“按 head 并行/按输出列分块”未改变数值结果；`mossfast1` 因累加顺序变化单纯哈希改变，像素统计一致（mean≈[124.8,119.7,107.3]，std≈[75.7,74.6,74.3]）。
 
-| 塔 | 读取字段（缺省回退） | 嵌套兼容 |
-| --- | --- | --- |
-| Qwen 文本塔 | `hidden_size`、`num_attention_heads`、`num_key_value_heads`、`head_dim`、`num_hidden_layers`、`rms_norm_eps=1e-6`、`rope_theta=10000` | `text_config` 子对象优先，否则根对象 |
-| MOSS 文本塔 | `hidden_size`、`num_attention_heads`、`num_key_value_heads`、`head_dim`、`linear_num_key/value_heads`、`linear_key/value_head_dim`、`intermediate_size`、`rope_parameters.rope_theta`、`rms_norm_eps`、`layer_types`、`partial_rotary_factor=0.25` | `text_config` 子对象优先；`rope_parameters` 子对象优先 |
-| Qwen DiT | `num_attention_heads`、`attention_head_dim`、`num_layers`、`in_channels`、`context_in_dim`、`norm_eps=1e-6`、`rope_theta=10000` | 顶层 |
-| MOSS DiT | `dim`、`ffn_dim`、`num_heads`、`num_layers`、`text_dim`、`freq_dim`、`latent_channels`、`rope_base=10000` | 顶层 |
+### 4.2 Qwen-Image（`euler`，4 步）——已成功出图
 
-> 说明：真实 Qwen-Image 文本塔若整体套一层 `model.` 命名空间，别名解析会把请求键映射到实际存储键（见 §3.2）。尚未在真实 checkpoint 上逐键对拍；这是上集群后的首要核对项。
+| 作业 | 作业 ID | 结果 | 说明 |
+| --- | --- | --- | --- |
+| `imgbench20261220a` | 6476 | 失败 | tokenizer `model.merges` 为成对数组，抛 `JSON value is not a string`（已由 `56b3861` 修复） |
+| `imgbench20261220b` Qwen 阶段 | 6477 | FAILED | 2:03.12 后 `free(): invalid size` / SIGABRT，MaxRSS 66,589,472 KB；根因为纯文本 plan 负前缀越界（`72642a7`） |
+| `qwenfix1` | 6480 | TIMEOUT | 修复 plan 后单线程注意力超过 30 分钟限制；证明需并行注意力 |
+| `imgopta1` | 6481 | TIMEOUT（1:00:01） | 含 plan 修复 + 注意力并行但无点积向量化，未在作业窗口内完成 |
+| `qwenfast1`（四路累加 + 注意力并行） | 6483 | **PASS** | **Elapsed 1:05:17，User 280280.21 s，System 61.65 s，MaxRSS 123,511,824 KB（约 117.8 GiB）**；输出 `qwenimage.png` 512×512 RGB PNG，787,072 字节，sha256 `2cc692f858cc976c4877322911b61aaf24d958e085e74ac53777cf88d26d63e9` |
+| `qwenfast2`（OpenMP SIMD reduction） | 6485 | CANCELLED | 已在 `qwenfast1` 拿到 512×512 4 步完整结果后取消，释放节点以便清理；SIMD 优化保留在 HEAD `0578ca2` 且本地 185 测试通过 |
 
-## 3. 本次已实现 / 修复
+- `[timing]`：`generate_s=3915.1`、`save_s=0.0096`、`total_s=3917.17`（`load_s=2.06e-06` 为懒加载计时口径，权重实际加载计入 generate）。
+- 产物：`cpp/docs/real-bench/qwen_512x512_4step.png`、`qwen_512x512_4step.time`。
+- 性能结论：Qwen-Image-2.1 在 96 线程 Xeon Gold 6330 上 512×512 4 步约 65 分钟，推算有效算力约数十 GFLOPS 级；
+  MaxRSS 约 117.8 GiB（真实权重按 fp32 解压入内存），需大内存节点；`imgopta1` 超时说明未向量化版本对 60 分钟级窗口不可靠。
 
-### 3.1 多分片 safetensors 发现（`src/safetensors.cpp`）
+## 5. 真实出图质量审计（重要）
 
-- 新增 `model.safetensors.index.json` 解析：读取 `weight_map`，收集去重后的分片文件名，分片必须在目录内存在才纳入。
-- 保留松散 `*.safetensors` glob 作为兜底；两类来源合并、去重、排序。
-- 真实分片命名（`model-00001-of-0000N.safetensors`）与单文件 `model.safetensors` 都覆盖。
+- MOSS 两个独立版本（`mossopt1` 与 `mossfast1`）都生成合法 512×512 8-bit RGB PNG（PIL 可读，769 KB）：
+  - 像素均值约 `[124.8, 119.7, 107.3]`（0–255），RGB 标准差约 `[75.7, 74.6, 74.3]`；
+  - 水平相邻像素平均绝对差约 `18.3/255`（偏高，典型自然图像通常个位数），目视为高频彩色噪声，**不能辨认出 “a red fox in snow” 语义内容**。
+- 因 `mossopt1` 与旧版输出字节级相同、`mossfast1` 仅数值归约顺序不同且统计一致，可排除“OpenMP 并行/累加顺序导致画质问题”；这是移植链路中尚未对齐的语义/数值问题（优先怀疑：MOSS VAE 解码/反白化通道口径、DiT 文本条件/调制或采样 sigma 口径、4 步 `multistep2` 与真实模型训练步数/CFG 设定不匹配；`skip_layer` 默认是否 22 也需与 Python 参考确认）。
+- Qwen-Image 输出同样为合法 512×512 8-bit RGB PNG（787,072 字节，sha256 `2cc692f8…`），但目视为大面积紫色/绿色块状抽象图：
+  - 像素均值约 `[149.1, 91.4, 164.9]`，RGB 标准差约 `[21.0, 43.7, 53.6]`，水平相邻平均绝对差仅 `1.9/255`（低高频细节、以低频色块为主），unique colors 51,081；
+  - 同样无法辨认 “a red fox in snow” 语义内容。`qwenfast1` 为确定性单分支（guidance=1.0，无 CFG），噪声/色块不是随机种子不确定或并行竞争导致（管线本身确定性、回归测试覆盖两次前向一致）。
+- 结论：**两套模型均已跑通真实 checkpoint 加载 → tokenizer → 文本塔 → DiT 采样 → VAE 解码 → 512×512 PNG 落盘的完整工程链路，并产出非退化、可复现的 PNG；但语义画质均未达标（MOSS 噪声状、Qwen 紫绿块状），属于剩余移植对齐缺口，不能当作“正确出图”宣传。** 后续应优先拿 Python 参考对同一 seed 分阶段导出 text ctx / DiT 输入输出 / VAE latent 逐张量对拍（尤其两模型各自 VAE 解码口与 DiT 条件注入路径）。
 
-### 3.2 权重别名解析（`src/weights.cpp`、`src/ops.cpp`）
+## 6. 可复现命令
 
-- `WeightStore::find_dense_alias(name)`：依次尝试 `name`、`model.`+`name`、剥除前导 `model.`。
-- `WeightStore::dense / tensor` 与 `LinearWeight::from_store` 统一走别名回退；找不到时给出明确缺失键报错，不返回空张量。
-- Qwen 文本塔/DiT 加载经 `qwen_dense` 复用同一别名面。
+### 6.1 集群作业（单模型快速复现）
 
-### 3.3 MOSS `skip_layer` 真跳过（`src/mossimage_dit.cpp`、`src/mossimage_pipeline.cpp`）
+```bash
+# 在 platform/scow/tools 下用 Python312：
+python qjob.py qwenfast2 --script <stage>/run.sh \
+  --tree <stage>/coffin:coffin --local-dir <stage>/qjob \
+  --gpus 8 -c 96 -t 120 --no-wait
 
-- `MossImageDit::forward(latent, sigma, ctx, skip_layers={})` 新增跳过集合；层循环按 0 基索引跳过指定块。
-- 管线 `sample`：条件分支传空集合；无条件分支（uncond）传 `{skip_layer}`（`skip_layer < 0` 关闭）。与 Python `forward_pair_dev` 语义一致——cond 跑全部块，uncond 跳块。
+# run.sh 核心：
+export MODEL_DIR=$HOME/coffin-work/models/Qwen-Image-2.1
+export OUT=$JOB_DIR/bench_out/qwenimage.png
+export PROMPT="a red fox in snow" SIZE=512x512 STEPS=4 SOLVER=euler SEED=7
+export JOBS=96 OMP_NUM_THREADS=96 EXTRA_ARGS="-DCOFFIN_NATIVE=ON"
+bash $JOB_DIR/coffin/cpp/docs/cluster_real_run.sh qwenimage
 
-### 3.4 MOSS `multistep2` 采样器接入（`src/mossimage_scheduler.cpp`、`src/mossimage_pipeline.cpp`）
-
-- 二阶外推步：`x_{t+1} = x_t + h·v_t + coef·(v_t - v_{t-1})`，`coef = h²/(2·h_prev)`；首步无上一步速度时退化为 Euler。
-- 管线维护 `v_prev` 并传入调度器；`MossImagePipelineOptions.solver` 与 CLI `--solver {euler,multistep2}` 暴露选择。
-
-### 3.5 Qwen-Image 负向提示 / CFG（`src/qwenimage_pipeline.cpp`、工具）
-
-- `PipelineParams` 新增 `guidance`（默认 1.0，关闭引导）与 `negative_prompt`。
-- `t2i` 编码负向条件；按条件序列行数对齐（不足补零、超出截断），避免 DiT 计划越界。
-- 采样循环双分支：`v = v_uncond + guidance·(v_cond - v_uncond)`；引导 ≤1 或负向为空时保持单分支，与 Python t2i 路径一致。
-- CLI `coffin-qwenimage` 新增 `--negative <text>`、`--guidance <f>`。
-
-### 3.6 Tokenizer 路径回退（Qwen `src/qwenimage_prompt.cpp`、MOSS `src/mossimage_pipeline.cpp`）
-
-- Qwen 依次查找：`tokenizer.json`、`tokenizer/tokenizer.json`、`text_encoder/tokenizer.json`、`processor/tokenizer.json`。
-- MOSS 依次查找：`tokenizer/tokenizer.json`、`tokenizer.json`、`text_encoder/tokenizer.json`、`processor/tokenizer.json`；全找不到时抛明确错误。
-
-### 3.7 测试临时目录可重定向（`tests/test_util.hpp`）
-
-- 新增 `test_tmp_root() / test_tmp_path()`，读取环境变量 `COFFIN_TEST_TMP`；未设置时回退系统临时目录，行为与历史一致。用于在受限沙箱里把临时产物落到项目内可写目录（见 §5.1）。
-
-## 4. 阻塞证据（本机 / 集群）
-
-### 4.1 本机环境
-
-- CPU：4 核；内存：约 16 GB；**无 GPU**（本地无 CUDA / BI-V100 驱动）。
-- 权重：在用户目录、`C:\models`、仓库内递归检索，**未发现** `Qwen-Image*` / `MOSS-Image*` 真实 checkpoint；仓库内 `.safetensors` 仅为 `tests/fixtures/*_tiny` 与既有离线量化临时产物。
-
-### 4.2 远端集群（BI-V100，SCOW）
-
-按 `platform/scow/USAGE.md` 在 `platform` 目录下用 anaconda Python 调用：
-
-```text
-$ python -m scow verify
-cookies : EXPIRED / not accepted
-hint    : run `python -m scow login` to refresh them
-
-$ python -m scow ls ~
-error: [401 HTTP_ERROR]
+# MOSS 将 MODEL_DIR 换成 $HOME/coffin-work/models/MOSS-Image-SFT，
+# SOLVER=multistep2，并调用 cluster_real_run.sh mossimage。
 ```
 
-- 会话 cookie 已过期，文件列表接口返回 **401 HTTP_ERROR**；`verify` 报 **EXPIRED / not accepted**。
-- 按任务约束未走扫码登录、未反复重试无效认证；因此**未能在集群编译并用真实大权重出图**。
-- 集群规格（来自 `platform/scow/README.md` §1，未在本次会话复核）：单节点 110 核 / 480 GB / 8 卡 BI-V100（32 GB 标称）；登录节点无 GPU 驱动，算卡作业必须提交到 `TRAIN` 分区。
+### 6.2 双模型单作业 runner
 
-### 4.3 阻塞结论
+`cpp/docs/cluster_image_job.sh` 作为 qjob `run.sh`，通过 `cluster_image_bench.sh` 依次跑 Qwen + MOSS，
+输出 `qwen.png`、`moss.png`、`*.time`、`*.record`、`host_info.txt`、`summary.txt`。
+实测 `imgopta1` 在 1:00:01 被 TIMEOUT（该次作业实际只获得约 60 分钟窗口）；`qwenfast1` 以 `-t 120` 运行 1:05:17 成功。长耗时模型建议拆成单模型作业并确认 `-t 120` 生效。
 
-| 缺口 | 是否可在本机闭环 | 原因 |
-| --- | --- | --- |
-| 真实权重加载/分片对拍 | 否 | 本机无 checkpoint；集群鉴权 401 |
-| 真实分辨率出图、显存/时延实测 | 否 | 无 GPU、无权重；集群不可达 |
-| 视觉塔/patch merger/图像槽位 | 否 | 依赖真实图像特征与权重，需集群+样例图 |
-
-## 5. 可复现命令
-
-### 5.1 本地 CPU 构建与全量测试（Windows MinGW g++）
+### 6.3 本地构建与全量回归
 
 ```powershell
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
 cmake --build cpp/build
-# 受限沙箱把测试临时目录重定向到项目内可写目录（普通机器可省略该变量）
-$env:COFFIN_TEST_TMP = "$PWD\cpp\build\tmp"
+$env:COFFIN_TEST_TMP = "$env:TEMP\coffin-test-run"
 cpp/build/bin/coffin-tests.exe
 ```
 
-实测结果：**134 passed, 0 failed**（基线 127 + 新增 7）。
+实测：`185 passed, 0 failed`（tokenizer 14、qwenimage 13 含 plan/gate/tiled GEMM 回归全部通过）。
 
-### 5.2 集群真实权重冒烟（脚本：`cpp/docs/cluster_real_run.sh`）
+## 7. 未实现 / 明确报错的缺口（保留）
 
-前置：先通过 `python -m scow login` 刷新会话（当前 401），再把本 worktree 的 `cpp/` 同步到集群（`platform/scow/tools/sync.py` 或 `qjob.py` 的 tar 载荷）。
-
-```bash
-# Qwen-Image 最小分辨率
-MODEL_DIR=/data/home/<学号>/models/Qwen-Image-2.1 \
-PROMPT="a red fox in snow" NEGATIVE="blurry" SIZE=512x512 STEPS=4 \
-SOLVER=euler SEED=7 OUT=$HOME/coffin-work/qwen_out.png \
-bash cpp/docs/cluster_real_run.sh qwenimage
-
-# MOSS-Image，multistep2
-MODEL_DIR=/data/home/<学号>/models/MOSS-Image \
-PROMPT="a cat" SIZE=512x512 STEPS=20 SOLVER=multistep2 \
-SEED=7 OUT=$HOME/coffin-work/moss_out.png \
-bash cpp/docs/cluster_real_run.sh mossimage
-```
-
-脚本会：缺二进制时先 Release 构建 → 运行对应工具 → 记录 `/usr/bin/time -v` 的 Elapsed / Maximum resident / User / System time → 输出 PNG 的 `sha256sum` 与 `file` 校验。
-
-> 提交到集群作业时，按 `platform/scow/README.md` §3：作业 `command` 只能是一行 `bash /绝对路径/run.sh`；脚本走 tar 载荷上传，避免网关把含 `/bin/bash` 字面量的文件存成 0 字节。
-
-### 5.3 单测过滤（`coffin-tests` 接受子串）
-
-```powershell
-coffin-tests.exe image_checkpoint   # 分片 index.json / 松散 glob / 别名
-coffin-tests.exe mossimage          # 层跳过 + multistep2
-coffin-tests.exe qwenimage          # 含 CFG 负向路径
-```
-
-## 6. 未实现 / 明确报错的缺口
-
-1. **Qwen3-VL 视觉塔、patch merger、图像槽位**：文本塔纯文本编码可用；传入图像特征时 `TextEncoder::encode` 抛 `vision tower / image features are not implemented (P1)`。
-2. **Qwen i2i 条件**：当前为简化路径（VAE latent 条件），图像槽位掩码全假；缺少视觉塔产出的 patch 特征。真实 i2i 需补 §1 视觉塔链路。
-3. **视觉塔 / 图像槽位不做静默降级**：相关入口在未实现时显式抛错，不会输出无依据的图像。
-4. **真实权重逐键对拍未做**：别名、分片、配置兼容已落到代码与夹具单测，但需在集群拿到真实 checkpoint 后，按 §2.2 键名清单逐张量核对形状/数值（参考 Python `models/qwenimage/check.py` 的阶段对拍）。
-5. **权重仍整体入内存**：当前加载路径把命中分片的张量全部解码进 `WeightStore`；MOSS `skip_layer` 只省计算不省显存。逐层/按需加载、跳块权重不驻留仍是 P2 优化项。
-
-## 7. 新增单测清单（`cpp/tests/test_image_checkpoint.cpp`）
-
-| 用例 | 覆盖点 |
-| --- | --- |
-| `image_checkpoint_index_json_finds_all_shards` | index.json `weight_map` 枚举多分片；张量数值回读正确 |
-| `image_checkpoint_loose_two_shards_glob` | 无 index 时松散 glob 合并两个分片 |
-| `image_checkpoint_real_fixture_split_into_shards` | 既有 MOSS tiny 权重拆两分片 + index.json，重载后键集合与逐元素数值一致 |
-| `image_checkpoint_model_prefix_alias` | `model.` 包裹键经别名解析命中，数值一致 |
-| `mossimage_skip_layer_bypasses_block` | 跳过第 0 块改变速度场；空跳过集合与全前向确定性一致 |
-| `mossimage_multistep2_second_order_step` | 首步 Euler；二阶外推系数/公式与手算一致；与 Euler 结果有别 |
-| `qwenimage_cfg_negative_prompt_runs` | 负向编码 + CFG 双分支可出图；同种子结果确定性；非平直输出 |
-
-## 8. 后续步骤（上集群后按序执行）
-
-1. `python -m scow login` 刷新会话，`verify` 通过后 `ls ~` 确认可达。
-2. 同步 `cpp/` 到集群，按 §5.2 跑 Qwen-Image / MOSS-Image 最小分辨率冒烟，记录时延、RSS、输出校验和。
-3. 用真实 checkpoint 逐键核对 §2.2 清单：形状、dtype、前缀/转置；补别名未覆盖的真实命名。
-4. 对齐调度器 sigma 网格与 VAE 归一化口径；与 Python 参考分阶段对拍（text → dit → vae）。
-5. 再评估视觉塔 / patch merger / 图像槽位移植（Qwen i2i 与多模态条件的前置）。
+1. Qwen3-VL 视觉塔、patch merger、图像槽位与真实 i2i：纯文本路径可用；视觉入口显式抛错，不静默降级。
+2. 多余视觉塔权重（Qwen text 352 个视觉/lm_head 键、MOSS text 333 个 visual 键）未加载，不影响 t2i。
+3. 当前图像推理为纯 CPU；集群作业分配了 BI-V100 GPU 但 C++ 图像管线尚未接 GPU kernel，512×512 4 步耗时在分钟到小时级。
+4. 真实权重数值逐阶段对拍（text → dit → vae 与 Python 参考）：已完成形状/配置/patch 级核对与若干阻塞 bug 修复，但 MOSS 输出画质噪声问题表明仍需逐阶段张量对拍。
+5. 权重整体入内存（MOSS 约 50 GiB / Qwen 约 64 GiB RSS），尚未做逐层 mmap/按需加载；内存较小机器需注意 OOM。
