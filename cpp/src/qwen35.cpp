@@ -51,6 +51,43 @@ void proj_slice(const float* base, int64_t N, int64_t K, const float* x, float* 
   }
 }
 
+// 按行区间 [begin, begin+count) 切 LinearWeight（稠密与 int8-nk 均支持）。
+// 用于 TP 下融合投影（q/k/v、gate/up）需要按段而不是整块等分的场景：
+// 直接 shard_column 会把 q、k、v 的边界切错位。
+LinearWeight slice_weight_rows(const LinearWeight& w, int64_t begin, int64_t count) {
+  if (begin < 0 || count <= 0 || begin + count > w.n) {
+    throw std::out_of_range("slice_weight_rows: 行区间越界");
+  }
+  if (!w.quantized) {
+    Tensor out({count, w.k}, DType::F32);
+    const float* src = w.dense.f32();
+    std::copy(src + static_cast<size_t>(begin) * w.k,
+              src + static_cast<size_t>(begin + count) * w.k, out.f32());
+    return LinearWeight::from_dense(std::move(out));
+  }
+  Tensor wq({count, w.q.k}, DType::I8);
+  const int8_t* src = w.q.wq.i8();
+  std::copy(src + static_cast<size_t>(begin) * w.q.k,
+            src + static_cast<size_t>(begin + count) * w.q.k, wq.i8());
+  std::vector<float> scale(w.q.scale.begin() + begin,
+                           w.q.scale.begin() + begin + count);
+  return LinearWeight::from_quant(QWeight(std::move(wq), std::move(scale)));
+}
+
+// 按行区间切稠密 2-D 张量（conv1d 权重压平后使用）。
+Tensor slice_tensor_rows(const Tensor& t, int64_t begin, int64_t count) {
+  if (t.dim() != 2) throw std::invalid_argument("slice_tensor_rows: 期望 2-D 张量");
+  const int64_t k = t.shape()[1];
+  if (begin < 0 || count <= 0 || begin + count > t.shape()[0]) {
+    throw std::out_of_range("slice_tensor_rows: 行区间越界");
+  }
+  Tensor out({count, k}, DType::F32);
+  const float* src = t.f32();
+  std::copy(src + static_cast<size_t>(begin) * k,
+            src + static_cast<size_t>(begin + count) * k, out.f32());
+  return out;
+}
+
 }  // namespace
 
 struct Qwen35::Impl {
@@ -387,10 +424,15 @@ void Qwen35::build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
         const float* dn_src = dn_full.data() + static_cast<size_t>(e) * H * I;
         float* dn_dst = layer.down_stack.data() + static_cast<size_t>(j) * layer.dn_row;
         for (int ii = 0; ii < I_tp; ++ii) {
-          // gate 与 up 两段沿输出维（I 行）切：逐行拷到本地 I_tp 宽。
-          std::copy(gu_src + ii * H, gu_src + (ii + 1) * H, gu_dst + ii * H);
-          std::copy(gu_src + I * H + ii * H, gu_src + I * H + (ii + 1) * H,
-                    gu_dst + I_tp * H + ii * H);
+          // gate 与 up 两段沿输出维（I 行）切：取本 rank 对应的中间通道区间
+          // [tpr*I_tp, (tpr+1)*I_tp)，不能每个 rank 都拷前 I_tp 行。
+          const int gi = tpr * I_tp + ii;
+          std::copy(gu_src + static_cast<size_t>(gi) * H,
+                    gu_src + static_cast<size_t>(gi + 1) * H,
+                    gu_dst + static_cast<size_t>(ii) * H);
+          std::copy(gu_src + static_cast<size_t>(I + gi) * H,
+                    gu_src + static_cast<size_t>(I + gi + 1) * H,
+                    gu_dst + static_cast<size_t>(I_tp + ii) * H);
         }
         // down 是行并行：沿输入维（K=I 列）切，按列拷到本地 I_tp 宽，
         // 不能按行切（否则通道错位）。
@@ -418,8 +460,28 @@ void Qwen35::build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
       auto z = proj(weights, join_path(p, "linear_attn.in_proj_z.weight"));
       auto b = proj(weights, join_path(p, "linear_attn.in_proj_b.weight"));
       auto a = proj(weights, join_path(p, "linear_attn.in_proj_a.weight"));
+      const int kdim_tot = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
+      const int vdim_tot = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+      const int num_k_local = cfg.linear_num_key_heads / tp;
+      const int num_v_local = cfg.linear_num_value_heads / tp;
+      const int kdim_local = num_k_local * cfg.linear_key_head_dim;
+      const int vdim_local = num_v_local * cfg.linear_value_head_dim;
+      if (tp > 1 && (cfg.linear_num_key_heads % tp != 0 ||
+                     cfg.linear_num_value_heads % tp != 0)) {
+        throw std::runtime_error(
+            "Qwen35: linear attention heads 不能被 tp 整除: num_k=" +
+            std::to_string(cfg.linear_num_key_heads) + " num_v=" +
+            std::to_string(cfg.linear_num_value_heads) + " tp=" + std::to_string(tp));
+      }
       if (tp > 1) {
-        qkv = shard_column(qkv, tpr, tp);
+        // in_proj_qkv 是 q/k/v 三段融合矩阵：必须按段内的头区间切，不能整块等分。
+        auto q_part = slice_weight_rows(qkv, static_cast<int64_t>(tpr) * kdim_local,
+                                        kdim_local);
+        auto k_part = slice_weight_rows(
+            qkv, static_cast<int64_t>(kdim_tot) + tpr * kdim_local, kdim_local);
+        auto v_part = slice_weight_rows(
+            qkv, static_cast<int64_t>(2 * kdim_tot) + tpr * vdim_local, vdim_local);
+        qkv = LinearWeight::concat({q_part, k_part, v_part});
         z = shard_column(z, tpr, tp);
         b = shard_column(b, tpr, tp);
         a = shard_column(a, tpr, tp);
@@ -437,10 +499,22 @@ void Qwen35::build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
       const Tensor& conv = weights.tensor(join_path(p, "linear_attn.conv1d.weight"));
       int64_t kernel = cfg.linear_conv_kernel_dim;
       if (conv.dim() == 3) kernel = conv.shape()[2];
-      // 先压平成 2-D [conv_dim, kernel]，再沿输出维按 TP 切行。
+      // 先压平成 2-D [conv_dim, kernel]；TP 时 conv 通道顺序同样是 q/k/v 三段，
+      // 按三段分别切再拼回本地 [conv_dim_local, kernel]。
       Tensor conv2d = Tensor::from_f32(conv.to_f32_vec(), {conv.shape()[0], kernel});
       if (tp > 1) {
-        lin.conv_w = slice_rows(conv2d, tpr, tp);
+        const int64_t local_conv_dim = 2 * kdim_local + vdim_local;
+        Tensor local({local_conv_dim, kernel}, DType::F32);
+        float* dst = local.f32();
+        auto copy_rows = [&](int64_t src_begin, int64_t rows) {
+          const float* src = conv2d.f32() + static_cast<size_t>(src_begin) * kernel;
+          std::copy(src, src + static_cast<size_t>(rows) * kernel, dst);
+          dst += static_cast<size_t>(rows) * kernel;
+        };
+        copy_rows(static_cast<int64_t>(tpr) * kdim_local, kdim_local);
+        copy_rows(static_cast<int64_t>(kdim_tot) + tpr * kdim_local, kdim_local);
+        copy_rows(static_cast<int64_t>(2 * kdim_tot) + tpr * vdim_local, vdim_local);
+        lin.conv_w = std::move(local);
       } else {
         lin.conv_w = std::move(conv2d);
       }
@@ -498,6 +572,11 @@ void Qwen35::build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
   im.n_linear = lin_idx;
 
   // MTP draft head (single full-attn layer + MLP tied to the main embedding).
+  // 草稿头尚未接入 TP/PP 切分；并行拓扑下若直接加载会静默算错，明确拒绝。
+  if (weights.has("mtp.fc.weight") && (tp > 1 || pp > 1)) {
+    throw std::runtime_error(
+        "Qwen35: MTP 草稿头尚未接入 TP/EP/PP 切分，请暂时仅在单卡下启用投机解码");
+  }
   if (weights.has("mtp.fc.weight")) {
     auto m = std::make_unique<Impl::MTPHead>();
     m->pre_emb = RMSNorm::from_zero_centered(
@@ -724,6 +803,13 @@ const int half = rot / 2;
   keep = std::max(1, std::min(keep, total));
   const auto& pc = im.pc;
   auto comm = current_comm();
+  // 并行拓扑需要通信上下文（测试/嵌入层通过 CommWorld 提供）。未设置时直接
+  // 报错，不能让单进程 CLI 在 tp>1 下跳过归约静默算出错误结果。
+  if (!pc.single() && !comm) {
+    throw std::runtime_error(
+        "Qwen35: 并行拓扑（tp/ep/pp > 1）需要通信上下文；请通过 CommWorld + "
+        "set_current_comm 运行各 rank（跨进程 socket 传输尚未实现）");
+  }
   const int n = total;
 
   // 多模态切片：把落在本块内的图像嵌入按绝对位置对齐，占位 token 的文本嵌入随后被覆盖。
@@ -757,7 +843,7 @@ const int half = rot / 2;
     }
   } else {
     std::vector<float> buf(static_cast<size_t>(n) * hidden);
-    comm->relay_recv(buf, pc.pp_rank() - 1);
+    comm->relay_recv(buf, pc.rank - pc.tp * pc.ep);
     for (int ti = 0; ti < n; ++ti) {
       std::copy(buf.begin() + ti * hidden, buf.begin() + (ti + 1) * hidden,
                 acts[ti].begin());
@@ -821,7 +907,7 @@ VerifyResult result;
         // 行并行：本地部分和需在 TP 组内全归约。
         if (pc.tp > 1 && comm) {
           std::vector<float> partial = h;
-          comm->all_reduce_sum(partial, h);
+          comm->all_reduce_tp(partial, h, pc);
         }
       } else {
         Impl::FullLayer& full = layer.full;
@@ -887,7 +973,7 @@ VerifyResult result;
         // 行并行：o_proj 本地部分和全归约到完整隐藏态。
         if (pc.tp > 1 && comm) {
           std::vector<float> partial = h;
-          comm->all_reduce_sum(partial, h);
+          comm->all_reduce_tp(partial, h, pc);
         }
       }
 
@@ -906,7 +992,7 @@ VerifyResult result;
         layer.down.project(up, 1, mlp_out.data());
         if (pc.tp > 1 && comm) {
           std::vector<float> partial = mlp_out;
-          comm->all_reduce_sum(partial, mlp_out);
+          comm->all_reduce_tp(partial, mlp_out, pc);
         }
       } else {
         const int E = layer.num_experts;
@@ -947,7 +1033,7 @@ VerifyResult result;
         layer.shared_down.project(sgu.data() + S_local, 1, shared_out.data());
         if (pc.tp > 1 && comm) {
           std::vector<float> partial = shared_out;
-          comm->all_reduce_sum(partial, shared_out);
+          comm->all_reduce_tp(partial, shared_out, pc);
         }
         float gbias = 0.0f;
         for (int c = 0; c < hidden; ++c) gbias += mlp_in[c] * layer.shared_gate_w[c];
@@ -977,7 +1063,17 @@ VerifyResult result;
         // 合并 routed 输出；单卡时直接使用本地结果。
         if ((pc.tp > 1 || pc.ep > 1) && comm) {
           std::vector<float> partial = routed;
-          comm->all_reduce_sum(partial, routed);
+          if (pc.tp > 1) {
+            std::vector<float> mid;
+            comm->all_reduce_tp(partial, mid, pc);
+            partial.swap(mid);
+          }
+          if (pc.ep > 1) {
+            std::vector<float> mid;
+            comm->all_reduce_ep(partial, mid, pc);
+            partial.swap(mid);
+          }
+          routed.swap(partial);
         }
         for (int c = 0; c < hidden; ++c) mlp_out[c] = routed[c] + shared_out[c];
       }
@@ -1003,7 +1099,7 @@ VerifyResult result;
     for (int ti = 0; ti < n; ++ti) {
       std::copy(acts[ti].begin(), acts[ti].end(), buf.begin() + ti * hidden);
     }
-    comm->relay_send(buf, pc.pp_rank() + 1);
+    comm->relay_send(buf, pc.rank + pc.tp * pc.ep);
     return result;
   }
   return result;

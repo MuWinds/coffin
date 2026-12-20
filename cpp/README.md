@@ -10,7 +10,7 @@ cpp/build/bin/coffin-server     -m <model_dir> --port 8080          # OpenAI 兼
 cpp/build/bin/coffin-quantize   --input <raw_ckpt> --output <dir>   # 离线 int8-nk 权重预量化
 cpp/build/bin/coffin-qwenimage  -m <model_dir> --prompt "..." --out x.png   # Qwen-Image 文生图/图生图
 cpp/build/bin/coffin-mossimage  -m <model_dir> --prompt "..." --out x.png   # MOSS-Image 文生图
-cpp/build/bin/coffin-tests                                          # 单元测试（131 条，golden 对齐参考实现）
+cpp/build/bin/coffin-tests                                          # 单元测试（178 条，golden 对齐参考实现）
 cpp/build/bin/bench_backend                                         # 后端性能探针：计时 linear / decode / prefill 注意力
 ```
 
@@ -19,6 +19,12 @@ cpp/build/bin/bench_backend                                         # 后端性�
 * **完整的主机侧引擎**：分页 KV 池（int8 per-head KV + fp32 scale）、基数前缀树（RadixCache，
   带线性注意力状态快照）、块引用计数、分块预填充、抢占、贪心/温度/top-k/top-p/presence-penalty 采样、
   请求超时、OpenAI 兼容 HTTP/SSE 服务、字节级 BPE 分词与 ChatML / think / tool_call 解析。
+* **分布式并行（TP / EP / PP）**：`include/coffin/parallel.hpp` 提供 `ParallelConfig{tp,ep,pp,rank,world}`、
+  进程内多 rank 通信总线（all-reduce / all-gather / all-to-all / broadcast / relay / barrier）与权重切分；
+  Qwen3.5 已按 TP 切注意力头与 MLP 中间维、按 EP 切 routed experts、按 PP 切 decoder 层并接力激活，
+  支持纯 TP / 纯 EP / 纯 PP 及 TP×EP、TP×PP、EP×PP、TP×EP×PP 组合（tiny 夹具上 fp32 误差 1e-4 内对齐单卡）。
+  CLI/server 通过 `--tp/--ep/--pp/--rank/--world` 或 `COFFIN_TP/COFFIN_EP/COFFIN_PP/COFFIN_RANK/COFFIN_WORLD` 配置。
+  当前传输为进程内线程总线（跨机 socket 传输、多 microbatch 流水、Qwen4-Exp 并行、MTP 与并行叠加尚未实现）。
 * **三种计算后端**（`include/coffin/backend.hpp` 的 `Backend` 纯虚接口 + 运行时选择）：
   * `cpu`：内置单线程 fp32 参考后端（默认，已完整验证）。
   * `hip`：AMD HIP 后端，`src/backend_hip.cpp` + `backends/hip/*.hip` 内核，覆盖全部 16 个算子；
@@ -99,6 +105,9 @@ CMake 选项：
     --num-blocks <N>       分页 KV 池块数（默认 ceil(max_seq/block_size)）
     --block-size <N>       每块 token 数（默认 64）
     --max-num-seqs <N>     并发序列上限
+    --spec-k <N>           投机解码草稿宽度（默认 0 = 关闭；需模型带 MTP 头，单流）
+    --tp/--ep/--pp <N>     张量/专家/流水线并行度（默认 1，见下方“分布式并行”）
+    --rank <i> / --world <N>  当前 rank 与总 rank 数（world = tp*ep*pp）
     --system <text>        --chat 的系统提示
     --chat                 多轮对话（读 stdin 逐行）
     --stream               流式打印
@@ -118,7 +127,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 路由：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（`stream: true` 走 SSE）。
 其它参数：`--backend`、`--quant/--no-quant`、`--prefix-cache/--no-prefix-cache`、`--num-blocks`、
-`--block-size`、`--max-num-seqs`、`--default-max-tokens`、`--enable-thinking`、`--verbose`。
+`--block-size`、`--max-num-seqs`、`--spec-k`、`--tp/--ep/--pp/--rank/--world`、
+`--default-max-tokens`、`--enable-thinking`、`--verbose`。
 
 ### coffin-quantize
 
@@ -202,7 +212,23 @@ C++ 侧的图像输入值类型在 `include/coffin/mm.hpp`（实现 `src/mm.cpp`
 * 前缀缓存键用 digest 派生的媒体 id 给块键加盐：两张占位 token 相同但内容不同的图片不会命中同一前缀。
 * `Qwen35` 前向在占位位置覆盖文本嵌入，全注意力层按三轴 mRoPE 旋转；无 mm 时走原一维 RoPE 路径，
   逐位/数值不变。`Qwen4Exp` 收到 mm 输入会抛出清晰的“尚未移植”错误。
-* 投机解码（`spec_k>0`）在 `build()` 即被拒绝；多序列并发由调度器按序列隔离 mm 载荷。
+* 投机解码（`spec_k>0`）需要单流与带 `mtp.*` 的 checkpoint；带图请求在投机开启时自动退回普通解码。
+  批量投机、MTP 与 TP/EP/PP 叠加、MTP prompt 预填暂未实现。
+
+### 分布式并行（TP / EP / PP）
+
+`ParallelConfig` 中 `world == tp * ep * pp`，rank 分解为 `tp_rank = rank % tp`、
+`ep_rank = (rank / tp) % ep`、`pp_rank = rank / (tp * ep)`。模型构建按拓扑切分权重：
+TP 切线性层输出/输入维与注意力头、EP 按专家号切 routed experts（shared expert 全复制）、
+PP 按层区间切 stage 并在前向用 `relay_send/relay_recv` 接力激活。
+
+* 库内测试可使用 `CommWorld` 起每个 rank 一个线程，线程内 `set_current_comm(&world.context(r))` 后
+  构建/前向 `Qwen35(dir, max_seq, quant, rows, cfgs[r])`；集合通信默认进程内线程总线，带 30s 超时与错误传播。
+* 单维与组合拓扑（纯 TP/EP/PP、TP×EP、TP×PP、EP×PP、TP×EP×PP）在 CPU tiny 夹具上与单卡数值对齐（1e-4）。
+* 已知限制：仅 Qwen3.5 接入并行（Qwen4-Exp 会明确报错）；通信层尚无跨进程 socket 实现，
+  CLI/server 的并行参数用于配置/校验，多 rank 实际运行需嵌入 `CommWorld` 提供线程通信上下文
+  （单进程直接以 world>1 前向会明确报错）；PP 为单 chunk 顺序接力，无多 microbatch 流水；
+  MTP 草稿头在 TP/PP 下会明确拒绝而非静默算错。
 
 已知限制：
 
@@ -218,14 +244,15 @@ C++ 侧的图像输入值类型在 `include/coffin/mm.hpp`（实现 `src/mm.cpp`
 * KV cache 的 int8 量化、int8-nk 权重、采样与调度语义与 Python 保持一致。
 * `coffin-quantize` 的量化策略比 Python 更保守（embed_tokens / lm_head / norm / conv1d / visual /
   路由门保持稠密），dense 张量在预量化目录里以 f32 存储。
-* 扩散模型的 tiny golden 由等价参考脚本生成并逐元素对拍（1e-3~1e-5 容差）；真实大权重尚未联调。
+* 扩散模型的 tiny golden 由等价参考脚本生成并逐元素对拍（1e-3~1e-5 容差）；真实大权重联调现状与
+  集群复现脚本见 [`docs/IMAGE-REAL-BENCH.md`](docs/IMAGE-REAL-BENCH.md)。
 
 ## 测试
 
-`cpp/build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **163** 条用例：
+`cpp/build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **178** 条用例：
 核心/JSON/dtype/tensor、全部 CPU 算子（对照 Python golden）、safetensors/int8 量化/权重加载（含多分片
 `index.json` 与前缀别名）、分页 KV 缓存/基数树/块管理、LLMEngine 调度与采样、Qwen3.5 稠密/MoE/Vision/MTP（golden）、
 多模态输入辅助函数与引擎端到端（注入区分、分块/整段一致、digest 前缀隔离、重复一致、纯文本回归）、
-投机解码校验闭环（Qwen3.5/Qwen4-Exp 调度，贪心一致性）、
+投机解码校验闭环（Qwen3.5/Qwen4-Exp 调度，贪心一致性）、TP/EP/PP 配置/集合通信/单维与组合数值等价、
 Qwen4-Exp（golden）、Qwen-Image 与 MOSS-Image 各模块（golden + 端到端小图 + 层跳过/二阶采样/CFG 路径）、
 分词/对话协议/OpenAI 路由、后端选择。

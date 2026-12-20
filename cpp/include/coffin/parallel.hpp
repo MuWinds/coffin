@@ -66,6 +66,14 @@ class CommContext {
   virtual void all_reduce_sum(const std::vector<float>& in,
                               std::vector<float>& out) = 0;
 
+  // 按拓扑子组做全归约：TP 组只汇总同一流水段/同一 EP 组内的 TP rank；EP 组
+  // 只汇总同一流水段/同一 TP rank 上的专家并行 rank。默认退化为全局 all_reduce，
+  // 供单维并行（纯 TP / 纯 EP）与本地单卡复用。
+  virtual void all_reduce_tp(const std::vector<float>& in,
+                             std::vector<float>& out, const ParallelConfig& pc);
+  virtual void all_reduce_ep(const std::vector<float>& in,
+                             std::vector<float>& out, const ParallelConfig& pc);
+
   // 全收集：in [n] 拼为 out [world * n]，按 rank 0..world-1 顺序排列。
   virtual void all_gather(const std::vector<float>& in,
                           std::vector<float>& out) = 0;

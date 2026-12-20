@@ -112,6 +112,13 @@ std::string join(const std::vector<std::string>& parts, const std::string& sep) 
 }
 
 int parse_args(int argc, char** argv, ServerArgs& a) {
+  // 并行拓扑默认值来自环境变量，显式 CLI 参数再覆盖。
+  coffin::ParallelConfig envpc = coffin::parallel_config_from_env();
+  a.tp = envpc.tp;
+  a.ep = envpc.ep;
+  a.pp = envpc.pp;
+  a.rank = envpc.rank;
+  a.world = envpc.world;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     std::string key;

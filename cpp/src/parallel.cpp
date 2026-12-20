@@ -59,6 +59,15 @@ struct RelaySlot {
   std::vector<float> payload;
 };
 
+// 子组集合通信槽位：按组键隔离不同 TP/EP/PP 组的并发归约，互不干扰。
+struct GroupSlot {
+  std::vector<std::vector<float>> payloads;
+  std::vector<float> result;
+  int arrived = 0;
+  int left = 0;
+  bool release = false;
+};
+
 // 可复用屏障：一代集合通信内 arrived 计数到达、release 放行；
 // 全部 left 离开后重置，进入下一代。各 rank 必须进入同一调用序列。
 struct Bus {
@@ -70,6 +79,7 @@ struct Bus {
   int left = 0;
   bool release = false;
   std::map<std::pair<int, int>, RelaySlot> relays;
+  std::map<std::string, GroupSlot> groups;
   bool error = false;
   std::string error_msg;
 };
@@ -199,6 +209,36 @@ class BusCommContext : public CommContext {
     depart(lk);
   }
 
+  void all_reduce_tp(const std::vector<float>& in, std::vector<float>& out,
+                     const ParallelConfig& pc) override {
+    if (world_ <= 1 || pc.tp <= 1) {
+      out = in;
+      return;
+    }
+    // TP 组：同一 (ep_rank, pp_rank) 下的连续 tp 个 rank。
+    const int tpr = pc.tp_rank();
+    const int base = rank_ - tpr;
+    std::vector<int> members;
+    members.reserve(pc.tp);
+    for (int i = 0; i < pc.tp; ++i) members.push_back(base + i);
+    group_all_reduce(in, out, members, tpr, "tp");
+  }
+
+  void all_reduce_ep(const std::vector<float>& in, std::vector<float>& out,
+                     const ParallelConfig& pc) override {
+    if (world_ <= 1 || pc.ep <= 1) {
+      out = in;
+      return;
+    }
+    // EP 组：固定 (tp_rank, pp_rank)，按 step=tp 取 ep 个 rank。
+    const int epr = pc.ep_rank();
+    const int base = rank_ - epr * pc.tp;
+    std::vector<int> members;
+    members.reserve(pc.ep);
+    for (int e = 0; e < pc.ep; ++e) members.push_back(base + e * pc.tp);
+    group_all_reduce(in, out, members, epr, "ep");
+  }
+
   void barrier() override {
     std::unique_lock<std::mutex> lk(bus_->mu);
     throw_if_error(lk);
@@ -269,6 +309,63 @@ class BusCommContext : public CommContext {
   int rank_;
   int world_;
 
+  // 子组全归约：members 为按组内顺序排列的全局 rank；local 是本 rank 的组内序号。
+  void group_all_reduce(const std::vector<float>& in, std::vector<float>& out,
+                        const std::vector<int>& members, int local,
+                        const char* label) {
+    const int G = static_cast<int>(members.size());
+    if (G <= 1) {
+      out = in;
+      return;
+    }
+    const int stride = members[1] - members[0];
+    const std::string key = std::string(label) + ":" +
+                            std::to_string(members.front()) + ":" +
+                            std::to_string(G) + ":" + std::to_string(stride);
+    std::unique_lock<std::mutex> lk(bus_->mu);
+    throw_if_error(lk);
+    auto& g = bus_->groups[key];
+    if (static_cast<int>(g.payloads.size()) != G) g.payloads.resize(G);
+    // 等上一代所有组员取走结果并重置后再进入下一代。
+    while (g.left != 0 && !bus_->error) {
+      if (bus_->cv.wait_for(lk, kCommTimeout) == std::cv_status::timeout) {
+        signal_error("子组集合通信等待上一代结束超时（30s）");
+        throw std::runtime_error("parallel: group collective timed out");
+      }
+    }
+    throw_if_error(lk);
+
+    g.payloads[local] = in;
+    ++g.arrived;
+    if (g.arrived == G) {
+      g.result.assign(in.size(), 0.0f);
+      for (int r = 0; r < G; ++r) {
+        const auto& p = g.payloads[r];
+        for (size_t i = 0; i < p.size(); ++i) g.result[i] += p[i];
+      }
+      g.release = true;
+      bus_->cv.notify_all();
+    } else {
+      while (!g.release && !bus_->error) {
+        if (bus_->cv.wait_for(lk, kCommTimeout) == std::cv_status::timeout) {
+          signal_error("子组集合通信等待对等 rank 超时（30s）");
+          throw std::runtime_error("parallel: group collective timed out");
+        }
+      }
+      throw_if_error(lk);
+    }
+    out = g.result;
+    ++g.left;
+    if (g.left == G) {
+      for (auto& p : g.payloads) p.clear();
+      g.result.clear();
+      g.arrived = 0;
+      g.left = 0;
+      g.release = false;
+      bus_->cv.notify_all();
+    }
+  }
+
   // 进入当前一代：等上一代所有 rank 离开（depart 已重置计数）后再计数。
   void enter(std::unique_lock<std::mutex>& lk) {
     while (bus_->left != 0) bus_->cv.wait(lk);
@@ -321,6 +418,27 @@ class BusCommContext : public CommContext {
 thread_local CommContext* g_current_comm = nullptr;
 
 }  // namespace
+
+// 默认退化：纯 TP / 纯 EP 的全局上下文本身就是一个通信组。
+void CommContext::all_reduce_tp(const std::vector<float>& in,
+                                std::vector<float>& out,
+                                const ParallelConfig& /*pc*/) {
+  all_reduce_sum(in, out);
+}
+
+void CommContext::all_reduce_ep(const std::vector<float>& in,
+                                std::vector<float>& out,
+                                const ParallelConfig& /*pc*/) {
+  all_reduce_sum(in, out);
+}
+
+void CommContext::relay_send(const std::vector<float>& /*payload*/, int /*dst*/) {
+  throw std::runtime_error("parallel: 当前通信件不支持 relay_send");
+}
+
+void CommContext::relay_recv(std::vector<float>& /*out*/, int /*src*/) {
+  throw std::runtime_error("parallel: 当前通信件不支持 relay_recv");
+}
 
 // ---------------------------------------------------------------------------
 // ParallelConfig

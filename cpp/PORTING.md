@@ -101,11 +101,11 @@ C++ 实现是独立成体系的：不依赖 Python 运行时、不提供 Python 
 | Qwen4-Exp 模型族 | ✅ | 🟡 P0 文本主链路完成并注册（`qwen4exp`）：config、GatedResidual 多流残差、分组零中心 RMSNorm、GDN、稠密 GQA 回退、MoE、RoPE、PagedKVCache、snapshot/restore；tiny golden 20/20 token 一致（参考为同公式 torch 镜像）。MTP 草稿头按 `mtp.py` 规格装载（两条投影分支 + 一层草稿 decoder + 末端 mixer，注意力走稠密 GQA 回退），缺 `mtp.*` 权重时清晰报错；**QSA 稀疏 indexer、ngram/PLE、vision 未实现；MTP 草稿步无夹具数值对拍，attention 层为稠密回退** |
 | Qwen-Image 扩散管线 | ✅ | 🟡 调度器 / VAE / DiT / Text（纯文本塔）对齐 tiny golden；`Pipeline::t2i` 端到端出图（`coffin-qwenimage`，复用 `coffin::Tokenizer`）；**已实现**：多分片 safetensors（`index.json` + glob）、`model.` 前缀别名、tokenizer 多路径回退、负向提示/CFG 双分支；`i2i` 为简化路径（VAE latent 条件）。**未实现**：Qwen3-VL 视觉塔/patch merger/图像槽位；真实大权重未在本机/集群联调（见 `docs/IMAGE-REAL-BENCH.md`） |
 | MOSS-Image 扩散管线 | ✅ | 🟡 Scheduler / TextTower / DiT / VAE / Pipeline 对齐 tiny golden；`coffin-mossimage` CLI。**已实现**：多分片加载（`index.json` + glob）、`model.` 前缀别名、`skip_layer` 真跳过（uncond 分支跳块）、`multistep2` 二阶采样器接入管线/CLI、tokenizer 多路径回退；真实大权重未在本机/集群联调（见 `docs/IMAGE-REAL-BENCH.md`） |
-| TP / EP / PP 分布式并行、运行时 socket 分层 | ✅ | ⏳ 未迁移（服务端进程内嵌引擎） |
-| 分桶图捕获、GPU 性能优化 | ✅ | ⏳ 未迁移（`capture/graph_ready` 保留空实现） |
+| TP / EP / PP 分布式并行、运行时 socket 分层 | ✅ | 🟡 Qwen3.5 已接入 TP/EP/PP 与组合拓扑（进程内多 rank 线程总线、all-reduce/all-gather/all-to-all/relay、权重切分；CPU tiny 夹具 1e-4 数值对齐）。CLI/server 支持 `--tp/--ep/--pp/--rank/--world` 与 `COFFIN_*` 环境变量；**跨进程 socket 传输、多 microbatch 流水、Qwen4-Exp 并行、MTP 并行未实现**（不支持的组合会明确报错） |
+| 分桶图捕获、GPU 性能优化 | ✅ | 🟡 CoreX/HIP 已做权重/scale 设备驻留缓存、激活缓冲复用、整批 GEMM、设备 mRoPE、多 token prefill 注意力与 record 单行修正（`weight_cache.hpp` + CPU 回退测试 + `bench_backend` 探针）；**未在真机 GPU/SDK 上编译验证，图捕获（`capture/graph_ready`）仍为空实现，模型层 chunk 批量前向未接线** |
 
-测试基线：`coffin-tests` 共 145 条用例全部通过（CPU 默认构建，含缓存簿记、批量接口 CPU 回退与投机解码）。
-HIP/CoreX 的 GPU 路径与真实大权重推理属于未验证区域，已在各自 README 与上表标注。
+测试基线：`coffin-tests` 共 178 条用例全部通过（CPU 默认构建，含多模态、投机解码、TP/EP/PP 单维与组合、缓存簿记与批量接口 CPU 回退对照）。
+HIP/CoreX 的 GPU 路径与真实大权重推理属于未验证区域，已在各自 README、`docs/IMAGE-REAL-BENCH.md` 与上表标注。
 
 ## 头文件速览（实现前先读）
 

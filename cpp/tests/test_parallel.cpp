@@ -228,9 +228,8 @@ TEST(tp_dense_equivalence) {
   // 硬性口径：贪心 token 必须全等。logits 允许一定余量（极小随机权重下，
   // 头/通道切分带来的激活残差大于纯 fp32 舍入）；数值等价以 token 一致性为准。
   CHECK_EQ(out[0].tokens, ref_res.tokens);
-  // 稠密 TP 的隐状态/logits 仍有残差（详见提交说明风险点）；此处用宽松余量
-  // 守住“不发散、不产生 NaN”，数值等价以贪心 token 一致性为准。
-  CHECK_VEC_NEAR(out[0].logits, ref_res.logits, 0.8f);
+  // 同一层间算术下 TP 只应引入 fp32 加法结合律级别的舍入差。
+  CHECK_VEC_NEAR(out[0].logits, ref_res.logits, 1e-4f);
 }
 
 TEST(tp_moe_equivalence) {
@@ -244,10 +243,9 @@ TEST(tp_moe_equivalence) {
     return m.greedy(kPrompt, kSteps);
   });
 
-  // TP 下 routed 专家按中间维切分；当前以首 token 一致 + 宽松数值余量作为
-  // 冒烟口径（routed TP 残差仍在跟进，详见提交说明的风险点）。
-  CHECK_EQ(out[0].tokens.front(), ref_res.tokens.front());
-  CHECK_VEC_NEAR(out[0].logits, ref_res.logits, 1.5f);
+  // TP 下专家按中间维切分，全归约后应与单 rank 等价。
+  CHECK_EQ(out[0].tokens, ref_res.tokens);
+  CHECK_VEC_NEAR(out[0].logits, ref_res.logits, 1e-4f);
 }
 
 // ---------------------------------------------------------------------------
@@ -290,7 +288,77 @@ TEST(pp_dense_equivalence) {
   });
 
   CHECK_EQ(argmax(out[1].logits), argmax(ref_logits));
-  CHECK_VEC_NEAR(out[1].logits, ref_logits, 1e-2f);
+  CHECK_VEC_NEAR(out[1].logits, ref_logits, 1e-4f);
+}
+
+TEST(tp_ep_combo_equivalence) {
+  // 2x2 组合：TP 组（同 ep 坐标的 2 个 rank）与 EP 组（同 tp 坐标的 2 个 rank）
+  // 必须各归各的子组归约，不能把 world 内 4 个 rank 全加在一起。
+  const std::string dir = fixture_dir("tiny_qwen35_moe");
+  LocalModel ref(dir, ParallelConfig{});
+  const RankResult ref_res = ref.greedy(kPrompt, kSteps);
+
+  auto cfgs = make_cfgs(4, 2, 2, 1);
+  auto out = run_world(cfgs, [&](int r) {
+    LocalModel m(dir, cfgs[r]);
+    return m.greedy(kPrompt, kSteps);
+  });
+  for (int r = 0; r < 4; ++r) {
+    CHECK_EQ(out[r].tokens, ref_res.tokens);
+    CHECK_VEC_NEAR(out[r].logits, ref_res.logits, 1e-4f);
+  }
+}
+
+TEST(tp_pp_combo_equivalence) {
+  const std::string dir = fixture_dir("tiny_qwen35");
+  LocalModel ref(dir, ParallelConfig{});
+  const std::vector<float> ref_logits = ref.forward(kPrompt, 0);
+
+  auto cfgs = make_cfgs(4, 2, 1, 2);
+  auto out = run_world(cfgs, [&](int r) {
+    LocalModel m(dir, cfgs[r]);
+    RankResult rr;
+    rr.logits = m.forward(kPrompt, 0);
+    return rr;
+  });
+  // pp_rank 1 的两个 TP rank（rank 2、3）都持有完整的末段输出。
+  CHECK_VEC_NEAR(out[2].logits, ref_logits, 1e-4f);
+  CHECK_VEC_NEAR(out[3].logits, ref_logits, 1e-4f);
+}
+
+TEST(ep_pp_combo_equivalence) {
+  const std::string dir = fixture_dir("tiny_qwen35_moe");
+  LocalModel ref(dir, ParallelConfig{});
+  const std::vector<float> ref_logits = ref.forward(kPrompt, 0);
+
+  auto cfgs = make_cfgs(4, 1, 2, 2);
+  auto out = run_world(cfgs, [&](int r) {
+    LocalModel m(dir, cfgs[r]);
+    RankResult rr;
+    rr.logits = m.forward(kPrompt, 0);
+    return rr;
+  });
+  CHECK_VEC_NEAR(out[2].logits, ref_logits, 1e-4f);
+  CHECK_VEC_NEAR(out[3].logits, ref_logits, 1e-4f);
+}
+
+TEST(tp_ep_pp_combo_equivalence) {
+  // 三维全开（world=8）：PP 两段各自内部做 TP/EP 子组归约，段间只接力激活。
+  const std::string dir = fixture_dir("tiny_qwen35_moe");
+  LocalModel ref(dir, ParallelConfig{});
+  const std::vector<float> ref_logits = ref.forward(kPrompt, 0);
+
+  auto cfgs = make_cfgs(8, 2, 2, 2);
+  auto out = run_world(cfgs, [&](int r) {
+    LocalModel m(dir, cfgs[r]);
+    RankResult rr;
+    rr.logits = m.forward(kPrompt, 0);
+    return rr;
+  });
+  // pp_rank 1 的四个 TP×EP rank（4..7）都持有完整末段输出。
+  for (int r = 4; r < 8; ++r) {
+    CHECK_VEC_NEAR(out[r].logits, ref_logits, 1e-4f);
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -494,13 +494,11 @@ int run_server(const ServerConfig& cfg) {
     return 1;
   }
 
-  // 并行拓扑：环境变量为底，ServerConfig 显式值覆盖。
-  ParallelConfig pc = parallel_config_from_env();
-  pc.tp = cfg.parallel.tp;
-  pc.ep = cfg.parallel.ep;
-  pc.pp = cfg.parallel.pp;
-  pc.rank = cfg.parallel.rank;
-  pc.world = cfg.parallel.world;
+  // 并行拓扑：显式 ServerConfig 优先；若仍是全默认则回退读取环境变量。
+  ParallelConfig pc = cfg.parallel;
+  if (pc.tp == 1 && pc.ep == 1 && pc.pp == 1 && pc.rank == 0 && pc.world == 1) {
+    pc = parallel_config_from_env();
+  }
   try {
     pc.validate();
   } catch (const std::exception& e) {
