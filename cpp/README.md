@@ -1,0 +1,189 @@
+# coffin.cpp
+
+coffin 推理引擎的 C++17 重写，参照 llama.cpp 的工程形态：一个自包含的静态库
+`libcoffin` + 若干命令行工具，**零第三方依赖**（只用 C++17 标准库与系统 socket）。
+C++ 实现独立成体系，不依赖 Python 运行时，也不提供 Python 绑定/兼容层。
+
+```powershell
+cpp/build/bin/coffin-cli        -m <model_dir> -p "你好" -n 128     # 文本生成 / 对话 / 查看模型信息
+cpp/build/bin/coffin-server     -m <model_dir> --port 8080          # OpenAI 兼容 HTTP/SSE 服务
+cpp/build/bin/coffin-quantize   --input <raw_ckpt> --output <dir>   # 离线 int8-nk 权重预量化
+cpp/build/bin/coffin-qwenimage  -m <model_dir> --prompt "..." --out x.png   # Qwen-Image 文生图/图生图
+cpp/build/bin/coffin-mossimage  -m <model_dir> --prompt "..." --out x.png   # MOSS-Image 文生图
+cpp/build/bin/coffin-tests                                          # 单元测试（127 条，golden 对齐参考实现）
+```
+
+## 特性
+
+* **完整的主机侧引擎**：分页 KV 池（int8 per-head KV + fp32 scale）、基数前缀树（RadixCache，
+  带线性注意力状态快照）、块引用计数、分块预填充、抢占、贪心/温度/top-k/top-p/presence-penalty 采样、
+  请求超时、OpenAI 兼容 HTTP/SSE 服务、字节级 BPE 分词与 ChatML / think / tool_call 解析。
+* **三种计算后端**（`include/coffin/backend.hpp` 的 `Backend` 纯虚接口 + 运行时选择）：
+  * `cpu`：内置单线程 fp32 参考后端（默认，已完整验证）。
+  * `hip`：AMD HIP 后端，`src/backend_hip.cpp` + `backends/hip/*.hip` 内核，覆盖全部 16 个算子。
+    需 `-DCOFFIN_ENABLE_HIP=ON` 且本机有 HIP 工具链才会编入；**代码已完成，尚未在 GPU 上编译/验证**。
+  * `corex`：CoreX 设备后端，`src/backend_corex.cpp` + `backends/corex/**`（15 个内核 + `mrope_apply` 宿主回退）。
+    需 `-DCOFFIN_ENABLE_COREX=ON` 与 CoreX SDK；**代码已完成，尚未在设备上编译/验证**。
+  * 选择方式：CLI/server 的 `--backend cpu|hip|corex`，或环境变量 `COFFIN_BACKEND`（默认 `cpu`）。
+    未编入的加速后端会返回清晰报错并列出可用后端。
+* **模型族**（`coffin/models/` 全部四族均已移植到 C++）：
+  * **Qwen3.5**（`qwen35.hpp` / `qwen35.cpp`）：GDN 线性注意力 + GQA 全注意力 + partial RoPE + output gate；
+    稠密与 **MoE**（router top-k、shared expert、routed experts）前向、tied/untied `lm_head`；
+    模型侧 **MTP**（`has_mtp()` / `mtp_step()`）与独立 **VisionTower**（`qwen35_vision.hpp`）。
+  * **Qwen4-Exp**（`qwen4exp.hpp` / `qwen4exp.cpp`，架构键 `qwen4exp`）：config、GatedResidual 多流残差、
+    分组零中心 RMSNorm、GDN、全注意力、MoE、RoPE、PagedKVCache、线性状态 snapshot/restore；已注册到
+    `create_model()`。现状：主链路完成并通过 tiny golden；QSA 稀疏 indexer、ngram/PLE、MTP、vision 未实现
+    （注意力走稠密 GQA 回退）。
+  * **Qwen-Image-2.1**（`qwenimage.hpp` + `qwenimage/*.hpp`）：FlowMatch 调度器、文本塔（纯文本）、
+    32 层 single-stream DiT、VAE 编解码、`Pipeline::t2i()` 端到端（含内置 BPE 分词）、`i2i` 简化路径、
+    最小 PNG/PPM 图像 IO；`coffin-qwenimage` CLI。缺口：Qwen3-VL 视觉塔/patch merger/图像槽位。
+  * **MOSS-Image**（`mossimage*.hpp`）：FlowMatch V2 调度器、TextTower、adaLN DiT、FLUX.2 VAE 解码器、
+    `Pipeline` 出图与 PNG/PPM 图像 IO；`coffin-mossimage` CLI。缺口：真实大权重/分片加载与部分跳过层优化。
+* **权重**：直接读 BF16/F16/F32 safetensors；`int8-nk`（每输出行一个 fp32 scale 的对称 int8）
+  内存权重或磁盘预量化目录（`quant_index.json`，格式 `coffin-int8-nk-v1`，与 Python 版 `quant_disk.py` 兼容）。
+
+各模型/后端详细的完成度、数值口径与未迁移清单见 [`PORTING.md`](PORTING.md) 以及
+`backends/hip/README.md`、`backends/corex/README.md`。
+
+## 构建
+
+要求：CMake ≥ 3.16，支持 C++17 的编译器（GCC 9+ / Clang 10+ / MSVC 2019+），Ninja 可选。
+
+```powershell
+# Windows (MSYS2 UCRT64 g++)
+$env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+cmake --build cpp/build
+ctest --test-dir cpp/build --output-on-failure
+```
+
+```bash
+# Linux / macOS
+cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build cpp/build
+ctest --test-dir cpp/build --output-on-failure
+```
+
+构建产物：`cpp/build/libcoffin.a`、`cpp/build/bin/{coffin-cli,coffin-server,coffin-quantize,coffin-qwenimage,coffin-mossimage,coffin-tests}`。
+
+CMake 选项：
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `COFFIN_BUILD_TOOLS` | ON | 构建命令行工具 |
+| `COFFIN_BUILD_TESTS` | ON | 构建 `coffin-tests` |
+| `COFFIN_NATIVE` | OFF | `-march=native` |
+| `COFFIN_ENABLE_HIP` | OFF | 编入 HIP 后端（需 HIP 工具链，见 `backends/hip/README.md`） |
+| `COFFIN_ENABLE_COREX` | OFF | 编入 CoreX 后端（需 CoreX SDK，见 `backends/corex/README.md`） |
+
+## 用法
+
+### coffin-cli
+
+```text
+-m, --model <dir>          模型目录（config.json + safetensors / 预量化目录 / tokenizer.json）
+-p, --prompt <text>        单次生成提示词（缺省从 stdin 读一行）
+-n, --n-predict <N>        生成 token 上限（默认 64）
+    --temp <f>             采样温度（默认 0 = 贪心）
+    --top-p <f> / --top-k <N>
+    --presence-penalty <f> presence penalty
+    --max-seq <N>          上下文长度（默认 4096）
+    --quant / --no-quant   原始 checkpoint 是否在内存量化成 int8-nk（默认开启）
+    --prefix-cache / --no-prefix-cache   基数前缀缓存（默认开启）
+    --num-blocks <N>       分页 KV 池块数（默认 ceil(max_seq/block_size)）
+    --block-size <N>       每块 token 数（默认 64）
+    --max-num-seqs <N>     并发序列上限
+    --system <text>        --chat 的系统提示
+    --chat                 多轮对话（读 stdin 逐行）
+    --stream               流式打印
+    --info                 打印模型信息（架构/词表/层数/量化状态/当前后端）后退出
+    --arch <name>          覆盖架构自动识别（qwen3_5 / qwen4exp）
+    --backend <name>       cpu | hip | corex（默认读 COFFIN_BACKEND，否则 cpu）
+    --seed <N>             预留（当前采样器未使用）
+```
+
+### coffin-server（OpenAI 兼容）
+
+```powershell
+cpp/build/bin/coffin-server -m C:\models\qwen3.5-4b --host 127.0.0.1 --port 8080 --max-seq 8192 --backend cpu
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d `
+  '{"model":"qwen","messages":[{"role":"user","content":"你好"}],"stream":true}'
+```
+
+路由：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（`stream: true` 走 SSE）。
+其它参数：`--backend`、`--quant/--no-quant`、`--prefix-cache/--no-prefix-cache`、`--num-blocks`、
+`--block-size`、`--max-num-seqs`、`--default-max-tokens`、`--enable-thinking`、`--verbose`。
+
+### coffin-quantize
+
+```powershell
+cpp/build/bin/coffin-quantize --input .\Qwen3.5-4B --output .\Qwen3.5-4B-int8 [--include-vision] [--shard-bytes N]
+```
+
+输出目录含 `quant_index.json` + `quant-000NN-of-000MM.safetensors`（可量化的 2-D 投影写成
+`<key>` int8 `[N, K]` 与 `<key>#scale` fp32 `[N]`，不可量化张量以 fp32 原样写入），并复制
+`config.json` 以及存在的 `tokenizer.json / tokenizer_config.json / generation_config.json` 等附属文件，
+使输出目录可直接被 `coffin-cli` / `coffin-server` 加载。
+
+### coffin-qwenimage / coffin-mossimage
+
+```powershell
+cpp/build/bin/coffin-qwenimage -m .\Qwen-Image-2.1 --prompt "a red fox in snow" `
+    --size 1024x1024 --steps 4 --seed 7 --out fox.png [--image src.png] [--negative "..."]
+cpp/build/bin/coffin-mossimage -m .\MOSS-Image --prompt "a cat" `
+    --height 512 --width 512 --steps 20 --seed 7 --guidance 3.0 --out cat.png
+```
+
+输出格式按 `--out` 扩展名选择 `.png`（内置 zlib stored 块 + CRC32/Adler32）或 `.ppm`。
+两者均有 `tests/fixtures/*_tiny` 小夹具可供冒烟（`coffin-qwenimage` 支持 tiny 端到端出图；
+`coffin-mossimage` 需要模型目录内带 `tokenizer/tokenizer.json`）。
+
+## 作为 C++ 库嵌入
+
+```cpp
+#include "coffin/engine.hpp"
+#include "coffin/model.hpp"
+#include "coffin/tokenizer.hpp"
+#include "coffin/backend_registry.hpp"
+
+coffin::select_backend("cpu");          // 或 "hip" / "corex"
+
+coffin::EngineConfig cfg;
+cfg.model_dir = "path/to/model";
+cfg.max_seq = 4096;
+cfg.prefix_cache = true;
+cfg.finalize();
+
+auto model = coffin::create_model(cfg.model_dir, cfg.max_seq, /*quant=*/true);
+coffin::LLMEngine engine(cfg, std::move(model));
+engine.build();
+
+auto tok = coffin::Tokenizer::load(cfg.model_dir);
+auto prompt = tok.encode("你好", /*add_special=*/false);
+
+coffin::SamplingParams sp;
+sp.max_tokens = 128;
+sp.temperature = 0.0;  // greedy
+auto out = engine.generate(prompt, sp);
+std::string text = tok.decode(out, /*skip_special=*/true);
+```
+
+更底层地，`coffin::Qwen35` / `coffin::Qwen4Exp` 实现 `coffin::Model`：
+`enable_paging()` → `forward(ForwardRequest{tokens, start_pos, row, slot_row})` → last-token logits，
+以及 `snapshot_linear_state()/restore_linear_state()`。
+
+## 与 Python 实现的数值口径差异
+
+* C++ 全部使用 **fp32 激活**计算；Python 参考后端用 bf16 激活。算子级误差约 1e-5~1e-4，
+  端到端 logits 误差约 1e-2 量级；tiny golden 测试逐 token/逐元素对齐参考实现。
+* KV cache 的 int8 量化、int8-nk 权重、采样与调度语义与 Python 保持一致。
+* `coffin-quantize` 的量化策略比 Python 更保守（embed_tokens / lm_head / norm / conv1d / visual /
+  路由门保持稠密），dense 张量在预量化目录里以 f32 存储。
+* 扩散模型的 tiny golden 由等价参考脚本生成并逐元素对拍（1e-3~1e-5 容差）；真实大权重尚未联调。
+
+## 测试
+
+`cpp/build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **127** 条用例：
+核心/JSON/dtype/tensor、全部 CPU 算子（对照 Python golden）、safetensors/int8 量化/权重加载、
+分页 KV 缓存/基数树/块管理、LLMEngine 调度与采样、Qwen3.5 稠密/MoE/Vision/MTP（golden）、Qwen4-Exp（golden）、
+Qwen-Image 与 MOSS-Image 各模块（golden + 端到端小图）、分词/对话协议/OpenAI 路由、后端选择。

@@ -1,0 +1,851 @@
+// Coffin.cpp -- Qwen3.5 dense model family implementation.
+// Ports models/qwen35/{model,blocks,linear_attn,full_attn}.py (C++17, fp32 activations).
+
+#include "coffin/qwen35.hpp"
+
+#include "coffin/backend.hpp"
+#include "coffin/kv_cache.hpp"
+#include "coffin/model.hpp"
+#include "coffin/ops.hpp"
+#include "coffin/tensor.hpp"
+#include "coffin/weights.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace coffin {
+
+namespace {
+
+constexpr float kRmsEps = 1e-6f;
+
+std::string join_path(const std::string& prefix, const std::string& suffix) {
+  return prefix + suffix;
+}
+
+LinearWeight proj(const WeightStore& ws, const std::string& name) {
+  return LinearWeight::from_store(ws, name);
+}
+
+// Dense f32 copy of a checkpoint tensor (dequantises int8-nk on demand).
+std::vector<float> dense_f32(const WeightStore& ws, const std::string& name) {
+  return ws.tensor(name).to_f32_vec();
+}
+
+// out[n] = sum_k x[k] * W[n, k] for a row-major [N, K] dense weight slice at base.
+void proj_slice(const float* base, int64_t N, int64_t K, const float* x, float* out) {
+  for (int64_t n = 0; n < N; ++n) {
+    const float* w = base + n * K;
+    float acc = 0.0f;
+    for (int64_t k = 0; k < K; ++k) acc += x[k] * w[k];
+    out[n] = acc;
+  }
+}
+
+}  // namespace
+
+struct Qwen35::Impl {
+  Qwen35Config cfg;
+  std::string model_dir;
+  int max_seq = 0;
+  int rows = 1;
+
+  TiedEmbedding embed;
+  TiedEmbedding lm_head;
+  bool head_tied = true;
+  bool has_lm_head = false;
+  RMSNorm final_norm;
+
+  struct FullLayer {
+    LinearWeight qkv;  // fused q_proj, k_proj, v_proj (N order: qg, k, v)
+    LinearWeight o_proj;
+    RMSNorm q_norm;
+    RMSNorm k_norm;
+  };
+
+  struct LinearLayer {
+    // fused in_proj_qkv, in_proj_z, in_proj_b, in_proj_a (N order)
+    LinearWeight qkvzb_a;
+    LinearWeight out_proj;
+    RMSNormGated norm;
+    Tensor conv_w;  // [conv_dim, kernel]
+    std::vector<float> A_log;
+    std::vector<float> dt_bias;
+    std::vector<float> neg_expA;
+    float qscale = 0.0f;
+    int kdim = 0;
+    int vdim = 0;
+    int conv_dim = 0;
+    int num_k = 0;
+    int num_v = 0;
+    int dk = 0;
+    int dv = 0;
+    int kernel = 0;
+    int state_idx = -1;  // index into linear_states_ (per row)
+  };
+
+  struct Layer {
+    std::string type;
+    RMSNorm in_ln;
+    RMSNorm post_ln;
+    bool is_moe = false;
+    // Dense MLP (gate + up fused, then down).
+    LinearWeight gate_up;
+    LinearWeight down;
+    // SparseMoE block (cfg.num_experts > 0).
+    LinearWeight router;          // [E, H] dense
+    LinearWeight shared_gate_up;  // [2S, H] fused shared gate/up
+    LinearWeight shared_down;      // [H, S]
+    std::vector<float> shared_gate_w;  // [H] shared-expert gate weights
+    int num_experts = 0;
+    int top_k = 0;
+    int inter = 0;          // routed expert intermediate I
+    int shared_inter = 0;   // shared expert intermediate S
+    // Dense expert stacks, row-major [E, N, K]:
+    //   gate_up_stack [E, 2I, H], down_stack [E, H, I].
+    std::vector<float> gate_up_stack;
+    std::vector<float> down_stack;
+    FullLayer full;
+    LinearLayer lin;
+  };
+
+  std::vector<Layer> layers;
+
+  // MTP (multi-token prediction) draft head, present when the checkpoint has
+  // ``mtp.fc.weight``. Owns a second KV pool for its single full-attn layer.
+  struct MTPHead {
+    RMSNorm pre_emb;
+    RMSNorm pre_hid;
+    RMSNorm in_ln;
+    RMSNorm post_ln;
+    RMSNorm norm;
+    LinearWeight fc;  // [H, 2H]
+    FullLayer full;
+    LinearWeight gate_up;
+    LinearWeight down;
+    int seq_len = 0;
+  };
+  std::unique_ptr<MTPHead> mtp;
+  std::unique_ptr<PagedKVCache> mtp_kv;
+
+  std::unique_ptr<PagedKVCache> kv;
+  // Per global layer: full-attn pool layer index, -1 for linear-attention layers.
+  std::vector<int> full_pool_of_layer;
+
+  // Per-row linear-attention state.
+  struct LinearState {
+    std::vector<float> conv;        // [conv_dim, kernel-1]
+    std::vector<float> recurrent;   // [num_v, dk, dv]
+  };
+  std::vector<LinearState> linear_states;  // rows * n_linear
+  int n_linear = 0;
+
+  // RoPE tables [max_seq, rotary_dim] fp32.
+  std::vector<float> cos_table;
+  std::vector<float> sin_table;
+
+  bool paging_enabled = false;
+};
+
+// ---------------------------------------------------------------------------
+// Config parsing
+// ---------------------------------------------------------------------------
+
+Qwen35Config Qwen35Config::from_json(const Json& text_config) {
+  Qwen35Config c;
+  c.hidden_size = text_config.get_int("hidden_size", 0);
+  c.vocab_size = text_config.get_int("vocab_size", 0);
+  c.num_hidden_layers = text_config.get_int("num_hidden_layers", 0);
+  c.num_attention_heads = text_config.get_int("num_attention_heads", 0);
+  c.num_key_value_heads = text_config.get_int("num_key_value_heads", 0);
+
+  c.head_dim = text_config.get_int("head_dim", 0);
+  if (c.head_dim <= 0) {
+    if (c.num_attention_heads > 0) c.head_dim = c.hidden_size / c.num_attention_heads;
+  }
+
+  c.intermediate_size = text_config.get_int("intermediate_size", 0);
+
+  c.linear_num_key_heads = text_config.get_int("linear_num_key_heads", 0);
+  c.linear_num_value_heads = text_config.get_int("linear_num_value_heads", 0);
+  c.linear_key_head_dim = text_config.get_int("linear_key_head_dim", 0);
+  c.linear_value_head_dim = text_config.get_int("linear_value_head_dim", 0);
+  c.linear_conv_kernel_dim = text_config.get_int("linear_conv_kernel_dim", 4);
+
+  Json rope;
+  if (text_config.contains("rope_parameters") && text_config["rope_parameters"].is_object()) {
+    rope = text_config["rope_parameters"];
+  } else {
+    rope = text_config;
+  }
+  c.rope_theta = rope.get_number("rope_theta", 10000000.0);
+  c.partial_rotary_factor = rope.get_number("partial_rotary_factor", 0.25);
+  c.rotary_dim = static_cast<int>(static_cast<double>(c.head_dim) * c.partial_rotary_factor);
+
+  c.tie_word_embeddings = text_config.get_bool("tie_word_embeddings", true);
+
+  c.num_experts = text_config.get_int("num_experts", 0);
+  c.num_experts_per_tok = text_config.get_int("num_experts_per_tok", 0);
+  c.moe_intermediate_size = text_config.get_int("moe_intermediate_size", 0);
+  c.shared_expert_intermediate_size = text_config.get_int("shared_expert_intermediate_size", 0);
+
+  c.has_vision = text_config.contains("vision_config");
+  c.has_mtp = text_config.contains("mtp") || text_config.contains("mtp.fc.weight");
+
+  if (text_config.contains("layer_types") && text_config["layer_types"].is_array()) {
+    for (const Json& t : text_config["layer_types"].items()) {
+      const std::string s = t.as_string("");
+      if (s != "linear_attention" && s != "full_attention") {
+        throw std::runtime_error("Qwen35Config: unknown layer type '" + s + "'");
+      }
+      c.layer_types.push_back(s);
+    }
+  }
+  if (static_cast<int>(c.layer_types.size()) != c.num_hidden_layers) {
+    throw std::runtime_error("Qwen35Config: layer_types length (" +
+                             std::to_string(c.layer_types.size()) + ") != num_hidden_layers (" +
+                             std::to_string(c.num_hidden_layers) + ")");
+  }
+
+  if (c.num_experts > 0) {
+    if (c.num_experts_per_tok <= 0) {
+      throw std::runtime_error("Qwen35Config: MoE checkpoint needs num_experts_per_tok > 0");
+    }
+    if (c.moe_intermediate_size <= 0) {
+      throw std::runtime_error("Qwen35Config: MoE checkpoint needs moe_intermediate_size > 0");
+    }
+    if (c.num_experts_per_tok > c.num_experts) {
+      throw std::runtime_error("Qwen35Config: num_experts_per_tok (" +
+                               std::to_string(c.num_experts_per_tok) + ") > num_experts (" +
+                               std::to_string(c.num_experts) + ")");
+    }
+  }
+
+  return c;
+}
+
+// ---------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------
+
+void Qwen35::build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
+                   const std::string& model_dir, int max_seq, int rows) {
+  im.cfg = cfg;
+  im.model_dir = model_dir;
+  im.max_seq = max_seq;
+  im.rows = std::max(1, rows);
+
+  const std::string base = "model.language_model.";
+  im.embed = TiedEmbedding::from_store(weights, join_path(base, "embed_tokens.weight"));
+
+  const bool has_lm_head = weights.has("lm_head.weight");
+  im.has_lm_head = has_lm_head;
+  im.cfg.has_lm_head = has_lm_head;
+  if (has_lm_head) {
+    im.lm_head = TiedEmbedding::from_store(weights, "lm_head.weight");
+    im.head_tied = false;
+  } else {
+    im.lm_head = im.embed;
+    im.head_tied = true;
+  }
+
+  im.final_norm = RMSNorm::from_zero_centered(weights.tensor(join_path(base, "norm.weight")));
+
+  int full_idx = 0;
+  int lin_idx = 0;
+  for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+    Impl::Layer layer;
+    const std::string p = join_path(base, "layers." + std::to_string(i) + ".");
+    layer.type = cfg.layer_types[i];
+
+    layer.in_ln = RMSNorm::from_zero_centered(weights.tensor(join_path(p, "input_layernorm.weight")));
+    layer.post_ln = RMSNorm::from_zero_centered(
+        weights.tensor(join_path(p, "post_attention_layernorm.weight")));
+
+    if (cfg.num_experts > 0) {
+      layer.is_moe = true;
+      const int H = cfg.hidden_size;
+      const int E = cfg.num_experts;
+      const int I = cfg.moe_intermediate_size;
+      layer.num_experts = E;
+      layer.top_k = cfg.num_experts_per_tok;
+      layer.inter = I;
+      layer.router = proj(weights, join_path(p, "mlp.gate.weight"));
+      layer.shared_gate_up = LinearWeight::concat(
+          {proj(weights, join_path(p, "mlp.shared_expert.gate_proj.weight")),
+           proj(weights, join_path(p, "mlp.shared_expert.up_proj.weight"))});
+      layer.shared_down = proj(weights, join_path(p, "mlp.shared_expert.down_proj.weight"));
+      layer.shared_gate_w = dense_f32(weights, join_path(p, "mlp.shared_expert_gate.weight"));
+      layer.shared_inter = static_cast<int>(layer.shared_down.k);
+
+      const std::string gu_stack = join_path(p, "mlp.experts.gate_up_stack");
+      if (weights.has(gu_stack)) {
+        layer.gate_up_stack = dense_f32(weights, gu_stack);
+        layer.down_stack = dense_f32(weights, join_path(p, "mlp.experts.down_stack"));
+      } else {
+        layer.gate_up_stack.assign(static_cast<size_t>(E) * 2 * I * H, 0.0f);
+        layer.down_stack.assign(static_cast<size_t>(E) * H * I, 0.0f);
+        for (int e = 0; e < E; ++e) {
+          const std::string ep = join_path(p, "mlp.experts." + std::to_string(e) + ".");
+          std::vector<float> gate = dense_f32(weights, join_path(ep, "gate_proj.weight"));
+          std::vector<float> up = dense_f32(weights, join_path(ep, "up_proj.weight"));
+          std::vector<float> down = dense_f32(weights, join_path(ep, "down_proj.weight"));
+          float* gu = layer.gate_up_stack.data() + static_cast<size_t>(e) * 2 * I * H;
+          std::memcpy(gu, gate.data(), static_cast<size_t>(I) * H * sizeof(float));
+          std::memcpy(gu + static_cast<size_t>(I) * H, up.data(),
+                      static_cast<size_t>(I) * H * sizeof(float));
+          std::memcpy(layer.down_stack.data() + static_cast<size_t>(e) * H * I,
+                      down.data(), static_cast<size_t>(H) * I * sizeof(float));
+        }
+      }
+    } else {
+      layer.gate_up = LinearWeight::concat(
+          {proj(weights, join_path(p, "mlp.gate_proj.weight")),
+           proj(weights, join_path(p, "mlp.up_proj.weight"))});
+      layer.down = proj(weights, join_path(p, "mlp.down_proj.weight"));
+    }
+
+    if (layer.type == "linear_attention") {
+      Impl::LinearLayer& lin = layer.lin;
+      lin.qkvzb_a = LinearWeight::concat(
+          {proj(weights, join_path(p, "linear_attn.in_proj_qkv.weight")),
+           proj(weights, join_path(p, "linear_attn.in_proj_z.weight")),
+           proj(weights, join_path(p, "linear_attn.in_proj_b.weight")),
+           proj(weights, join_path(p, "linear_attn.in_proj_a.weight"))});
+      lin.out_proj = proj(weights, join_path(p, "linear_attn.out_proj.weight"));
+
+      // Gated RMSNorm keeps the raw per-head gain (standard RMSNorm, not zero-centred).
+      const Tensor& nw = weights.tensor(join_path(p, "linear_attn.norm.weight"));
+      lin.norm.gain = nw.to_f32_vec();
+      lin.norm.width = lin.norm.gain.size();
+
+      const Tensor& conv = weights.tensor(join_path(p, "linear_attn.conv1d.weight"));
+      const int64_t conv_dim = conv.shape()[0];
+      int64_t kernel = cfg.linear_conv_kernel_dim;
+      if (conv.dim() == 3) kernel = conv.shape()[2];
+      lin.conv_w = Tensor::from_f32(conv.to_f32_vec(), {conv_dim, kernel});
+
+      lin.A_log = weights.tensor(join_path(p, "linear_attn.A_log")).to_f32_vec();
+      lin.dt_bias = weights.tensor(join_path(p, "linear_attn.dt_bias")).to_f32_vec();
+      lin.neg_expA.resize(lin.A_log.size());
+      for (size_t j = 0; j < lin.A_log.size(); ++j) {
+        lin.neg_expA[j] = -std::exp(lin.A_log[j]);
+      }
+
+      lin.num_k = cfg.linear_num_key_heads;
+      lin.num_v = cfg.linear_num_value_heads;
+      lin.dk = cfg.linear_key_head_dim;
+      lin.dv = cfg.linear_value_head_dim;
+      lin.kernel = static_cast<int>(kernel);
+      lin.kdim = lin.num_k * lin.dk;
+      lin.vdim = lin.num_v * lin.dv;
+      lin.conv_dim = 2 * lin.kdim + lin.vdim;
+      lin.qscale = 1.0f / std::sqrt(static_cast<float>(lin.dk));
+      lin.state_idx = lin_idx++;
+      im.full_pool_of_layer.push_back(-1);
+    } else {
+      Impl::FullLayer& full = layer.full;
+      full.qkv = LinearWeight::concat(
+          {proj(weights, join_path(p, "self_attn.q_proj.weight")),
+           proj(weights, join_path(p, "self_attn.k_proj.weight")),
+           proj(weights, join_path(p, "self_attn.v_proj.weight"))});
+      full.o_proj = proj(weights, join_path(p, "self_attn.o_proj.weight"));
+      full.q_norm = RMSNorm::from_zero_centered(
+          weights.tensor(join_path(p, "self_attn.q_norm.weight")));
+      full.k_norm = RMSNorm::from_zero_centered(
+          weights.tensor(join_path(p, "self_attn.k_norm.weight")));
+      im.full_pool_of_layer.push_back(full_idx++);
+    }
+
+    im.layers.push_back(std::move(layer));
+  }
+
+  im.n_linear = lin_idx;
+
+  // MTP draft head (single full-attn layer + MLP tied to the main embedding).
+  if (weights.has("mtp.fc.weight")) {
+    auto m = std::make_unique<Impl::MTPHead>();
+    m->pre_emb = RMSNorm::from_zero_centered(
+        weights.tensor("mtp.pre_fc_norm_embedding.weight"));
+    m->pre_hid = RMSNorm::from_zero_centered(
+        weights.tensor("mtp.pre_fc_norm_hidden.weight"));
+    m->fc = proj(weights, "mtp.fc.weight");
+    m->in_ln = RMSNorm::from_zero_centered(
+        weights.tensor("mtp.layers.0.input_layernorm.weight"));
+    m->post_ln = RMSNorm::from_zero_centered(
+        weights.tensor("mtp.layers.0.post_attention_layernorm.weight"));
+    m->full.qkv = LinearWeight::concat(
+        {proj(weights, "mtp.layers.0.self_attn.q_proj.weight"),
+         proj(weights, "mtp.layers.0.self_attn.k_proj.weight"),
+         proj(weights, "mtp.layers.0.self_attn.v_proj.weight")});
+    m->full.o_proj = proj(weights, "mtp.layers.0.self_attn.o_proj.weight");
+    m->full.q_norm = RMSNorm::from_zero_centered(
+        weights.tensor("mtp.layers.0.self_attn.q_norm.weight"));
+    m->full.k_norm = RMSNorm::from_zero_centered(
+        weights.tensor("mtp.layers.0.self_attn.k_norm.weight"));
+    m->gate_up = LinearWeight::concat(
+        {proj(weights, "mtp.layers.0.mlp.gate_proj.weight"),
+         proj(weights, "mtp.layers.0.mlp.up_proj.weight")});
+    m->down = proj(weights, "mtp.layers.0.mlp.down_proj.weight");
+    m->norm = RMSNorm::from_zero_centered(weights.tensor("mtp.norm.weight"));
+    im.mtp = std::move(m);
+  }
+}
+
+Qwen35::Qwen35(const std::string& model_dir, int max_seq, bool quant, int rows) {
+  impl_ = std::make_unique<Impl>();
+  impl_->model_dir = model_dir;
+  impl_->max_seq = max_seq;
+  impl_->rows = std::max(1, rows);
+
+  Json root;
+  try {
+    root = Json::parse_file(model_dir + "/config.json");
+  } catch (const std::exception& e) {
+    throw std::runtime_error("Qwen35: cannot read config.json in " + model_dir + ": " + e.what());
+  }
+  const Json& tc = root.contains("text_config") && root["text_config"].is_object()
+                      ? root["text_config"]
+                      : root;
+  Qwen35Config cfg = Qwen35Config::from_json(tc);
+
+  WeightStore ws = load_weights(model_dir, quant, {"model.language_model.", "lm_head.", "mtp."});
+  build(*impl_, cfg, std::move(ws), model_dir, max_seq, rows);
+}
+
+Qwen35::Qwen35(const Qwen35Config& cfg, WeightStore weights,
+               const std::string& model_dir, int max_seq, int rows) {
+  impl_ = std::make_unique<Impl>();
+  build(*impl_, cfg, std::move(weights), model_dir, max_seq, rows);
+}
+
+Qwen35::~Qwen35() = default;
+
+// ---------------------------------------------------------------------------
+// Metadata
+// ---------------------------------------------------------------------------
+
+int Qwen35::vocab_size() const { return impl_->cfg.vocab_size; }
+int Qwen35::max_seq() const { return impl_->max_seq; }
+int Qwen35::num_layers() const { return impl_->cfg.num_hidden_layers; }
+std::string Qwen35::model_dir() const { return impl_->model_dir; }
+
+// ---------------------------------------------------------------------------
+// Paging / state
+// ---------------------------------------------------------------------------
+
+void Qwen35::enable_paging(int num_blocks, int block_size, int rows) {
+  Impl& im = *impl_;
+  im.rows = std::max(1, rows);
+
+  int n_full = 0;
+  for (int v : im.full_pool_of_layer) if (v >= 0) ++n_full;
+  im.kv.reset(new PagedKVCache(n_full, im.cfg.num_key_value_heads, im.cfg.head_dim,
+                               num_blocks, block_size, im.max_seq, im.rows));
+  if (im.mtp) {
+    im.mtp_kv.reset(new PagedKVCache(1, im.cfg.num_key_value_heads, im.cfg.head_dim,
+                                     num_blocks, block_size, im.max_seq, 1));
+  }
+
+  im.linear_states.assign(static_cast<size_t>(im.rows) * static_cast<size_t>(im.n_linear),
+                          Impl::LinearState{});
+  for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
+    const Impl::LinearLayer& lin = im.layers[li].lin;
+    if (im.layers[li].type != "linear_attention") continue;
+    for (int r = 0; r < im.rows; ++r) {
+      Impl::LinearState& st = im.linear_states[r * im.n_linear + lin.state_idx];
+      st.conv.assign(static_cast<size_t>(lin.conv_dim) * (lin.kernel - 1), 0.0f);
+      st.recurrent.assign(static_cast<size_t>(lin.num_v) * lin.dk * lin.dv, 0.0f);
+    }
+  }
+
+  // Build the RoPE tables [max_seq, rotary_dim] (cat(half, half) layout).
+  const int rot = im.cfg.rotary_dim;
+  im.cos_table.assign(static_cast<size_t>(im.max_seq) * rot, 0.0f);
+  im.sin_table.assign(static_cast<size_t>(im.max_seq) * rot, 0.0f);
+  const int half = rot / 2;
+  std::vector<float> inv(half);
+  for (int j = 0; j < half; ++j) {
+    // inv_freq[j] = theta^-(2j/rotary_dim) = theta^-(j/half), matching ops.rope.
+    const double freq = static_cast<double>(j) / static_cast<double>(half);
+    inv[j] = static_cast<float>(1.0 / std::pow(im.cfg.rope_theta, freq));
+  }
+  for (int t = 0; t < im.max_seq; ++t) {
+    for (int j = 0; j < half; ++j) {
+      const float f = static_cast<float>(t) * inv[j];
+      im.cos_table[t * rot + j] = std::cos(f);
+      im.sin_table[t * rot + j] = std::sin(f);
+      im.cos_table[t * rot + half + j] = im.cos_table[t * rot + j];
+      im.sin_table[t * rot + half + j] = im.sin_table[t * rot + j];
+    }
+  }
+
+  im.paging_enabled = true;
+}
+
+PagedKVCache* Qwen35::paged_kv() { return impl_->kv.get(); }
+
+void Qwen35::reset() {
+  Impl& im = *impl_;
+  for (int r = 0; r < im.rows; ++r) {
+    if (im.kv) im.kv->reset_row_table(r);
+    for (int j = 0; j < im.n_linear; ++j) {
+      Impl::LinearState& st = im.linear_states[r * im.n_linear + j];
+      std::fill(st.conv.begin(), st.conv.end(), 0.0f);
+      std::fill(st.recurrent.begin(), st.recurrent.end(), 0.0f);
+    }
+  }
+  if (im.mtp) {
+    im.mtp->seq_len = 0;
+    if (im.mtp_kv) im.mtp_kv->reset_row_table(0);
+  }
+}
+
+void Qwen35::reset_row(int row) {
+  Impl& im = *impl_;
+  if (row < 0 || row >= im.rows) throw std::out_of_range("Qwen35::reset_row: row out of range");
+  if (im.kv) im.kv->reset_row_table(row);
+  for (int j = 0; j < im.n_linear; ++j) {
+    Impl::LinearState& st = im.linear_states[row * im.n_linear + j];
+    std::fill(st.conv.begin(), st.conv.end(), 0.0f);
+    std::fill(st.recurrent.begin(), st.recurrent.end(), 0.0f);
+  }
+}
+
+LinearStateSnapshot Qwen35::snapshot_linear_state(int row) {
+  Impl& im = *impl_;
+  if (row < 0 || row >= im.rows) {
+    throw std::out_of_range("Qwen35::snapshot_linear_state: row out of range");
+  }
+  LinearStateSnapshot snap;
+  for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
+    const Impl::Layer& layer = im.layers[li];
+    if (layer.type != "linear_attention") continue;
+    const Impl::LinearState& st = im.linear_states[row * im.n_linear + layer.lin.state_idx];
+    LinearLayerState ls;
+    ls.layer = li;
+    ls.conv = st.conv;
+    ls.recurrent = st.recurrent;
+    snap.layers[li] = std::move(ls);
+  }
+  return snap;
+}
+
+void Qwen35::restore_linear_state(int row, const LinearStateSnapshot& snapshot) {
+  Impl& im = *impl_;
+  if (row < 0 || row >= im.rows) {
+    throw std::out_of_range("Qwen35::restore_linear_state: row out of range");
+  }
+  for (const auto& kv : snapshot.layers) {
+    const int li = kv.first;
+    if (li < 0 || li >= static_cast<int>(im.layers.size())) continue;
+    Impl::LinearState& st = im.linear_states[row * im.n_linear + im.layers[li].lin.state_idx];
+    st.conv = kv.second.conv;
+    st.recurrent = kv.second.recurrent;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Forward
+// ---------------------------------------------------------------------------
+
+std::vector<float> Qwen35::forward(const ForwardRequest& req) {
+  Impl& im = *impl_;
+  if (!im.paging_enabled) {
+    throw std::runtime_error("Qwen35::forward: enable_paging() must be called before forward()");
+  }
+  if (req.tokens.empty()) throw std::runtime_error("Qwen35::forward: empty token batch");
+  if (req.slot_row == nullptr) {
+    throw std::runtime_error("Qwen35::forward: slot_row is null");
+  }
+
+  const int hidden = im.cfg.hidden_size;
+  const int vocab = im.cfg.vocab_size;
+  const int nh = im.cfg.num_attention_heads;
+  const int nkv = im.cfg.num_key_value_heads;
+  const int hd = im.cfg.head_dim;
+  const int rot = im.cfg.rotary_dim;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+  const int row = req.row;
+
+  std::vector<float> x(hidden), res(hidden), mlp_in(hidden), h(hidden), tmp(hidden);
+  std::vector<float> mlp_out(hidden);
+  std::vector<float> gate_up_buf(2 * im.cfg.intermediate_size);
+
+  for (size_t ti = 0; ti < req.tokens.size(); ++ti) {
+    const int pos = req.start_pos + static_cast<int>(ti);
+    im.embed.lookup(req.tokens[ti], x.data());
+
+    for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
+      Impl::Layer& layer = im.layers[li];
+      layer.in_ln.apply(x.data(), 1, tmp.data());
+
+      if (layer.type == "linear_attention") {
+        Impl::LinearLayer& lin = layer.lin;
+        const int kdim = lin.kdim;
+        const int vdim = lin.vdim;
+        const int conv_dim = lin.conv_dim;
+        const int num_v = lin.num_v;
+        const int dk = lin.dk;
+        const int dv = lin.dv;
+        const int rep = lin.num_v / lin.num_k;
+
+        std::vector<float> fused(static_cast<size_t>(conv_dim) + vdim + num_v + num_v);
+        lin.qkvzb_a.project(tmp.data(), 1, fused.data());
+        const float* qkv = fused.data();
+        const float* z = qkv + conv_dim;
+        const float* b = z + vdim;
+        const float* a = b + num_v;
+
+        Impl::LinearState& st = im.linear_states[row * im.n_linear + lin.state_idx];
+        std::vector<float> conv_out(conv_dim);
+        backend().conv1d_silu(lin.conv_w.f32(), qkv, st.conv.data(), conv_dim, lin.kernel,
+                              conv_out.data());
+
+        const float* q = conv_out.data();
+        const float* k = conv_out.data() + kdim;
+        const float* v = conv_out.data() + 2 * kdim;
+
+        std::vector<float> q_pro(num_v * dk), k_pro(num_v * dk), v_pro(num_v * dv);
+        std::vector<float> beta(num_v), g(num_v);
+        backend().delta_prologue(q, k, v, b, a, lin.neg_expA.data(), lin.dt_bias.data(),
+                                 q_pro.data(), k_pro.data(), v_pro.data(), beta.data(), g.data(),
+                                 num_v, dk, dv, rep, lin.qscale);
+
+        std::vector<float> delta_out(num_v * dv);
+        backend().delta_step(q_pro.data(), k_pro.data(), v_pro.data(), beta.data(), g.data(),
+                             st.recurrent.data(), num_v, dk, dv, delta_out.data());
+
+        std::vector<float> gated(num_v * dv);
+        lin.norm.apply(delta_out.data(), z, num_v, gated.data());
+        lin.out_proj.project(gated.data(), 1, h.data());
+      } else {
+        Impl::FullLayer& full = layer.full;
+        const int qg_n = nh * 2 * hd;
+        std::vector<float> fused(static_cast<size_t>(qg_n) + nkv * hd + nkv * hd);
+        full.qkv.project(tmp.data(), 1, fused.data());
+        const float* qg = fused.data();
+        const float* k_in = qg + qg_n;
+        const float* v_in = k_in + nkv * hd;
+
+        std::vector<float> q_raw(nh * hd), gate(nh * hd);
+        for (int hh = 0; hh < nh; ++hh) {
+          std::memcpy(q_raw.data() + hh * hd, qg + hh * 2 * hd, hd * sizeof(float));
+          std::memcpy(gate.data() + hh * hd, qg + hh * 2 * hd + hd, hd * sizeof(float));
+        }
+
+        std::vector<float> qn(nh * hd), kn(nkv * hd);
+        full.q_norm.apply(q_raw.data(), nh, qn.data());
+        full.k_norm.apply(k_in, nkv, kn.data());
+
+        const float* cos_row = im.cos_table.data() + pos * rot;
+        const float* sin_row = im.sin_table.data() + pos * rot;
+        std::vector<float> q_out(nh * hd), k_out(nkv * hd);
+        backend().rope_apply(qn.data(), kn.data(), cos_row, sin_row, 1, nh, nkv, hd, rot,
+                             q_out.data(), k_out.data());
+
+        std::vector<int8_t> k_i8(nkv * hd), v_i8(nkv * hd);
+        std::vector<float> k_s(nkv), v_s(nkv);
+        backend().kv_quant(k_out.data(), nkv, hd, k_i8.data(), k_s.data());
+        backend().kv_quant(v_in, nkv, hd, v_i8.data(), v_s.data());
+
+        const int64_t slot = req.slot_row[pos];
+        const int pool_idx = im.full_pool_of_layer[li];
+        im.kv->write_token(pool_idx, slot, k_i8.data(), k_s.data(), v_i8.data(), v_s.data());
+
+        std::vector<int64_t> slots(pos + 1);
+        for (int p = 0; p <= pos; ++p) slots[p] = req.slot_row[p];
+
+        std::vector<float> attn_out(nh * hd);
+        backend().attn_paged(q_out.data(), gate.data(), im.kv->k_data(pool_idx),
+                              im.kv->v_data(pool_idx), im.kv->k_scale(pool_idx),
+                              im.kv->v_scale(pool_idx), slots.data(),
+                              static_cast<int64_t>(pos + 1), nh, nkv, hd, scale,
+                              attn_out.data());
+        full.o_proj.project(attn_out.data(), 1, h.data());
+      }
+
+      // Residual: res = x + h; mlp_in = post_ln(res); x = res + mlp(mlp_in).
+      for (int c = 0; c < hidden; ++c) res[c] = x[c] + h[c];
+      layer.post_ln.apply(res.data(), 1, mlp_in.data());
+
+      if (!layer.is_moe) {
+        layer.gate_up.project(mlp_in.data(), 1, gate_up_buf.data());
+        float* gate = gate_up_buf.data();
+        float* up = gate_up_buf.data() + im.cfg.intermediate_size;
+        backend().silu_mul(gate, up, im.cfg.intermediate_size, up);
+        layer.down.project(up, 1, mlp_out.data());
+      } else {
+        const int E = layer.num_experts, I = layer.inter, S = layer.shared_inter;
+        // Router: dense logits -> fp32 softmax -> top-k -> renormalise.
+        std::vector<float> rlogits(E);
+        layer.router.project(mlp_in.data(), 1, rlogits.data());
+        const float mx = *std::max_element(rlogits.begin(), rlogits.end());
+        std::vector<float> probs(E);
+        float psum = 0.0f;
+        for (int e = 0; e < E; ++e) {
+          probs[e] = std::exp(rlogits[e] - mx);
+          psum += probs[e];
+        }
+        for (int e = 0; e < E; ++e) probs[e] /= psum;
+        std::vector<int> order(E);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+          return probs[a] > probs[b] || (probs[a] == probs[b] && a < b);
+        });
+        const int top_k = layer.top_k;
+        std::vector<int> sel(top_k);
+        std::vector<float> wgt(top_k);
+        float wsum = 0.0f;
+        for (int j = 0; j < top_k; ++j) {
+          sel[j] = order[j];
+          wgt[j] = probs[order[j]];
+          wsum += wgt[j];
+        }
+        for (int j = 0; j < top_k; ++j) wgt[j] /= wsum;
+
+        // Shared expert: sigmoid(x . w_gate) * down(silu(gate) * up).
+        std::vector<float> sgu(2 * S);
+        layer.shared_gate_up.project(mlp_in.data(), 1, sgu.data());
+        backend().silu_mul(sgu.data(), sgu.data() + S, S, sgu.data() + S);
+        std::vector<float> shared_out(hidden);
+        layer.shared_down.project(sgu.data() + S, 1, shared_out.data());
+        float gbias = 0.0f;
+        for (int c = 0; c < hidden; ++c) gbias += mlp_in[c] * layer.shared_gate_w[c];
+        const float gate_scalar = 1.0f / (1.0f + std::exp(-gbias));
+        for (int c = 0; c < hidden; ++c) shared_out[c] *= gate_scalar;
+
+        // Routed experts: weighted top-k sum of down(silu(gate) * up).
+        std::vector<float> routed(hidden, 0.0f);
+        std::vector<float> gu(2 * I), dh(hidden);
+        for (int j = 0; j < top_k; ++j) {
+          const int e = sel[j];
+          const float* gu_base = layer.gate_up_stack.data() + static_cast<size_t>(e) * 2 * I * hidden;
+          proj_slice(gu_base, 2 * I, hidden, mlp_in.data(), gu.data());
+          backend().silu_mul(gu.data(), gu.data() + I, I, gu.data() + I);
+          const float* dn_base = layer.down_stack.data() + static_cast<size_t>(e) * hidden * I;
+          proj_slice(dn_base, hidden, I, gu.data() + I, dh.data());
+          for (int c = 0; c < hidden; ++c) routed[c] += wgt[j] * dh[c];
+        }
+        for (int c = 0; c < hidden; ++c) mlp_out[c] = routed[c] + shared_out[c];
+      }
+      for (int c = 0; c < hidden; ++c) x[c] = res[c] + mlp_out[c];
+    }
+  }
+
+  std::vector<float> logits(vocab);
+  im.final_norm.apply(x.data(), 1, tmp.data());
+  im.lm_head.project(tmp.data(), 1, logits.data());
+  return logits;
+}
+
+// ---------------------------------------------------------------------------
+// MTP draft head (model side only; speculative scheduling is engine's job)
+// ---------------------------------------------------------------------------
+
+bool Qwen35::has_mtp() const { return impl_->mtp != nullptr; }
+
+std::pair<std::vector<float>, std::vector<float>> Qwen35::mtp_step(
+    const std::vector<float>& h_prev, int tok, int pos) {
+  Impl& im = *impl_;
+  if (!im.mtp) throw std::runtime_error("Qwen35::mtp_step: checkpoint has no MTP head");
+  if (!im.paging_enabled || !im.mtp_kv) {
+    throw std::runtime_error("Qwen35::mtp_step: enable_paging before the draft step");
+  }
+  Impl::MTPHead& m = *im.mtp;
+  const Qwen35Config& c = im.cfg;
+  const int H = c.hidden_size;
+  const int V = c.vocab_size;
+  const int nh = c.num_attention_heads;
+  const int nkv = c.num_key_value_heads;
+  const int hd = c.head_dim;
+  const int rot = c.rotary_dim;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+  // e = embed(tok); x = fc(cat(pre_norm_emb(e), pre_norm_hid(h_prev))).
+  std::vector<float> e(H);
+  im.embed.lookup(tok, e.data());
+  std::vector<float> pe(H), ph(H);
+  m.pre_emb.apply(e.data(), 1, pe.data());
+  m.pre_hid.apply(h_prev.data(), 1, ph.data());
+  std::vector<float> cat(2 * H);
+  std::memcpy(cat.data(), pe.data(), H * sizeof(float));
+  std::memcpy(cat.data() + H, ph.data(), H * sizeof(float));
+  std::vector<float> x(H);
+  m.fc.project(cat.data(), 1, x.data());
+
+  std::vector<float> ln(H);
+  m.in_ln.apply(x.data(), 1, ln.data());
+
+  // Full-attn decode against the MTP's own KV pool.
+  const int qg_n = nh * 2 * hd;
+  std::vector<float> fused(qg_n + 2 * nkv * hd);
+  m.full.qkv.project(ln.data(), 1, fused.data());
+  const float* qg = fused.data();
+  const float* k_in = qg + qg_n;
+  const float* v_in = k_in + nkv * hd;
+
+  std::vector<float> q_raw(nh * hd), gate(nh * hd);
+  for (int hh = 0; hh < nh; ++hh) {
+    std::memcpy(q_raw.data() + hh * hd, qg + hh * 2 * hd, hd * sizeof(float));
+    std::memcpy(gate.data() + hh * hd, qg + hh * 2 * hd + hd, hd * sizeof(float));
+  }
+
+  std::vector<float> qn(nh * hd), kn(nkv * hd);
+  m.full.q_norm.apply(q_raw.data(), nh, qn.data());
+  m.full.k_norm.apply(k_in, nkv, kn.data());
+
+  const float* cos_row = im.cos_table.data() + pos * rot;
+  const float* sin_row = im.sin_table.data() + pos * rot;
+  std::vector<float> q_out(nh * hd), k_out(nkv * hd);
+  backend().rope_apply(qn.data(), kn.data(), cos_row, sin_row, 1, nh, nkv, hd, rot,
+                       q_out.data(), k_out.data());
+
+  std::vector<int8_t> k_i8(nkv * hd), v_i8(nkv * hd);
+  std::vector<float> k_s(nkv), v_s(nkv);
+  backend().kv_quant(k_out.data(), nkv, hd, k_i8.data(), k_s.data());
+  backend().kv_quant(v_in, nkv, hd, v_i8.data(), v_s.data());
+  im.mtp_kv->write_token(0, pos, k_i8.data(), k_s.data(), v_i8.data(), v_s.data());
+
+  std::vector<int64_t> slots(pos + 1);
+  for (int p = 0; p <= pos; ++p) slots[p] = p;
+  std::vector<float> attn_out(nh * hd);
+  backend().attn_paged(q_out.data(), gate.data(), im.mtp_kv->k_data(0),
+                       im.mtp_kv->v_data(0), im.mtp_kv->k_scale(0),
+                       im.mtp_kv->v_scale(0), slots.data(),
+                       static_cast<int64_t>(pos + 1), nh, nkv, hd, scale, attn_out.data());
+
+  std::vector<float> attn_proj(H);
+  m.full.o_proj.project(attn_out.data(), 1, attn_proj.data());
+
+  std::vector<float> res(H);
+  for (int c = 0; c < H; ++c) res[c] = x[c] + attn_proj[c];
+
+  std::vector<float> mlp_in(H);
+  m.post_ln.apply(res.data(), 1, mlp_in.data());
+  std::vector<float> gu(2 * c.intermediate_size);
+  m.gate_up.project(mlp_in.data(), 1, gu.data());
+  backend().silu_mul(gu.data(), gu.data() + c.intermediate_size, c.intermediate_size,
+                     gu.data() + c.intermediate_size);
+  std::vector<float> mlp_out(H);
+  m.down.project(gu.data() + c.intermediate_size, 1, mlp_out.data());
+
+  std::vector<float> h(H);
+  for (int c = 0; c < H; ++c) h[c] = res[c] + mlp_out[c];
+  std::vector<float> h_norm(H);
+  m.norm.apply(h.data(), 1, h_norm.data());
+
+  std::vector<float> logits(V);
+  im.lm_head.project(h_norm.data(), 1, logits.data());
+  m.seq_len++;
+  return {h_norm, logits};
+}
+
+}  // namespace coffin

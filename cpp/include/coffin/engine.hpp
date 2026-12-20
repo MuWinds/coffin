@@ -1,0 +1,133 @@
+// Coffin.cpp -- request-driven inference engine (ports engine/{config,sequence,scheduler,llm_engine}.py).
+#pragma once
+
+#include "coffin/block_manager.hpp"
+#include "coffin/model.hpp"
+
+#include <set>
+#include <string>
+#include <vector>
+
+namespace coffin {
+
+struct EngineConfig {
+  std::string model_dir;
+  std::string architecture;
+  int max_seq = 4096;
+  bool quant = true;
+  bool prefix_cache = true;
+  int block_size = 64;
+  int num_blocks = -1;          // -1 -> ceil(max_seq / block_size) (single sequence's worth)
+  int snapshots = 8;
+  int snapshot_interval = 2048; // token interval between linear-state snapshots (rounded up to whole blocks)
+  int chunk = 2048;             // prefill chunk size for the dense path
+  int prefill_quantum = 2048;   // per-step token budget for paged prefill
+  int max_num_seqs = 1;         // > 1 enables the paged batched scheduler
+  int max_num_batched_tokens = 2048;
+  bool graph = false;           // kept for config parity; CPU backend has no graph capture
+  int spec_k = 0;               // speculative decoding width (not implemented in v0.1; must be 0)
+  double max_seconds = 0.0;     // per-request timeout (0 = none)
+
+  // Resolves num_blocks and clamps derived fields.
+  void finalize();
+};
+
+struct SamplingParams {
+  double temperature = 0.0;   // 0 = greedy argmax
+  int max_tokens = 64;        // completion tokens to generate
+  bool ignore_eos = false;
+  std::set<int> eos;          // empty -> engine eos set
+  double top_p = 1.0;
+  int top_k = 0;
+  double presence_penalty = 0.0;
+  double deadline = 0.0;      // absolute std::chrono::steady_clock seconds; 0 = none
+};
+
+enum class SequenceStatus { WAITING, PREFILLING, RUNNING, PREEMPTED, FINISHED };
+
+// One request. Pointers returned by LLMEngine::add_request stay valid until the
+// engine is destroyed (finished sequences are kept for result inspection).
+struct Sequence {
+  int id = 0;
+  SequenceStatus status = SequenceStatus::WAITING;
+  std::vector<int> token_ids;       // prompt followed by generated tokens
+  int num_prompt_tokens = 0;
+  int num_cached_tokens = 0;        // how many tokens are already processed (KV/state present)
+  int matched = 0;                  // prefix-cache tokens reused
+  int prefill_cursor = 0;           // tokens of the prompt already fed through prefill
+  bool prefill_started = false;
+  double prefill_s = 0.0;
+  SamplingParams params;
+  std::vector<int> block_table;
+  int row = 0;                      // model state row assigned while active
+  bool has_stop_reason = false;
+  std::string stop_reason;          // "length" | "eos" | "timeout"
+
+  int num_tokens() const { return static_cast<int>(token_ids.size()); }
+  int num_generated() const { return static_cast<int>(token_ids.size()) - num_prompt_tokens; }
+  bool finished() const { return status == SequenceStatus::FINISHED; }
+};
+
+struct EngineEvent {
+  Sequence* seq = nullptr;
+  int token = -1;
+  bool has_token = false;
+  bool finished = false;
+};
+
+// Single-threaded engine: one step() is one scheduler iteration (chunked prefill of
+// queued prompts + one decode token for running sequences). Callers must not call
+// add_request() concurrently with step(); the server layer serialises them.
+class LLMEngine {
+ public:
+  LLMEngine(const EngineConfig& cfg, std::unique_ptr<Model> model);
+  ~LLMEngine();
+  LLMEngine(const LLMEngine&) = delete;
+  LLMEngine& operator=(const LLMEngine&) = delete;
+
+  // Enables paging / builds internal structures. Must be called once before step().
+  void build();
+
+  Sequence* add_request(const std::vector<int>& token_ids,
+                        const SamplingParams& params = SamplingParams());
+
+  // Runs one engine iteration. Returns emitted events: a new token for every
+  // sequence that sampled one, and a finished event when a sequence retires.
+  std::vector<EngineEvent> step();
+
+  // Convenience: add_request + loop step() until the sequence finishes.
+  // Returns generated tokens (prompt excluded).
+  std::vector<int> generate(const std::vector<int>& prompt_tokens,
+                            const SamplingParams& params,
+                            std::string* stop_reason = nullptr);
+
+  void clear_prefix_cache();
+  void set_eos(const std::set<int>& eos);
+  const std::set<int>& eos() const;
+
+  size_t num_unfinished() const;
+  const EngineConfig& config() const;
+  Model* model() const;
+  Model& model_ref();
+
+  struct Stats {
+    int n_requests = 0;
+    int n_prompt_tokens = 0;
+    int n_generated = 0;
+    int n_preempted = 0;
+    int blocks_used = 0;
+    int blocks_total = 0;
+    int cached_blocks = 0;
+    int snapshots = 0;
+    int evicted_blocks = 0;
+    double snapshot_mib = 0.0;
+    int last_matched = 0;
+  };
+  Stats stats() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace coffin

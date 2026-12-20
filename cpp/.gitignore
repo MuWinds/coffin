@@ -1,0 +1,10 @@
+build/
+build-*/
+*.obj
+*.o
+*.exe
+*.log
+.cache/
+compile_commands.json
+CTestTestfile.cmake
+Testing/

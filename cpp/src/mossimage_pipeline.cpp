@@ -1,0 +1,150 @@
+// MOSS-Image text-to-image pipeline (fp32 CPU port of models/mossimage/pipeline.py).
+#include "coffin/mossimage_pipeline.hpp"
+
+#include "mossimage_internal.hpp"
+
+#include "coffin/mossimage_dit.hpp"
+#include "coffin/mossimage_imageio.hpp"
+#include "coffin/mossimage_scheduler.hpp"
+#include "coffin/mossimage_text.hpp"
+#include "coffin/mossimage_vae.hpp"
+#include "coffin/tokenizer.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace coffin {
+namespace mossimage {
+namespace {
+// Chat-template prefix, byte-for-byte aligned with the Python reference.
+constexpr const char* kChatPrefix =
+    "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n";
+
+std::string render_prompt(const std::string& prompt) {
+  std::string out = kChatPrefix;
+  const std::string marker = "{prompt}";
+  const size_t at = out.find(marker);
+  if (at != std::string::npos) out.replace(at, marker.size(), prompt);
+  return out;
+}
+}  // namespace
+}  // namespace mossimage
+
+using namespace mossimage;
+
+struct MossImagePipeline::Impl {
+  std::string root;
+  std::unique_ptr<Tokenizer> tok;
+  std::unique_ptr<MossImageTextTower> text;
+  std::unique_ptr<MossImageDit> dit;
+  std::unique_ptr<MossImageVae> vae;
+};
+
+MossImagePipeline::MossImagePipeline(const std::string& model_dir) : root_(model_dir) {
+  impl_ = std::make_unique<Impl>();
+  impl_->root = model_dir;
+}
+
+MossImagePipeline::~MossImagePipeline() = default;
+
+std::vector<int> MossImagePipeline::ids(const std::string& text) const {
+  if (!impl_->tok) {
+    const std::string tok_path = join_path(root_, "tokenizer/tokenizer.json");
+    impl_->tok = std::make_unique<Tokenizer>(Tokenizer::load(tok_path));
+  }
+  return impl_->tok->encode(render_prompt(text), false);
+}
+
+std::pair<Tensor, Tensor> MossImagePipeline::encode(const std::vector<int>& pos,
+                                                     const std::vector<int>& neg) const {
+  if (pos.empty() || neg.empty())
+    throw std::runtime_error("MossImagePipeline::encode: prompt encodes to an empty sequence");
+  if (!impl_->text)
+    impl_->text = std::make_unique<MossImageTextTower>(join_path(root_, "text_encoder"));
+  Tensor ctx = impl_->text->forward(pos);
+  Tensor nctx = impl_->text->forward(neg);
+  return {std::move(ctx), std::move(nctx)};
+}
+
+Tensor MossImagePipeline::sample(const Tensor& ctx, const Tensor& nctx, int height, int width,
+                                 int steps, float guidance, int skip_layer, uint64_t seed,
+                                 const Tensor* latent) const {
+  if (!impl_->dit)
+    impl_->dit = std::make_unique<MossImageDit>(join_path(root_, "transformer"));
+
+  const int64_t h_lat = height / 16;
+  const int64_t w_lat = width / 16;
+  const int64_t ch = impl_->dit->latent_channels();
+  if (h_lat <= 0 || w_lat <= 0)
+    throw std::runtime_error("MossImagePipeline::sample: height/width must be >= 16");
+
+  std::vector<float> lat(static_cast<size_t>(ch) * h_lat * w_lat);
+  if (latent != nullptr) {
+    if (latent->numel() != static_cast<int64_t>(lat.size()))
+      throw std::runtime_error("MossImagePipeline::sample: provided latent shape mismatch");
+    std::memcpy(lat.data(), latent->f32(), lat.size() * sizeof(float));
+  } else {
+    Rng rng(seed);
+    for (auto& v : lat) v = rng.next_normal();
+  }
+
+  MossImageScheduler sched(1000, 5.0, 1.0, "euler");
+  const std::vector<float>& timesteps = sched.set_timesteps(steps);
+
+  const bool use_cfg = guidance > 1.0001f;
+  Tensor lat_tensor({1, ch, h_lat, w_lat}, DType::F32);
+
+  for (size_t i = 0; i < timesteps.size(); ++i) {
+    std::memcpy(lat_tensor.f32(), lat.data(), lat.size() * sizeof(float));
+    Tensor vc = impl_->dit->forward(lat_tensor, timesteps[i], ctx);
+
+    std::vector<float> v(lat.size());
+    if (use_cfg) {
+      Tensor vu = impl_->dit->forward(lat_tensor, timesteps[i], nctx);
+      const float* vcp = vc.f32();
+      const float* vup = vu.f32();
+      for (size_t j = 0; j < v.size(); ++j)
+        v[j] = vup[j] + guidance * (vcp[j] - vup[j]);
+    } else {
+      std::memcpy(v.data(), vc.f32(), v.size() * sizeof(float));
+    }
+    lat = sched.step(v, static_cast<int>(i), lat, nullptr);
+  }
+
+  Tensor out({1, ch, h_lat, w_lat}, DType::F32);
+  std::memcpy(out.f32(), lat.data(), lat.size() * sizeof(float));
+  return out;
+}
+
+Tensor MossImagePipeline::decode(const Tensor& latents) const {
+  if (!impl_->vae) impl_->vae = std::make_unique<MossImageVae>(join_path(root_, "vae"));
+  Tensor denormed = impl_->vae->denorm(latents);
+  Tensor unp = MossImageVae::unpatch(denormed);
+  Tensor img = impl_->vae->decode(unp);  // [1, 3, H, W]
+  const auto& s = img.shape();
+  Tensor out({s[1], s[2], s[3]}, DType::F32);
+  const float* ip = img.f32();
+  float* op = out.f32();
+  std::memcpy(op, ip, out.numel() * sizeof(float));
+  return out;
+}
+
+Tensor MossImagePipeline::run(const std::string& prompt, const std::string& negative,
+                              const MossImagePipelineOptions& opt) const {
+  std::vector<int> pos = ids(prompt);
+  std::vector<int> neg = ids(negative);
+  auto [ctx, nctx] = encode(pos, neg);
+  Tensor lat = sample(ctx, nctx, opt.height, opt.width, opt.steps, opt.guidance,
+                       opt.skip_layer, opt.seed, nullptr);
+  return decode(lat);
+}
+
+void MossImagePipeline::close() const {
+  impl_->text.reset();
+  impl_->dit.reset();
+  impl_->vae.reset();
+  impl_->tok.reset();
+}
+
+}  // namespace coffin

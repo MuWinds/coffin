@@ -1,0 +1,10 @@
+{
+  "dim": 16,
+  "ffn_dim": 32,
+  "num_heads": 2,
+  "num_layers": 2,
+  "text_dim": 16,
+  "freq_dim": 16,
+  "latent_channels": 16,
+  "rope_base": 10000.0
+}

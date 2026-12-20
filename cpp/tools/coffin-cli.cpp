@@ -1,0 +1,408 @@
+// Coffin.cpp -- llama.cpp-style command line inference client.
+//
+// Loads a checkpoint, encodes the prompt and generates a completion in-process.
+// Mirrors entrypoints/cli/runtime.py (generate / chat / info / stream modes).
+
+#include "coffin/engine.hpp"
+#include "coffin/model.hpp"
+#include "coffin/protocol.hpp"
+#include "coffin/server.hpp"
+#include "coffin/tokenizer.hpp"
+#include "coffin/backend_registry.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct CliArgs {
+  std::string model;
+  std::string architecture;
+  std::string backend;
+  std::string prompt;
+  std::string system;
+  int n_predict = 64;
+  double temperature = 0.0;
+  double top_p = 1.0;
+  int top_k = 0;
+  double presence_penalty = 0.0;
+  int max_seq = 4096;
+  bool quant = true;
+  bool prefix_cache = true;
+  int num_blocks = -1;
+  int block_size = 64;
+  int max_num_seqs = 1;
+  bool chat = false;
+  bool info = false;
+  bool stream = false;
+  long long seed = 0;
+  bool has_seed = false;
+  bool help = false;
+};
+
+void print_usage(const char* prog) {
+  std::cout
+      << "Usage: " << prog << " -m <model_dir> [options]\n\n"
+      << "Command line inference for coffin.cpp.\n\n"
+      << "Required:\n"
+      << "  -m, --model <dir>          checkpoint directory\n\n"
+      << "Prompt / generation:\n"
+      << "  -p, --prompt <text>        prompt text (otherwise read from stdin)\n"
+      << "  -n, --n-predict <n>        max completion tokens (default: 64)\n"
+      << "      --temp <f>             sampling temperature (default: 0 = greedy)\n"
+      << "      --top-p <f>           nucleus sampling threshold (default: 1.0)\n"
+      << "      --top-k <n>           top-k sampling (0 = off)\n"
+      << "      --presence-penalty <f> presence penalty (default: 0.0)\n"
+      << "      --seed <n>            RNG seed (accepted; engine greedy by default)\n"
+      << "      --system <text>       system message (chat mode)\n"
+      << "      --chat                multi-turn chat: read one prompt per stdin line\n"
+      << "      --stream              print tokens as they are generated\n"
+      << "      --info                print checkpoint metadata and exit\n\n"
+      << "Engine / KV cache:\n"
+      << "      --max-seq <n>         context window (default: 4096)\n"
+      << "      --quant / --no-quant  enable int8 weight quantization (default: on)\n"
+      << "      --prefix-cache / --no-prefix-cache\n"
+      << "                            enable radix prefix cache (default: on)\n"
+      << "      --num-blocks <n>      KV pool blocks (-1 = auto)\n"
+      << "      --block-size <n>      tokens per block (default: 64)\n"
+      << "      --max-num-seqs <n>    max batched sequences (default: 1)\n"
+      << "      --backend <name>      compute backend: cpu | hip | corex (default: COFFIN_BACKEND or cpu)\n"
+      << "      --arch <name>         override architecture auto-detection\n"
+      << "  -h, --help                show this help\n";
+}
+
+bool parse_int(const std::string& s, int& out) {
+  try {
+    size_t used = 0;
+    long v = std::stol(s, &used);
+    if (used != s.size()) return false;
+    out = static_cast<int>(v);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+bool parse_long_long(const std::string& s, long long& out) {
+  try {
+    size_t used = 0;
+    out = std::stoll(s, &used);
+    return used == s.size();
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+bool parse_double(const std::string& s, double& out) {
+  try {
+    size_t used = 0;
+    out = std::stod(s, &used);
+    return used == s.size();
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+std::string split_flag(const std::string& arg, std::string& key) {
+  size_t eq = arg.find('=');
+  if (eq == std::string::npos) {
+    key = arg;
+    return std::string();
+  }
+  key = arg.substr(0, eq);
+  return arg.substr(eq + 1);
+}
+
+std::string join(const std::vector<std::string>& parts, const std::string& sep) {
+  std::string out;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i) out += sep;
+    out += parts[i];
+  }
+  return out;
+}
+
+int parse_args(int argc, char** argv, CliArgs& a) {
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    std::string key;
+    std::string value = split_flag(arg, key);
+
+    auto need_value = [&](const char* name) -> std::string {
+      if (value.empty()) {
+        if (i + 1 >= argc) { std::cerr << "error: " << name << " requires a value\n"; std::exit(2); }
+        value = argv[++i];
+      }
+      return value;
+    };
+
+    if (key == "-h" || key == "--help") {
+      a.help = true;
+      return 0;
+    } else if (key == "-m" || key == "--model") {
+      a.model = need_value("--model");
+    } else if (key == "--arch") {
+      a.architecture = need_value("--arch");
+    } else if (key == "--backend") {
+      a.backend = need_value("--backend");
+    } else if (key == "-p" || key == "--prompt") {
+      a.prompt = need_value("--prompt");
+    } else if (key == "--system") {
+      a.system = need_value("--system");
+    } else if (key == "-n" || key == "--n-predict") {
+      if (!parse_int(need_value("--n-predict"), a.n_predict)) {
+        std::cerr << "error: invalid --n-predict\n"; return 2;
+      }
+    } else if (key == "--temp") {
+      if (!parse_double(need_value("--temp"), a.temperature)) {
+        std::cerr << "error: invalid --temp\n"; return 2;
+      }
+    } else if (key == "--top-p") {
+      if (!parse_double(need_value("--top-p"), a.top_p)) {
+        std::cerr << "error: invalid --top-p\n"; return 2;
+      }
+    } else if (key == "--top-k") {
+      if (!parse_int(need_value("--top-k"), a.top_k)) {
+        std::cerr << "error: invalid --top-k\n"; return 2;
+      }
+    } else if (key == "--presence-penalty") {
+      if (!parse_double(need_value("--presence-penalty"), a.presence_penalty)) {
+        std::cerr << "error: invalid --presence-penalty\n"; return 2;
+      }
+    } else if (key == "--max-seq") {
+      if (!parse_int(need_value("--max-seq"), a.max_seq)) {
+        std::cerr << "error: invalid --max-seq\n"; return 2;
+      }
+    } else if (key == "--quant") {
+      a.quant = true;
+    } else if (key == "--no-quant") {
+      a.quant = false;
+    } else if (key == "--prefix-cache") {
+      a.prefix_cache = true;
+    } else if (key == "--no-prefix-cache") {
+      a.prefix_cache = false;
+    } else if (key == "--num-blocks") {
+      if (!parse_int(need_value("--num-blocks"), a.num_blocks)) {
+        std::cerr << "error: invalid --num-blocks\n"; return 2;
+      }
+    } else if (key == "--block-size") {
+      if (!parse_int(need_value("--block-size"), a.block_size)) {
+        std::cerr << "error: invalid --block-size\n"; return 2;
+      }
+    } else if (key == "--max-num-seqs") {
+      if (!parse_int(need_value("--max-num-seqs"), a.max_num_seqs)) {
+        std::cerr << "error: invalid --max-num-seqs\n"; return 2;
+      }
+    } else if (key == "--chat") {
+      a.chat = true;
+    } else if (key == "--info") {
+      a.info = true;
+    } else if (key == "--stream") {
+      a.stream = true;
+    } else if (key == "--seed") {
+      if (!parse_long_long(need_value("--seed"), a.seed)) {
+        std::cerr << "error: invalid --seed\n"; return 2;
+      }
+      a.has_seed = true;
+    } else {
+      std::cerr << "error: unknown argument: " << arg << "\n";
+      return 2;
+    }
+  }
+  return 0;
+}
+
+void print_info(const coffin::ModelInfo& info) {
+  std::cout << "model:        " << info.model_path << "\n";
+  std::cout << "architecture: " << info.architecture << "\n";
+  std::cout << "family:       " << info.family << "\n";
+  std::cout << "vocab:        " << info.vocab_size << "\n";
+  std::cout << "max_seq:      " << info.max_seq << "\n";
+  std::cout << "layers:       " << info.num_layers << "\n";
+  std::cout << "quantized:    " << (info.quantized ? "yes" : "no") << "\n";
+  std::cout << "mtp:          " << (info.has_mtp ? "yes" : "no") << "\n";
+}
+
+coffin::SamplingParams make_sampling(const coffin::Tokenizer& tok, const CliArgs& a) {
+  coffin::SamplingParams sp;
+  sp.temperature = a.temperature;
+  sp.max_tokens = a.n_predict;
+  sp.top_p = a.top_p;
+  sp.top_k = a.top_k;
+  sp.presence_penalty = a.presence_penalty;
+  sp.eos = std::set<int>(tok.eos_ids().begin(), tok.eos_ids().end());
+  sp.ignore_eos = false;
+  // a.seed / a.has_seed are accepted for CLI parity; the v0.1 engine samples
+  // greedily when temperature == 0, so the seed is not wired to a sampler.
+  return sp;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  CliArgs args;
+  int rc = parse_args(argc, argv, args);
+  if (rc != 0) return rc;
+  if (args.help) {
+    print_usage(argv[0]);
+    return 0;
+  }
+  if (args.model.empty()) {
+    std::cerr << "error: --model <model_dir> is required (see --help)\n";
+    return 1;
+  }
+
+  const std::string backend = args.backend.empty() ? coffin::default_backend_name() : args.backend;
+  std::string backend_err;
+  if (!coffin::select_backend(backend, &backend_err)) {
+    std::cerr << "error: backend '" << backend << "' unavailable: " << backend_err << "\n";
+    std::cerr << "available backends: " << join(coffin::available_backends(), ", ") << "\n";
+    return 1;
+  }
+
+  // Tokenizer up front: a missing/broken tokenizer is a load failure the user
+  // should see before anything touches the checkpoint.
+  coffin::Tokenizer tok;
+  try {
+    tok = coffin::Tokenizer::load(args.model);
+  } catch (const std::exception& e) {
+    std::cerr << "error: failed to load tokenizer from " << args.model << ": " << e.what() << "\n";
+    return 1;
+  }
+
+  if (args.info) {
+    try {
+      coffin::ModelInfo info = coffin::describe_model(args.model, args.architecture);
+      print_info(info);
+      std::cout << "backend:       " << backend << " (available: "
+                << join(coffin::available_backends(), ", ") << ")\n";
+    } catch (const std::exception& e) {
+      std::cerr << "error: failed to describe model: " << e.what() << "\n";
+      return 1;
+    }
+    // --info alone prints metadata and exits; prompt generation still runs when
+    // the caller also supplied a prompt or chat mode.
+    if (!args.chat && args.prompt.empty()) return 0;
+  }
+
+  coffin::ServerConfig sc;
+  sc.model_dir = args.model;
+  sc.architecture = args.architecture;
+  sc.backend = backend;
+  sc.max_seq = args.max_seq;
+  sc.quant = args.quant;
+  sc.prefix_cache = args.prefix_cache;
+  sc.num_blocks = args.num_blocks;
+  sc.block_size = args.block_size;
+  sc.max_num_seqs = args.max_num_seqs;
+
+  std::unique_ptr<coffin::Model> model;
+  try {
+    model = coffin::create_model(args.model, args.max_seq, args.quant, 1, args.architecture);
+  } catch (const std::exception& e) {
+    std::cerr << "error: failed to load model: " << e.what() << "\n";
+    return 1;
+  }
+
+  coffin::LLMEngine engine(sc.to_engine_config(), std::move(model));
+  engine.build();
+
+  const coffin::SamplingParams sp = make_sampling(tok, args);
+
+  if (args.chat) {
+    std::vector<coffin::ChatMessage> msgs;
+    if (!args.system.empty()) {
+      coffin::ChatMessage sys;
+      sys.role = "system";
+      sys.content = args.system;
+      msgs.push_back(sys);
+    }
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      if (line.empty()) continue;
+      coffin::ChatMessage user;
+      user.role = "user";
+      user.content = line;
+      msgs.push_back(user);
+
+      const std::string prompt = tok.apply_chat_template(msgs, true, sc.enable_thinking, {});
+      const std::vector<int> ids = tok.encode(prompt, true);
+
+      std::string stop_reason;
+      auto t0 = std::chrono::steady_clock::now();
+      std::vector<int> gen = engine.generate(ids, sp, &stop_reason);
+      auto t1 = std::chrono::steady_clock::now();
+
+      const std::string text = tok.decode(gen, true);
+      std::cout << text << "\n";
+
+      double secs = std::chrono::duration<double>(t1 - t0).count();
+      double tok_s = secs > 0.0 ? static_cast<double>(gen.size()) / secs : 0.0;
+      std::cout << "[" << ids.size() << " prompt tok, " << gen.size() << " new, "
+                << tok_s << " tok/s]\n";
+
+      coffin::ChatMessage assistant;
+      assistant.role = "assistant";
+      assistant.content = text;
+      msgs.push_back(assistant);
+    }
+    return 0;
+  }
+
+  // One-shot prompt: --prompt, otherwise read the first non-empty stdin line.
+  std::string prompt = args.prompt;
+  if (prompt.empty()) {
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      if (!line.empty()) { prompt = line; break; }
+    }
+  }
+  if (prompt.empty()) {
+    std::cerr << "error: empty prompt (use -p/--prompt or pipe text into stdin)\n";
+    return 1;
+  }
+
+  const std::vector<int> ids = tok.encode(prompt, true);
+
+  if (args.stream) {
+    coffin::Sequence* seq = engine.add_request(ids, sp);
+    size_t generated = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    while (!seq->finished()) {
+      std::vector<coffin::EngineEvent> events = engine.step();
+      for (const coffin::EngineEvent& ev : events) {
+        if (ev.has_token) {
+          std::cout << tok.decode({ev.token}, true);
+          std::cout.flush();
+          ++generated;
+        }
+      }
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double secs = std::chrono::duration<double>(t1 - t0).count();
+    double tok_s = secs > 0.0 ? static_cast<double>(generated) / secs : 0.0;
+    std::cout << "\n[" << ids.size() << " prompt tok, " << generated << " new, "
+              << tok_s << " tok/s]\n";
+    return 0;
+  }
+
+  std::string stop_reason;
+  auto t0 = std::chrono::steady_clock::now();
+  std::vector<int> gen = engine.generate(ids, sp, &stop_reason);
+  auto t1 = std::chrono::steady_clock::now();
+
+  const std::string text = tok.decode(gen, true);
+  std::cout << text << "\n";
+
+  double secs = std::chrono::duration<double>(t1 - t0).count();
+  double tok_s = secs > 0.0 ? static_cast<double>(gen.size()) / secs : 0.0;
+  std::cout << "[" << ids.size() << " prompt tok, " << gen.size() << " new, "
+            << tok_s << " tok/s]\n";
+  return 0;
+}
