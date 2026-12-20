@@ -64,6 +64,20 @@ Prompter& Pipeline::prompter() {
 
 namespace {
 
+// Pad (zero) or truncate a [S, h] condition so its row count matches the cond
+// branch. The DiT plan is built once from the cond sequence; the uncond
+// condition must occupy the same number of text rows.
+TensorF align_rows(TensorF t, int rows) {
+  const int h = t.size(1);
+  if (t.size(0) == rows) return t;
+  TensorF out({rows, h});
+  out.data.resize(static_cast<size_t>(rows) * h, 0.0f);
+  const int copy = std::min(static_cast<int>(t.size(0)), rows);
+  std::copy(t.data.begin(), t.data.begin() + static_cast<size_t>(copy) * h,
+            out.data.begin());
+  return out;
+}
+
 // Pack target latent rows into a [ch, h, w] latent for the VAE decoder.
 TensorF pack_latent(const std::vector<float>& x, int n_tgt, int ch, int h, int w) {
   TensorF z({ch, h, w});
@@ -103,9 +117,22 @@ ImageData Pipeline::t2i(const std::string& prompt, const PipelineParams& params)
   std::vector<int32_t> ids = pr.encode_text(prompt);
   TensorF ctx = text().encode(ids);
   std::vector<char> mask(ids.size(), 0);
+
+  // Optional CFG: encode the negative prompt as the uncond condition. When the
+  // guidance scale is <= 1.0 or the negative prompt is empty, the sampler runs a
+  // single cond branch (matching the reference t2i path).
+  TensorF nctx;
+  const TensorF* nctx_ptr = nullptr;
+  if (params.guidance > 1.0001f && !params.negative_prompt.empty()) {
+    std::vector<int32_t> nids = pr.encode_text(params.negative_prompt);
+    nctx = text().encode(nids);
+    nctx = align_rows(nctx, static_cast<int>(ctx.size(0)));
+    nctx_ptr = &nctx;
+  }
+
   const int h = params.height / 16;
   const int w = params.width / 16;
-  return sample(ctx, mask, /*cond=*/nullptr, {{1, h, w}}, params);
+  return sample(ctx, mask, /*cond=*/nullptr, {{1, h, w}}, params, nctx_ptr);
 }
 
 ImageData Pipeline::i2i(const std::string& prompt, const std::string& image_path,
@@ -166,7 +193,7 @@ ImageData Pipeline::t2i_with_embeds(const TensorF& ctx, const std::vector<char>&
 ImageData Pipeline::sample(const TensorF& ctx, const std::vector<char>& mask,
                            const TensorF* cond,
                            const std::vector<std::tuple<int, int, int>>& shapes,
-                           const PipelineParams& params) {
+                           const PipelineParams& params, const TensorF* nctx) {
   Impl& p = *impl_;
   const int s_vlm = static_cast<int>(ctx.size(0));
   std::vector<char> m = mask;
@@ -194,11 +221,17 @@ ImageData Pipeline::sample(const TensorF& ctx, const std::vector<char>& mask,
 
   p.sched.set_timesteps(params.steps, n_tgt);
 
+  const bool use_cfg = nctx != nullptr && params.guidance > 1.0001f;
   for (int i = 0; i < params.steps; ++i) {
     float t = p.sched.timesteps()[i] / 1000.0f;
     TensorF jt({plan.n, ch}, joint);
-    TensorF v = dit().forward(jt, ctx, t, plan);
-    x = p.sched.step(v.data, i, x);
+    TensorF vc = dit().forward(jt, ctx, t, plan);
+    if (use_cfg) {
+      TensorF vu = dit().forward(jt, *nctx, t, plan);
+      for (size_t k = 0; k < vc.data.size(); ++k)
+        vc.data[k] = vu.data[k] + params.guidance * (vc.data[k] - vu.data[k]);
+    }
+    x = p.sched.step(vc.data, i, x);
     if (cond != nullptr) {
       for (int r = 0; r < n_tgt; ++r)
         for (int c = 0; c < ch; ++c)

@@ -267,8 +267,10 @@ MossImageDit::MossImageDit(const std::string& model_dir) : model_dir_(model_dir)
   w.fl = lw(ws, "final_linear_video.weight");
 }
 
-Tensor MossImageDit::forward(const Tensor& latent, float sigma, const Tensor& ctx) const {
+Tensor MossImageDit::forward(const Tensor& latent, float sigma, const Tensor& ctx,
+                             const std::vector<int>& skip_layers) const {
   const DitWeights& w = impl_->w;
+  const bool skipping = !skip_layers.empty();
   const int64_t dim = cfg_.dim;
   const int64_t ffn = cfg_.ffn_dim;
   const int64_t heads = cfg_.num_heads;
@@ -338,7 +340,13 @@ Tensor MossImageDit::forward(const Tensor& latent, float sigma, const Tensor& ct
       kn(dim * s), qr(dim * s), kr(dim * s), attn(dim * s), o(dim * s), ug(2 * ffn * s),
       act(ffn * s), ffn_out(dim * s);
 
-  for (const Layer& L : w.layers) {
+  for (size_t li = 0; li < w.layers.size(); ++li) {
+    // MOSS CFG bypass: skip the DiT block(s) listed for this branch.
+    if (skipping &&
+        std::find(skip_layers.begin(), skip_layers.end(), static_cast<int>(li)) !=
+            skip_layers.end())
+      continue;
+    const Layer& L = w.layers[li];
     // rms_modulate (native kernel): y = rms(x, w) * (1 + scale_a) + shift_a.
     L.norm1.apply(x.data(), s, y.data());
     const float* scale_a = mod_row(1);

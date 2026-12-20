@@ -26,6 +26,7 @@ struct Args {
   int steps = 20;
   float guidance = 3.0f;
   int skip_layer = 22;
+  std::string solver = "euler";
   uint64_t seed = 7;
   std::string out = "out.png";
 };
@@ -38,6 +39,7 @@ void print_usage() {
             << "  --steps <n>         FlowMatch Euler steps (default 20)\n"
             << "  --guidance <f>     CFG strength (default 3.0; <=1 disables)\n"
             << "  --skip-layer <n>    uncond branch skipped layer (default 22; -1 off)\n"
+            << "  --solver <name>     ODE solver: euler | multistep2 (default euler)\n"
             << "  --seed <n>          initial noise seed (default 7)\n"
             << "  --out <path>       output .png or .ppm (default out.png)\n";
 }
@@ -88,6 +90,9 @@ int main(int argc, char** argv) {
       if (!parse_float(next("--guidance"), args.guidance)) return 2;
     } else if (a == "--skip-layer") {
       if (!parse_int(next("--skip-layer"), args.skip_layer)) return 2;
+    } else if (a == "--solver") {
+      args.solver = next("--solver");
+      if (args.solver != "euler" && args.solver != "multistep2") return 2;
     } else if (a == "--seed") {
       try {
         args.seed = std::stoull(next("--seed"));
@@ -123,6 +128,7 @@ int main(int argc, char** argv) {
     opt.steps = args.steps;
     opt.guidance = args.guidance;
     opt.skip_layer = args.skip_layer;
+    opt.solver = args.solver;
     opt.seed = args.seed;
 
     coffin::MossImagePipeline pipe(args.model);

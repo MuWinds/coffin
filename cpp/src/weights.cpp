@@ -266,14 +266,23 @@ const Tensor* WeightStore::find_dense(const std::string& name) const {
   return it == dense_.end() ? nullptr : &it->second;
 }
 
-const Tensor& WeightStore::dense(const std::string& name) const {
-  auto it = dense_.find(name);
-  if (it == dense_.end()) {
-    if (quant_.count(name) > 0)
-      throw std::runtime_error("WeightStore::dense: '" + name + "' is quantised, not dense");
-    throw std::out_of_range("WeightStore::dense: '" + name + "' not found");
+const Tensor* WeightStore::find_dense_alias(const std::string& name) const {
+  std::vector<std::string> candidates;
+  candidates.push_back(name);
+  candidates.push_back("model." + name);
+  if (name.rfind("model.", 0) == 0) candidates.push_back(name.substr(6));
+  if (const Tensor* d = find_dense(name)) return d;
+  for (size_t i = 1; i < candidates.size(); ++i) {
+    if (const Tensor* d = find_dense(candidates[i])) return d;
   }
-  return it->second;
+  return nullptr;
+}
+
+const Tensor& WeightStore::dense(const std::string& name) const {
+  if (const Tensor* d = find_dense_alias(name)) return *d;
+  if (quant_.count(name) > 0)
+    throw std::runtime_error("WeightStore::dense: '" + name + "' is quantised, not dense");
+  throw std::out_of_range("WeightStore::dense: '" + name + "' not found");
 }
 
 const QWeight* WeightStore::find_quant(const std::string& name) const {
@@ -282,7 +291,7 @@ const QWeight* WeightStore::find_quant(const std::string& name) const {
 }
 
 const Tensor& WeightStore::tensor(const std::string& name) const {
-  if (const Tensor* d = find_dense(name)) return *d;
+  if (const Tensor* d = find_dense_alias(name)) return *d;
   auto it = quant_.find(name);
   if (it == quant_.end()) throw std::out_of_range("WeightStore::tensor: '" + name + "' not found");
   auto cached = deq_cache_.find(name);

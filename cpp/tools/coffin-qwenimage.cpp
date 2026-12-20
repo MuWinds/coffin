@@ -31,14 +31,16 @@ struct Args {
   int height = 1024;
   int width = 1024;
   int steps = 4;
+  float guidance = 1.0f;
   uint64_t seed = 7;
   std::string out = "out.png";
 };
 
 void print_usage() {
   std::cerr << "coffin-qwenimage -m <model_dir> --prompt <text> [options]\n"
-            << "  --negative <text>   negative prompt (reserved, P1)\n"
-            << "  --image <path>      condition image for I2I (reserved, P1)\n"
+            << "  --negative <text>   negative prompt for CFG (default \"\")\n"
+            << "  --guidance <f>      CFG strength (default 1.0; <=1 disables)\n"
+            << "  --image <path>      condition image for I2I (vision tower pending)\n"
             << "  --size <WxH>        image size, multiple of 16 (default 1024x1024)\n"
             << "  --steps <n>         FlowMatch Euler steps (default 4)\n"
             << "  --seed <n>          initial noise seed (default 7)\n"
@@ -59,6 +61,16 @@ bool parse_size(const std::string& s, int& h, int& w) {
   auto x = s.find('x');
   if (x == std::string::npos) return false;
   return parse_int(s.substr(0, x), w) && parse_int(s.substr(x + 1), h);
+}
+
+bool parse_float(const std::string& s, float& out) {
+  try {
+    size_t used = 0;
+    out = static_cast<float>(std::stof(s, &used));
+    return used == s.size();
+  } catch (...) {
+    return false;
+  }
 }
 
 }  // namespace
@@ -83,6 +95,8 @@ int main(int argc, char** argv) {
       if (!parse_size(next("--size"), args.height, args.width)) return 2;
     } else if (a == "--steps") {
       if (!parse_int(next("--steps"), args.steps)) return 2;
+    } else if (a == "--guidance") {
+      if (!parse_float(next("--guidance"), args.guidance)) return 2;
     } else if (a == "--seed") {
       try {
         args.seed = std::stoull(next("--seed"));
@@ -117,6 +131,8 @@ int main(int argc, char** argv) {
     opt.height = args.height;
     opt.width = args.width;
     opt.steps = args.steps;
+    opt.guidance = args.guidance;
+    opt.negative_prompt = args.negative;
     opt.seed = args.seed;
 
     coffin::qwenimage::Pipeline pipe(args.model);

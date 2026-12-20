@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <system_error>
 
@@ -236,14 +237,39 @@ void SafeTensorsWriter::write(const std::string& path) const {
 
 std::vector<std::string> list_safetensors(const std::string& dir) {
   std::vector<std::string> out;
+  std::set<std::string> seen;
   std::error_code ec;
   if (!std::filesystem::is_directory(dir, ec)) return out;
+
+  // HF sharded checkpoints ship ``model.safetensors.index.json`` whose
+  // ``weight_map`` names every shard each tensor lives in. Prefer that mapping
+  // so we open exactly the shards the model needs, even when loose
+  // ``model-0000N-of-0000M.safetensors`` files are not all present on disk.
+  const std::filesystem::path root(dir);
+  const std::filesystem::path index = root / "model.safetensors.index.json";
+  if (std::filesystem::exists(index, ec)) {
+    Json j = Json::parse_file(index.string());
+    const Json* wmap = j.find("weight_map");
+    if (wmap != nullptr && wmap->is_object()) {
+      for (const auto& kv : wmap->members()) {
+        const std::string shard = kv.second.as_string();
+        if (shard.empty()) continue;
+        std::filesystem::path p = root / shard;
+        if (std::filesystem::is_regular_file(p, ec)) seen.insert(p.string());
+      }
+    }
+  }
+
+  // Fallback / supplement: glob every loose ``*.safetensors`` in the directory
+  // (single-file checkpoints, fixtures and non-HF layouts).
   for (const auto& it : std::filesystem::directory_iterator(dir, ec)) {
     if (!it.is_regular_file()) continue;
     const std::string name = it.path().filename().string();
     if (name.size() >= 12 && name.compare(name.size() - 12, 12, ".safetensors") == 0)
-      out.push_back(it.path().string());
+      seen.insert(it.path().string());
   }
+
+  out.assign(seen.begin(), seen.end());
   std::sort(out.begin(), out.end());
   return out;
 }

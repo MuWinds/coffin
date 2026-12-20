@@ -22,6 +22,7 @@ struct MossImagePipelineOptions {
   int steps = 20;
   float guidance = 3.0f;     // CFG strength; <= 1.0 disables guidance
   int skip_layer = 22;        // uncond branch skipped layer, -1 disables
+  std::string solver = "euler";  // "euler" | "multistep2"
   uint64_t seed = 7;
   bool use_cfg = true;
 };
@@ -47,8 +48,8 @@ class MossImagePipeline {
   // [1, ch, H/16, W/16] fp32. When `latent` is non-null it replaces the seeded
   // initial noise (golden alignment).
   Tensor sample(const Tensor& ctx, const Tensor& nctx, int height, int width, int steps,
-                float guidance, int skip_layer, uint64_t seed,
-                const Tensor* latent = nullptr) const;
+                float guidance, int skip_layer, uint64_t seed, const Tensor* latent = nullptr,
+                const std::string& solver = "euler") const;
 
   // VAE decode: [1, ch, h, w] latent -> [3, H, W] fp32.
   Tensor decode(const Tensor& latents) const;

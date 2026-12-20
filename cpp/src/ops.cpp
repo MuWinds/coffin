@@ -67,9 +67,11 @@ LinearWeight LinearWeight::from_tensor(Tensor w, bool quantize) {
 }
 
 LinearWeight LinearWeight::from_store(const WeightStore& store, const std::string& name) {
-  if (!store.has(name)) throw std::invalid_argument("LinearWeight::from_store: missing weight");
-  if (store.is_quantized(name)) return from_quant(*store.find_quant(name));
-  return from_dense(store.dense(name));
+  // Alias-tolerant: real checkpoints may wrap tensors under a top-level
+  // ``model.`` scope; the alias resolver tries both layouts before failing.
+  if (const Tensor* d = store.find_dense_alias(name)) return from_dense(*d);
+  if (const QWeight* q = store.find_quant(name)) return from_quant(*q);
+  throw std::invalid_argument("LinearWeight::from_store: missing weight '" + name + "'");
 }
 
 LinearWeight LinearWeight::concat(const std::vector<LinearWeight>& parts) {

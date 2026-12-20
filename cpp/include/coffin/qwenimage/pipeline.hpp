@@ -24,6 +24,8 @@ struct PipelineParams {
   int width = 1024;
   int steps = 4;
   uint64_t seed = 0;
+  float guidance = 1.0f;        // CFG strength; <= 1.0 runs a single cond branch
+  std::string negative_prompt;   // uncond prompt used when guidance > 1.0
   bool verbose = false;
 };
 
@@ -64,10 +66,11 @@ class Pipeline {
   // Shared sampler: builds the joint plan, runs the flow-match Euler loop and
   // decodes the target latent. ``cond`` is the packed condition latent (null for
   // T2I); ``shapes`` lists each image grid (condition first, target last).
+  // ``nctx`` is the negative-prompt condition for CFG (null disables guidance).
   ImageData sample(const TensorF& ctx, const std::vector<char>& mask,
                    const TensorF* cond,
                    const std::vector<std::tuple<int, int, int>>& shapes,
-                   const PipelineParams& params);
+                   const PipelineParams& params, const TensorF* nctx = nullptr);
 };
 
 }  // namespace qwenimage

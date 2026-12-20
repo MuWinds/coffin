@@ -35,10 +35,8 @@ WeightStore load_qwen_weights(const std::string& dir) {
 }
 
 const Tensor& qwen_dense(const WeightStore& ws, const std::string& name) {
-  if (!ws.has(name)) {
-    throw std::runtime_error("qwenimage: missing weight '" + name + "'");
-  }
-  return ws.dense(name);
+  if (const Tensor* d = ws.find_dense_alias(name)) return *d;
+  throw std::runtime_error("qwenimage: missing weight '" + name + "'");
 }
 
 FTensor to_ftensor(const Tensor& t) {

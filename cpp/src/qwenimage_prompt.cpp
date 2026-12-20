@@ -49,7 +49,8 @@ std::string resolve_tokenizer(const std::string& dir) {
   if (is_file) return dir;
   const fs::path root(dir);
   for (const fs::path& cand :
-       {root / "tokenizer.json", root / "text_encoder" / "tokenizer.json",
+       {root / "tokenizer.json", root / "tokenizer" / "tokenizer.json",
+        root / "text_encoder" / "tokenizer.json",
         root / "processor" / "tokenizer.json"}) {
     if (fs::exists(cand)) return cand.string();
   }

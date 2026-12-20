@@ -12,7 +12,9 @@
 
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
+#include <system_error>
 
 namespace coffin {
 namespace mossimage {
@@ -50,7 +52,21 @@ MossImagePipeline::~MossImagePipeline() = default;
 
 std::vector<int> MossImagePipeline::ids(const std::string& text) const {
   if (!impl_->tok) {
-    const std::string tok_path = join_path(root_, "tokenizer/tokenizer.json");
+    // Real checkpoints place the tokenizer under ``tokenizer/``; some layouts
+    // keep it at the root or under ``text_encoder/``/``processor/``.
+    const std::vector<std::string> candidates = {
+        join_path(root_, "tokenizer/tokenizer.json"),
+        join_path(root_, "tokenizer.json"),
+        join_path(root_, "text_encoder/tokenizer.json"),
+        join_path(root_, "processor/tokenizer.json"),
+    };
+    std::string tok_path;
+    for (const std::string& c : candidates) {
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(c, ec)) { tok_path = c; break; }
+    }
+    if (tok_path.empty())
+      throw std::runtime_error("MossImagePipeline: tokenizer.json not found under " + root_);
     impl_->tok = std::make_unique<Tokenizer>(Tokenizer::load(tok_path));
   }
   return impl_->tok->encode(render_prompt(text), false);
@@ -69,7 +85,7 @@ std::pair<Tensor, Tensor> MossImagePipeline::encode(const std::vector<int>& pos,
 
 Tensor MossImagePipeline::sample(const Tensor& ctx, const Tensor& nctx, int height, int width,
                                  int steps, float guidance, int skip_layer, uint64_t seed,
-                                 const Tensor* latent) const {
+                                 const Tensor* latent, const std::string& solver) const {
   if (!impl_->dit)
     impl_->dit = std::make_unique<MossImageDit>(join_path(root_, "transformer"));
 
@@ -89,19 +105,25 @@ Tensor MossImagePipeline::sample(const Tensor& ctx, const Tensor& nctx, int heig
     for (auto& v : lat) v = rng.next_normal();
   }
 
-  MossImageScheduler sched(1000, 5.0, 1.0, "euler");
+  MossImageScheduler sched(1000, 5.0, 1.0, solver);
   const std::vector<float>& timesteps = sched.set_timesteps(steps);
 
   const bool use_cfg = guidance > 1.0001f;
+  // MOSS CFG bypass: the cond branch runs every DiT block; the uncond branch
+  // skips the block indexed by ``skip_layer`` (negative disables).
+  const std::vector<int> skip_cond;
+  const std::vector<int> skip_uncond =
+      skip_layer >= 0 ? std::vector<int>{skip_layer} : std::vector<int>{};
   Tensor lat_tensor({1, ch, h_lat, w_lat}, DType::F32);
 
+  std::vector<float> v_prev;  // velocity from the previous step (multistep2)
   for (size_t i = 0; i < timesteps.size(); ++i) {
     std::memcpy(lat_tensor.f32(), lat.data(), lat.size() * sizeof(float));
-    Tensor vc = impl_->dit->forward(lat_tensor, timesteps[i], ctx);
+    Tensor vc = impl_->dit->forward(lat_tensor, timesteps[i], ctx, skip_cond);
 
     std::vector<float> v(lat.size());
     if (use_cfg) {
-      Tensor vu = impl_->dit->forward(lat_tensor, timesteps[i], nctx);
+      Tensor vu = impl_->dit->forward(lat_tensor, timesteps[i], nctx, skip_uncond);
       const float* vcp = vc.f32();
       const float* vup = vu.f32();
       for (size_t j = 0; j < v.size(); ++j)
@@ -109,7 +131,9 @@ Tensor MossImagePipeline::sample(const Tensor& ctx, const Tensor& nctx, int heig
     } else {
       std::memcpy(v.data(), vc.f32(), v.size() * sizeof(float));
     }
-    lat = sched.step(v, static_cast<int>(i), lat, nullptr);
+    lat = sched.step(v, static_cast<int>(i), lat,
+                     v_prev.empty() ? nullptr : &v_prev);
+    v_prev = std::move(v);
   }
 
   Tensor out({1, ch, h_lat, w_lat}, DType::F32);
@@ -136,7 +160,7 @@ Tensor MossImagePipeline::run(const std::string& prompt, const std::string& nega
   std::vector<int> neg = ids(negative);
   auto [ctx, nctx] = encode(pos, neg);
   Tensor lat = sample(ctx, nctx, opt.height, opt.width, opt.steps, opt.guidance,
-                       opt.skip_layer, opt.seed, nullptr);
+                       opt.skip_layer, opt.seed, nullptr, opt.solver);
   return decode(lat);
 }
 

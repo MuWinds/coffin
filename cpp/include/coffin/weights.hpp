@@ -45,6 +45,11 @@ class WeightStore {
   bool is_quantized(const std::string& name) const;
 
   const Tensor* find_dense(const std::string& name) const;
+  // Alias-tolerant dense lookup: tries the literal name, then common checkpoint
+  // prefix variants (``model.`` prefixed / stripped). Returns nullptr when none
+  // match. Used by the image model ports so real HF checkpoints that wrap every
+  // tensor under a top-level ``model.`` scope still resolve.
+  const Tensor* find_dense_alias(const std::string& name) const;
   const Tensor& dense(const std::string& name) const;  // throws if missing/quantized
   const QWeight* find_quant(const std::string& name) const;
 

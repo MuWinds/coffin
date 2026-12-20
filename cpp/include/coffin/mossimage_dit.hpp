@@ -42,8 +42,12 @@ class MossImageDit {
   //   latent: [1, ch, H, W] fp32 packed latent
   //   sigma:  current continuous timestep (DiT consumes sigma, not a step index)
   //   ctx:    [S, text_dim] fp32 refined text condition
+  //   skip_layers: 0-based DiT block indices to skip (MOSS CFG bypass: the
+  //     uncond branch skips the block indexed by ``skip_layer``; the cond
+  //     branch passes an empty set). Empty means run every block.
   // Returns velocity field v [1, ch, H, W] fp32.
-  Tensor forward(const Tensor& latent, float sigma, const Tensor& ctx) const;
+  Tensor forward(const Tensor& latent, float sigma, const Tensor& ctx,
+                 const std::vector<int>& skip_layers = {}) const;
 
  private:
   struct Impl;
