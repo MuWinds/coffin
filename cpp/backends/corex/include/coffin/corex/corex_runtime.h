@@ -23,8 +23,9 @@
 namespace coffin {
 namespace corex {
 
-//: Opaque stream handle (mirrors CUDA's cudaStream_t).
+//: Opaque stream / event handles (mirrors CUDA's cudaStream_t / cudaEvent_t).
 typedef struct CXstream_st* CXstream;
+typedef struct CXevent_st* CXevent;
 
 //: cudaMemcpyKind values, copied from the CUDA runtime ABI that CoreX keeps.
 enum CxMemcpyKind {
@@ -41,12 +42,23 @@ extern "C" {
 
 int cudaMalloc(void** ptr, size_t bytes);
 int cudaFree(void* ptr);
+int cudaMallocHost(void** ptr, size_t bytes);
+int cudaFreeHost(void* ptr);
 int cudaMemcpy(void* dst, const void* src, size_t bytes, int kind);
+int cudaMemcpyAsync(void* dst, const void* src, size_t bytes, int kind, CXstream stream);
+int cudaMemsetAsync(void* dst, int value, size_t bytes, CXstream stream);
 int cudaStreamCreate(CXstream* stream);
 int cudaStreamDestroy(CXstream stream);
 int cudaStreamSynchronize(CXstream stream);
+int cudaEventCreate(CXevent* event);
+int cudaEventDestroy(CXevent event);
+int cudaEventRecord(CXevent event, CXstream stream);
+int cudaEventSynchronize(CXevent event);
+int cudaEventElapsedTime(float* ms, CXevent start, CXevent end);
 int cudaDeviceSynchronize();
 int cudaGetDeviceCount(int* count);
+int cudaGetDevice(int* device);
+int cudaDeviceGetAttribute(int* value, int attr, int device);
 const char* cudaGetErrorString(int rc);
 
 #ifdef __cplusplus
@@ -54,6 +66,9 @@ const char* cudaGetErrorString(int rc);
 #endif
 
 }  // namespace detail
+
+//: cudaDevAttrMultiProcessorCount in CUDA runtime ABI (BI-V100 reports 16).
+constexpr int CX_DEV_ATTR_SM_COUNT = 16;
 
 //: Thrown when the runtime cannot allocate, copy, or the kernel reports an error.
 class CxError : public std::runtime_error {
@@ -82,6 +97,13 @@ class CxDevice {
     if (count <= 0) throw CxError("no CoreX device visible");
     count_ = count;
     checkCx(detail::cudaStreamCreate(&stream_), "cudaStreamCreate");
+    int dev = 0;
+    if (detail::cudaGetDevice(&dev) == 0) {
+      int sms = 0;
+      if (detail::cudaDeviceGetAttribute(&sms, CX_DEV_ATTR_SM_COUNT, dev) == 0 && sms > 0) {
+        sm_count_ = sms;
+      }
+    }
   }
 
   ~CxDevice() {
@@ -98,12 +120,14 @@ class CxDevice {
   //: stream, but this device owns an explicit non-default stream.
   CXstream stream() const { return stream_; }
   int device_count() const { return count_; }
+  int sm_count() const { return sm_count_; }
 
   //: Block until all work on the owned stream has completed.
   void synchronize() { checkCx(detail::cudaStreamSynchronize(stream_), "cudaStreamSynchronize"); }
 
  private:
   int count_ = 0;
+  int sm_count_ = 16;  // BI-V100 default
   CXstream stream_ = nullptr;
 };
 
@@ -158,10 +182,81 @@ class CxDeviceBuffer {
             "cudaMemcpy DeviceToHost");
   }
 
+  void copy_host_to_device_async(const void* host, size_t bytes, CXstream stream) {
+    if (bytes == 0) return;
+    if (ptr_ == nullptr) throw CxError("copy into empty device buffer");
+    checkCx(detail::cudaMemcpyAsync(ptr_, host, bytes, CX_MEMCPY_HOST_TO_DEVICE, stream),
+            "cudaMemcpyAsync HostToDevice");
+  }
+
+  void copy_device_to_host_async(void* host, size_t bytes, CXstream stream) const {
+    if (bytes == 0) return;
+    if (ptr_ == nullptr) throw CxError("copy from empty device buffer");
+    checkCx(detail::cudaMemcpyAsync(host, ptr_, bytes, CX_MEMCPY_DEVICE_TO_HOST, stream),
+            "cudaMemcpyAsync DeviceToHost");
+  }
+
+  void copy_device_to_device_async(const void* src, size_t bytes, CXstream stream) {
+    if (bytes == 0) return;
+    if (ptr_ == nullptr) throw CxError("copy into empty device buffer");
+    checkCx(detail::cudaMemcpyAsync(ptr_, src, bytes, CX_MEMCPY_DEVICE_TO_DEVICE, stream),
+            "cudaMemcpyAsync DeviceToDevice");
+  }
+
+  void zero_async(size_t bytes, CXstream stream) {
+    if (bytes == 0) return;
+    if (ptr_ == nullptr) throw CxError("memset empty device buffer");
+    checkCx(detail::cudaMemsetAsync(ptr_, 0, bytes, stream), "cudaMemsetAsync");
+  }
+
  private:
   void release() {
     if (ptr_ != nullptr) {
       detail::cudaFree(ptr_);
+      ptr_ = nullptr;
+      bytes_ = 0;
+    }
+  }
+
+  void* ptr_ = nullptr;
+  size_t bytes_ = 0;
+};
+
+//: RAII pinned host allocation to avoid per-copy page pinning overhead.
+class CxPinnedBuffer {
+ public:
+  CxPinnedBuffer() = default;
+  explicit CxPinnedBuffer(size_t bytes) : bytes_(bytes) {
+    if (bytes == 0) return;
+    checkCx(detail::cudaMallocHost(&ptr_, bytes_), "cudaMallocHost");
+  }
+  ~CxPinnedBuffer() { release(); }
+
+  CxPinnedBuffer(const CxPinnedBuffer&) = delete;
+  CxPinnedBuffer& operator=(const CxPinnedBuffer&) = delete;
+  CxPinnedBuffer(CxPinnedBuffer&& other) noexcept
+      : ptr_(other.ptr_), bytes_(other.bytes_) {
+    other.ptr_ = nullptr;
+    other.bytes_ = 0;
+  }
+  CxPinnedBuffer& operator=(CxPinnedBuffer&& other) noexcept {
+    if (this != &other) {
+      release();
+      ptr_ = other.ptr_;
+      bytes_ = other.bytes_;
+      other.ptr_ = nullptr;
+      other.bytes_ = 0;
+    }
+    return *this;
+  }
+
+  void* ptr() const { return ptr_; }
+  size_t bytes() const { return bytes_; }
+
+ private:
+  void release() {
+    if (ptr_ != nullptr) {
+      detail::cudaFreeHost(ptr_);
       ptr_ = nullptr;
       bytes_ = 0;
     }

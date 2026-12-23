@@ -4,6 +4,7 @@
 #include "coffin/qwen35.hpp"
 
 #include "coffin/backend.hpp"
+#include "coffin/backend_accel.hpp"
 #include "coffin/kv_cache.hpp"
 #include "coffin/mm.hpp"
 #include "coffin/model.hpp"
@@ -208,6 +209,91 @@ struct Qwen35::Impl {
   std::vector<int64_t> mrope_section;
 
   bool paging_enabled = false;
+
+  // 可选设备常驻执行器（CoreX 稠密单卡快路径：权重/KV/线性状态全驻留显存）。
+  std::unique_ptr<Qwen35DeviceRunner> dev_runner;
+  bool dev_runner_tried = false;
+  std::string dev_runner_backend;
+
+  // 可复用工作区，避免 (token, layer) 内层循环反复堆分配。
+  std::vector<float> ws_fused, ws_conv_out, ws_q_pro, ws_k_pro, ws_v_pro;
+  std::vector<float> ws_beta, ws_g, ws_delta_out, ws_gated;
+  std::vector<float> ws_q_raw, ws_gate, ws_qn, ws_kn, ws_q_out, ws_k_out;
+  std::vector<int8_t> ws_k_i8, ws_v_i8;
+  std::vector<float> ws_k_s, ws_v_s, ws_attn_out, ws_gu;
+  std::vector<int64_t> ws_slots;
+
+  Qwen35DeviceRunner* maybe_dev_runner() {
+    Backend& b = backend();
+    const std::string bname = b.name();
+    if (dev_runner && dev_runner_backend == bname) return dev_runner.get();
+    if (dev_runner_tried && dev_runner_backend == bname) return nullptr;
+    dev_runner.reset();
+    dev_runner_tried = true;
+    dev_runner_backend = bname;
+    if (!paging_enabled || !pc.single() || !kv) return nullptr;
+    for (const auto& l : layers) {
+      if (l.is_moe || l.type.empty()) return nullptr;
+    }
+    Qwen35DeviceSpec spec;
+    spec.hidden = cfg.hidden_size;
+    spec.vocab = cfg.vocab_size;
+    spec.num_layers = cfg.num_hidden_layers;
+    spec.nh = cfg.num_attention_heads;
+    spec.nkv = cfg.num_key_value_heads;
+    spec.hd = cfg.head_dim;
+    spec.rotary_dim = cfg.rotary_dim;
+    spec.max_seq = max_seq;
+    spec.rows = rows;
+    spec.n_linear = n_linear;
+    spec.n_full = kv->n_layers();
+    spec.rms_eps = kRmsEps;
+    spec.attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    spec.embed = &embed.w;
+    spec.lm_head = &lm_head.w;
+    spec.final_norm = final_norm.gain.data();
+    spec.cos_table = cos_table.data();
+    spec.sin_table = sin_table.data();
+    spec.kv = kv.get();
+    spec.layers.reserve(layers.size());
+    for (size_t li = 0; li < layers.size(); ++li) {
+      const Layer& l = layers[li];
+      Qwen35DeviceLayer dl;
+      dl.is_linear = (l.type == "linear_attention");
+      dl.in_ln = l.in_ln.gain.data();
+      dl.post_ln = l.post_ln.gain.data();
+      dl.gate_up = &l.gate_up;
+      dl.down = &l.down;
+      if (dl.is_linear) {
+        dl.qkvzb_a = &l.lin.qkvzb_a;
+        dl.lin_out_proj = &l.lin.out_proj;
+        dl.lin_norm = l.lin.norm.gain.data();
+        dl.conv_w = l.lin.conv_w.f32();
+        dl.neg_expA = l.lin.neg_expA.data();
+        dl.dt_bias = l.lin.dt_bias.data();
+        dl.qscale = l.lin.qscale;
+        dl.kdim = l.lin.kdim;
+        dl.vdim = l.lin.vdim;
+        dl.conv_dim = l.lin.conv_dim;
+        dl.num_k = l.lin.num_k;
+        dl.num_v = l.lin.num_v;
+        dl.dk = l.lin.dk;
+        dl.dv = l.lin.dv;
+        dl.kernel = l.lin.kernel;
+        dl.state_idx = l.lin.state_idx;
+      } else {
+        dl.qkv = &l.full.qkv;
+        dl.o_proj = &l.full.o_proj;
+        dl.q_norm = l.full.q_norm.gain.data();
+        dl.k_norm = l.full.k_norm.gain.data();
+        dl.pool_idx = full_pool_of_layer[li];
+      }
+      spec.layers.push_back(dl);
+    }
+    std::string err;
+    dev_runner = create_corex_qwen35_runner(b, spec, &err);
+    return dev_runner.get();
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -710,6 +796,8 @@ void Qwen35::enable_paging(int num_blocks, int block_size, int rows) {
   }
 
   im.paging_enabled = true;
+  im.dev_runner.reset();
+  im.dev_runner_tried = false;
 }
 
 PagedKVCache* Qwen35::paged_kv() { return impl_->kv.get(); }
@@ -724,6 +812,7 @@ void Qwen35::reset() {
       std::fill(st.recurrent.begin(), st.recurrent.end(), 0.0f);
     }
   }
+  if (im.dev_runner) im.dev_runner->reset_all();
   if (im.mtp) {
     im.mtp->seq_len = 0;
     if (im.mtp_kv) im.mtp_kv->reset_row_table(0);
@@ -739,6 +828,7 @@ void Qwen35::reset_row(int row) {
     std::fill(st.conv.begin(), st.conv.end(), 0.0f);
     std::fill(st.recurrent.begin(), st.recurrent.end(), 0.0f);
   }
+  if (im.dev_runner) im.dev_runner->reset_row(row);
 }
 
 LinearStateSnapshot Qwen35::snapshot_linear_state(int row) {
@@ -750,7 +840,11 @@ LinearStateSnapshot Qwen35::snapshot_linear_state(int row) {
   for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
     const Impl::Layer& layer = im.layers[li];
     if (layer.type != "linear_attention") continue;
-    const Impl::LinearState& st = im.linear_states[row * im.n_linear + layer.lin.state_idx];
+    Impl::LinearState& st = im.linear_states[row * im.n_linear + layer.lin.state_idx];
+    if (im.dev_runner) {
+      im.dev_runner->sync_state_to_host(row, layer.lin.state_idx, st.conv.data(),
+                                        st.recurrent.data());
+    }
     LinearLayerState ls;
     ls.layer = li;
     ls.conv = st.conv;
@@ -768,10 +862,16 @@ void Qwen35::restore_linear_state(int row, const LinearStateSnapshot& snapshot) 
   for (const auto& kv : snapshot.layers) {
     const int li = kv.first;
     if (li < 0 || li >= static_cast<int>(im.layers.size())) continue;
-    Impl::LinearState& st = im.linear_states[row * im.n_linear + im.layers[li].lin.state_idx];
+    const int sidx = im.layers[li].lin.state_idx;
+    Impl::LinearState& st = im.linear_states[row * im.n_linear + sidx];
     st.conv = kv.second.conv;
     st.recurrent = kv.second.recurrent;
+    if (im.dev_runner) {
+      im.dev_runner->upload_state_from_host(row, sidx, st.conv.data(),
+                                            st.recurrent.data());
+    }
   }
+  if (im.dev_runner) im.dev_runner->mark_kv_dirty();
 }
 
 // ---------------------------------------------------------------------------
@@ -815,6 +915,13 @@ const int half = rot / 2;
   // 多模态切片：把落在本块内的图像嵌入按绝对位置对齐，占位 token 的文本嵌入随后被覆盖。
   const MMInput* mm = req.mm.get();
   const bool has_mm = mm && mm->has_image();
+
+  // CoreX 设备常驻快路径：稠密单卡纯文本，权重/KV 池/线性状态全程驻留显存，单流串联。
+  if (!has_mm && pc.single()) {
+    if (Qwen35DeviceRunner* dr = im.maybe_dev_runner()) {
+      return dr->run(req, keep, want_hidden);
+    }
+  }
   std::vector<float> mm_embeds;
   std::vector<int> embed_row(total, -1);
   if (has_mm) {
@@ -875,35 +982,40 @@ VerifyResult result;
         const int dv = lin.dv;
         const int rep = lin.num_v / lin.num_k;
 
-        std::vector<float> fused(static_cast<size_t>(conv_dim) + vdim + num_v + num_v);
-        lin.qkvzb_a.project(tmp.data(), 1, fused.data());
-        const float* qkv = fused.data();
+        im.ws_fused.resize(static_cast<size_t>(conv_dim) + vdim + num_v + num_v);
+        lin.qkvzb_a.project(tmp.data(), 1, im.ws_fused.data());
+        const float* qkv = im.ws_fused.data();
         const float* z = qkv + conv_dim;
         const float* b = z + vdim;
         const float* a = b + num_v;
 
         Impl::LinearState& st = im.linear_states[row * im.n_linear + lin.state_idx];
-        std::vector<float> conv_out(conv_dim);
+        im.ws_conv_out.resize(static_cast<size_t>(conv_dim));
         backend().conv1d_silu(lin.conv_w.f32(), qkv, st.conv.data(), conv_dim, lin.kernel,
-                              conv_out.data());
+                              im.ws_conv_out.data());
 
-        const float* q = conv_out.data();
-        const float* k = conv_out.data() + kdim;
-        const float* v = conv_out.data() + 2 * kdim;
+        const float* q = im.ws_conv_out.data();
+        const float* k = im.ws_conv_out.data() + kdim;
+        const float* v = im.ws_conv_out.data() + 2 * kdim;
 
-        std::vector<float> q_pro(num_v * dk), k_pro(num_v * dk), v_pro(num_v * dv);
-        std::vector<float> beta(num_v), g(num_v);
+        im.ws_q_pro.resize(static_cast<size_t>(num_v) * dk);
+        im.ws_k_pro.resize(static_cast<size_t>(num_v) * dk);
+        im.ws_v_pro.resize(static_cast<size_t>(num_v) * dv);
+        im.ws_beta.resize(static_cast<size_t>(num_v));
+        im.ws_g.resize(static_cast<size_t>(num_v));
         backend().delta_prologue(q, k, v, b, a, lin.neg_expA.data(), lin.dt_bias.data(),
-                                 q_pro.data(), k_pro.data(), v_pro.data(), beta.data(), g.data(),
+                                 im.ws_q_pro.data(), im.ws_k_pro.data(), im.ws_v_pro.data(),
+                                 im.ws_beta.data(), im.ws_g.data(),
                                  num_v, dk, dv, rep, lin.qscale);
 
-        std::vector<float> delta_out(num_v * dv);
-        backend().delta_step(q_pro.data(), k_pro.data(), v_pro.data(), beta.data(), g.data(),
-                             st.recurrent.data(), num_v, dk, dv, delta_out.data());
+        im.ws_delta_out.resize(static_cast<size_t>(num_v) * dv);
+        backend().delta_step(im.ws_q_pro.data(), im.ws_k_pro.data(), im.ws_v_pro.data(),
+                             im.ws_beta.data(), im.ws_g.data(),
+                             st.recurrent.data(), num_v, dk, dv, im.ws_delta_out.data());
 
-        std::vector<float> gated(num_v * dv);
-        lin.norm.apply(delta_out.data(), z, num_v, gated.data());
-        lin.out_proj.project(gated.data(), 1, h.data());
+        im.ws_gated.resize(static_cast<size_t>(num_v) * dv);
+        lin.norm.apply(im.ws_delta_out.data(), z, num_v, im.ws_gated.data());
+        lin.out_proj.project(im.ws_gated.data(), 1, h.data());
         // 行并行：本地部分和需在 TP 组内全归约。
         if (pc.tp > 1 && comm) {
           std::vector<float> partial = h;
@@ -914,21 +1026,23 @@ VerifyResult result;
         const int nh = full.local_nh > 0 ? full.local_nh : im.cfg.num_attention_heads;
         const int nkv = full.local_nkv > 0 ? full.local_nkv : im.cfg.num_key_value_heads;
         const int qg_n = nh * 2 * hd;
-        std::vector<float> fused(static_cast<size_t>(qg_n) + nkv * hd + nkv * hd);
-        full.qkv.project(tmp.data(), 1, fused.data());
-        const float* qg = fused.data();
+        im.ws_fused.resize(static_cast<size_t>(qg_n) + nkv * hd + nkv * hd);
+        full.qkv.project(tmp.data(), 1, im.ws_fused.data());
+        const float* qg = im.ws_fused.data();
         const float* k_in = qg + qg_n;
         const float* v_in = k_in + nkv * hd;
 
-        std::vector<float> q_raw(nh * hd), gate(nh * hd);
+        im.ws_q_raw.resize(static_cast<size_t>(nh) * hd);
+        im.ws_gate.resize(static_cast<size_t>(nh) * hd);
         for (int hh = 0; hh < nh; ++hh) {
-          std::memcpy(q_raw.data() + hh * hd, qg + hh * 2 * hd, hd * sizeof(float));
-          std::memcpy(gate.data() + hh * hd, qg + hh * 2 * hd + hd, hd * sizeof(float));
+          std::memcpy(im.ws_q_raw.data() + hh * hd, qg + hh * 2 * hd, hd * sizeof(float));
+          std::memcpy(im.ws_gate.data() + hh * hd, qg + hh * 2 * hd + hd, hd * sizeof(float));
         }
 
-        std::vector<float> qn(nh * hd), kn(nkv * hd);
-        full.q_norm.apply(q_raw.data(), nh, qn.data());
-        full.k_norm.apply(k_in, nkv, kn.data());
+        im.ws_qn.resize(static_cast<size_t>(nh) * hd);
+        im.ws_kn.resize(static_cast<size_t>(nkv) * hd);
+        full.q_norm.apply(im.ws_q_raw.data(), nh, im.ws_qn.data());
+        full.k_norm.apply(k_in, nkv, im.ws_kn.data());
 
         // mRoPE：prompt 内的 token 用显式三轴位置合成 cos/sin；生成阶段（pos >=
         // prompt_len）退回一维表，下标叠 rope_delta。纯文本路径逐位不变。
@@ -947,29 +1061,33 @@ VerifyResult result;
           cos_row = im.cos_table.data() + dpos * rot;
           sin_row = im.sin_table.data() + dpos * rot;
         }
-        std::vector<float> q_out(nh * hd), k_out(nkv * hd);
-        backend().rope_apply(qn.data(), kn.data(), cos_row, sin_row, 1, nh, nkv, hd, rot,
-                             q_out.data(), k_out.data());
+        im.ws_q_out.resize(static_cast<size_t>(nh) * hd);
+        im.ws_k_out.resize(static_cast<size_t>(nkv) * hd);
+        backend().rope_apply(im.ws_qn.data(), im.ws_kn.data(), cos_row, sin_row, 1, nh, nkv,
+                             hd, rot, im.ws_q_out.data(), im.ws_k_out.data());
 
-        std::vector<int8_t> k_i8(nkv * hd), v_i8(nkv * hd);
-        std::vector<float> k_s(nkv), v_s(nkv);
-        backend().kv_quant(k_out.data(), nkv, hd, k_i8.data(), k_s.data());
-        backend().kv_quant(v_in, nkv, hd, v_i8.data(), v_s.data());
+        im.ws_k_i8.resize(static_cast<size_t>(nkv) * hd);
+        im.ws_v_i8.resize(static_cast<size_t>(nkv) * hd);
+        im.ws_k_s.resize(static_cast<size_t>(nkv));
+        im.ws_v_s.resize(static_cast<size_t>(nkv));
+        backend().kv_quant(im.ws_k_out.data(), nkv, hd, im.ws_k_i8.data(), im.ws_k_s.data());
+        backend().kv_quant(v_in, nkv, hd, im.ws_v_i8.data(), im.ws_v_s.data());
 
         const int64_t slot = req.slot_row[pos];
         const int pool_idx = im.full_pool_of_layer[li];
-        im.kv->write_token(pool_idx, slot, k_i8.data(), k_s.data(), v_i8.data(), v_s.data());
+        im.kv->write_token(pool_idx, slot, im.ws_k_i8.data(), im.ws_k_s.data(),
+                           im.ws_v_i8.data(), im.ws_v_s.data());
 
-        std::vector<int64_t> slots(pos + 1);
-        for (int p = 0; p <= pos; ++p) slots[p] = req.slot_row[p];
+        im.ws_slots.resize(static_cast<size_t>(pos + 1));
+        for (int p = 0; p <= pos; ++p) im.ws_slots[p] = req.slot_row[p];
 
-        std::vector<float> attn_out(nh * hd);
-        backend().attn_paged(q_out.data(), gate.data(), im.kv->k_data(pool_idx),
+        im.ws_attn_out.resize(static_cast<size_t>(nh) * hd);
+        backend().attn_paged(im.ws_q_out.data(), im.ws_gate.data(), im.kv->k_data(pool_idx),
                               im.kv->v_data(pool_idx), im.kv->k_scale(pool_idx),
-                              im.kv->v_scale(pool_idx), slots.data(),
+                              im.kv->v_scale(pool_idx), im.ws_slots.data(),
                               static_cast<int64_t>(pos + 1), nh, nkv, hd, scale,
-                              attn_out.data());
-        full.o_proj.project(attn_out.data(), 1, h.data());
+                              im.ws_attn_out.data());
+        full.o_proj.project(im.ws_attn_out.data(), 1, h.data());
         // 行并行：o_proj 本地部分和全归约到完整隐藏态。
         if (pc.tp > 1 && comm) {
           std::vector<float> partial = h;
@@ -984,10 +1102,10 @@ VerifyResult result;
       if (!layer.is_moe) {
         // gate_up 沿输出维融合 gate+up：本地中间维由 n/2 给出（k 是隐藏维）。
         const int I_local = static_cast<int>(layer.gate_up.n / 2);
-        std::vector<float> gate_up_buf(2 * I_local);
-        layer.gate_up.project(mlp_in.data(), 1, gate_up_buf.data());
-        float* gate = gate_up_buf.data();
-        float* up = gate_up_buf.data() + I_local;
+        im.ws_gu.resize(static_cast<size_t>(2) * I_local);
+        layer.gate_up.project(mlp_in.data(), 1, im.ws_gu.data());
+        float* gate = im.ws_gu.data();
+        float* up = im.ws_gu.data() + I_local;
         backend().silu_mul(gate, up, I_local, up);
         layer.down.project(up, 1, mlp_out.data());
         if (pc.tp > 1 && comm) {

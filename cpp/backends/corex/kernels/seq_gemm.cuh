@@ -1,65 +1,157 @@
-// Coffin.cpp -- 整批 GEMM 内核（多 token prefill 路径）。
+// @file seq_gemm.cuh
+// @brief 批量 GEMM 回退核：每 warp 覆盖 (BM=8, BN=4) 分块，4 字节合并读 + warp shuffle。
 //
-// 与 gemv.cuh 同一数值口径：fp32 累加、int8-nk 逐行 scale。区别是网格覆盖
-// M×N 个输出元素，一次启动算完整批 token，避免 decode 风格的逐行 GEMV 启动开销。
-// 权重布局 [N, K] 行主序，与 LinearWeight 的 QWeight / dense 一致。
+// 大 M 且 K 满足 libcublas 32 对齐时由 backend_corex.cpp 直接走 libcublas TN (W8A8
+// 39.5 TOPS / f32 12.6 TF)；本核用于小 M (<=8 委托 gemv_nk_i8_fast_kernel) 或非对齐
+// 形状回退，相比旧版「每输出标量一个 128 线程块」减少百倍块数与 8x 权重带宽。
 
 #pragma once
 
 #include "corex_scalar.h"
-#include "corex_i8.h"
+#include "gemv.cuh"
 
 #include <cstdint>
 
-// y[M, N] = x[M, K] @ W^T，int8 权重，逐行 fp32 scale。
-template <typename T>
-__global__ void gemm_seq_i8_kernel(const int8_t* __restrict__ w, const T* __restrict__ x,
-                                   const float* __restrict__ scale, float* __restrict__ y,
-                                   int M, int N, int K) {
-  const int64_t idx = blockIdx.x;
-  if (idx >= static_cast<int64_t>(M) * N) return;
-  const int r = static_cast<int>(idx / N);
-  const int o = static_cast<int>(idx % N);
-  const int8_t* wr = w + static_cast<size_t>(o) * K;
-  const T* xr = x + static_cast<size_t>(r) * K;
+template <int BM, int BN>
+__global__ void gemm_seq_i8_tiled_kernel(const int8_t* __restrict__ w,
+                                         const float* __restrict__ x,
+                                         const float* __restrict__ scale,
+                                         float* __restrict__ y,
+                                         int M, int N, int K, int aligned4) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+  const int n0 = (static_cast<int>(blockIdx.x) * warps_per_block + warp) * BN;
+  const int m0 = static_cast<int>(blockIdx.y) * BM;
+  if (n0 >= N || m0 >= M) return;
 
-  float acc = 0.f;
-  for (int k = threadIdx.x; k < K; k += blockDim.x) {
-    acc += CxScalar<T>::to_float(xr[k]) * static_cast<float>(wr[k]);
+  const int8_t* wr[BN];
+#pragma unroll
+  for (int j = 0; j < BN; ++j) {
+    const int nn = n0 + j;
+    wr[j] = w + static_cast<size_t>(nn < N ? nn : 0) * K;
   }
 
-  __shared__ float red[256];
-  red[threadIdx.x] = acc;
-  __syncthreads();
-  for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
-    if (threadIdx.x < off) red[threadIdx.x] += red[threadIdx.x + off];
-    __syncthreads();
+  float acc[BM][BN];
+#pragma unroll
+  for (int i = 0; i < BM; ++i) {
+#pragma unroll
+    for (int j = 0; j < BN; ++j) acc[i][j] = 0.f;
   }
-  if (threadIdx.x == 0) y[static_cast<size_t>(r) * N + o] = red[0] * scale[o];
+
+  if (aligned4) {
+    constexpr int step = 32 * 4;
+    const int steps = K / step;
+    for (int s = 0; s < steps; ++s) {
+      const int off = s * step + lane * 4;
+      alignas(4) int8_t w4[BN][4];
+#pragma unroll
+      for (int j = 0; j < BN; ++j) {
+        *reinterpret_cast<int*>(w4[j]) = *reinterpret_cast<const int*>(wr[j] + off);
+      }
+#pragma unroll
+      for (int i = 0; i < BM; ++i) {
+        const int mm = m0 + i;
+        const float* xr = x + static_cast<size_t>(mm < M ? mm : 0) * K + off;
+        const float x0 = xr[0], x1 = xr[1], x2 = xr[2], x3 = xr[3];
+#pragma unroll
+        for (int j = 0; j < BN; ++j) {
+          acc[i][j] = fmaf(static_cast<float>(w4[j][0]), x0, acc[i][j]);
+          acc[i][j] = fmaf(static_cast<float>(w4[j][1]), x1, acc[i][j]);
+          acc[i][j] = fmaf(static_cast<float>(w4[j][2]), x2, acc[i][j]);
+          acc[i][j] = fmaf(static_cast<float>(w4[j][3]), x3, acc[i][j]);
+        }
+      }
+    }
+    for (int k = steps * step + lane; k < K; k += 32) {
+#pragma unroll
+      for (int i = 0; i < BM; ++i) {
+        const int mm = m0 + i;
+        const float xv = x[static_cast<size_t>(mm < M ? mm : 0) * K + k];
+#pragma unroll
+        for (int j = 0; j < BN; ++j) {
+          acc[i][j] = fmaf(static_cast<float>(wr[j][k]), xv, acc[i][j]);
+        }
+      }
+    }
+  } else {
+    for (int k = lane; k < K; k += 32) {
+#pragma unroll
+      for (int i = 0; i < BM; ++i) {
+        const int mm = m0 + i;
+        const float xv = x[static_cast<size_t>(mm < M ? mm : 0) * K + k];
+#pragma unroll
+        for (int j = 0; j < BN; ++j) {
+          acc[i][j] = fmaf(static_cast<float>(wr[j][k]), xv, acc[i][j]);
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < BM; ++i) {
+    const int mm = m0 + i;
+#pragma unroll
+    for (int j = 0; j < BN; ++j) {
+      float v = acc[i][j];
+      for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+      const int nn = n0 + j;
+      if (lane == 0 && mm < M && nn < N) {
+        y[static_cast<size_t>(mm) * N + nn] = v * scale[nn];
+      }
+    }
+  }
 }
 
-// y[M, N] = x[M, K] @ W^T，dense fp32 权重。
-template <typename T>
-__global__ void gemm_seq_dense_kernel(const T* __restrict__ w, const T* __restrict__ x,
-                                      float* __restrict__ y, int M, int N, int K) {
-  const int64_t idx = blockIdx.x;
-  if (idx >= static_cast<int64_t>(M) * N) return;
-  const int r = static_cast<int>(idx / N);
-  const int o = static_cast<int>(idx % N);
-  const T* wr = w + static_cast<size_t>(o) * K;
-  const T* xr = x + static_cast<size_t>(r) * K;
+template <int BM, int BN>
+__global__ void gemm_seq_dense_tiled_kernel(const float* __restrict__ w,
+                                            const float* __restrict__ x,
+                                            float* __restrict__ y,
+                                            int M, int N, int K) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+  const int n0 = (static_cast<int>(blockIdx.x) * warps_per_block + warp) * BN;
+  const int m0 = static_cast<int>(blockIdx.y) * BM;
+  if (n0 >= N || m0 >= M) return;
 
-  float acc = 0.f;
-  for (int k = threadIdx.x; k < K; k += blockDim.x) {
-    acc += CxScalar<T>::to_float(xr[k]) * CxScalar<T>::to_float(wr[k]);
+  const float* wr[BN];
+#pragma unroll
+  for (int j = 0; j < BN; ++j) {
+    const int nn = n0 + j;
+    wr[j] = w + static_cast<size_t>(nn < N ? nn : 0) * K;
   }
 
-  __shared__ float red[256];
-  red[threadIdx.x] = acc;
-  __syncthreads();
-  for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
-    if (threadIdx.x < off) red[threadIdx.x] += red[threadIdx.x + off];
-    __syncthreads();
+  float acc[BM][BN];
+#pragma unroll
+  for (int i = 0; i < BM; ++i) {
+#pragma unroll
+    for (int j = 0; j < BN; ++j) acc[i][j] = 0.f;
   }
-  if (threadIdx.x == 0) y[static_cast<size_t>(r) * N + o] = red[0];
+
+  for (int k = lane; k < K; k += 32) {
+#pragma unroll
+    for (int i = 0; i < BM; ++i) {
+      const int mm = m0 + i;
+      const float xv = x[static_cast<size_t>(mm < M ? mm : 0) * K + k];
+#pragma unroll
+      for (int j = 0; j < BN; ++j) {
+        acc[i][j] = fmaf(wr[j][k], xv, acc[i][j]);
+      }
+    }
+  }
+
+#pragma unroll
+  for (int i = 0; i < BM; ++i) {
+    const int mm = m0 + i;
+#pragma unroll
+    for (int j = 0; j < BN; ++j) {
+      float v = acc[i][j];
+      for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+      const int nn = n0 + j;
+      if (lane == 0 && mm < M && nn < N) {
+        y[static_cast<size_t>(mm) * N + nn] = v;
+      }
+    }
+  }
 }

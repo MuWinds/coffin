@@ -148,6 +148,388 @@ int coffin_delta_commit(const void* base, const void* record, void* st, int head
                        int dk, int dv, int steps, void* stream, char* err,
                        int errlen);
 
+// ---- W8A8 prefill (quant + libcublas TN + epilogue) ----------------------
+
+// Per-token symmetric int8 activation quantisation (amax floor 1e-5, rn, [-127,127]).
+int coffin_quant_act_i8(const void* xp, void* out_qp, void* out_sp, long long m,
+                        long long k, int code, void* stream, char* errbuf,
+                        int errlen);
+
+// Out[m, col] = (float)c[m, col] * xs[m] * ws[col] with fixed 16x8 grid blocks.
+int coffin_w8a8_epilogue(const void* cp, const void* xsp, const void* wsp, void* outp,
+                         long long rows, long long cols, long long stride, int code,
+                         void* stream, char* errbuf, int errlen);
+
+// ---- split-K paged decode attention --------------------------------------
+
+int coffin_attn_slice_split(const void* q, const void* kc, const void* vc,
+                            const void* ks, const void* vs, const void* slots,
+                            void* part_acc, void* part_ml, int n, int nh, int nkv,
+                            int hd, int rep, int split, float scale, void* stream,
+                            char* err, int errlen);
+
+int coffin_attn_combine(const void* part_acc, const void* part_ml, const void* gate,
+                        void* out, int nh, int hd, int split, void* stream, char* err,
+                        int errlen);
+
+// ---- Qwen3.5 device-resident glue ops ------------------------------------
+
+int coffin_embed_lookup_f32(const void* table, const void* token_ids, void* out,
+                            int count, int hidden, int vocab, void* stream,
+                            char* err, int errlen);
+
+int coffin_embed_lookup_i8(const void* wq, const void* scale, const void* token_ids,
+                           void* out, int count, int hidden, int vocab, void* stream,
+                           char* err, int errlen);
+
+int coffin_qweight_slice_rows(const void* src, void* dst, long long rows,
+                              long long cols, long long src_stride, void* stream,
+                              char* err, int errlen);
+
+int coffin_add_inplace_f32(void* dst, const void* src, long long n, void* stream,
+                           char* err, int errlen);
+
+int coffin_split_qg_f32(const void* qkv, void* q_out, void* gate_out, void* k_out,
+                        void* v_out, int rows, int nh, int nkv, int hd, void* stream,
+                        char* err, int errlen);
+
+int coffin_split_qkvzba_f32(const void* fused, void* qkv_out, void* z_out,
+                            void* b_out, void* a_out, int rows, int conv_dim,
+                            int vdim, int num_v, void* stream, char* err, int errlen);
+
+int coffin_kv_write_paged(void* kc, void* vc, void* ks, void* vs,
+                          const void* k_i8, const void* k_s,
+                          const void* v_i8, const void* v_s,
+                          const void* slots, int rows, int nkv, int hd,
+                          void* stream, char* err, int errlen);
+
+int coffin_delta_prologue_seq(const void* qkv, const void* b, const void* a,
+                              const void* neg_expA, const void* dt_bias,
+                              void* q_out, void* k_out, void* v_out,
+                              void* beta, void* g, double qscale,
+                              int rows, int rep, int nv, int dk, int dv,
+                              int kdim, int conv_dim,
+                              void* stream, char* err, int errlen);
+
+// ---- BI-V100 tuned bf16x GEMV & fused Qwen3.5 decode kernels -------------
+
+int coffin_gemv_nk_i8_bf16x(const void* wtn, const void* x_bf16, const void* scale,
+                            long long N, long long K, void* y_f32, void* stream,
+                            char* err, int errlen);
+
+int coffin_gemv_gu_silu_bf16x(const void* wtn, const void* x_bf16, const void* scale,
+                              long long I, long long K, void* y_bf16, void* stream,
+                              char* err, int errlen);
+
+int coffin_rms_norm_to_bf16(const void* xp, const void* wp, void* y_bf16, int m, int n,
+                            long long pitch, float eps, void* stream,
+                            char* errbuf, int errlen);
+
+int coffin_add_rms_norm_to_bf16(const void* addp, void* xp, const void* wp,
+                                void* y_bf16, int m, int n, long long pitch,
+                                float eps, void* stream, char* errbuf, int errlen);
+
+int coffin_rms_norm_gated_to_bf16(const void* xp, const void* wp, const void* gatep,
+                                  void* y_bf16, int m, int n, float eps, void* stream,
+                                  char* errbuf, int errlen);
+
+int coffin_full_attn_prep_decode(const void* qkv, const void* q_norm, const void* k_norm,
+                                 const void* cos_row, const void* sin_row,
+                                 void* q_out, void* gate_out,
+                                 void* kc, void* vc, void* ks, void* vs,
+                                 int64_t slot, int nh, int nkv, int hd, int rot,
+                                 float eps, void* stream, char* err, int errlen);
+
+int coffin_conv_delta_prologue_decode(const void* conv_w, const void* qkv,
+                                      const void* b, const void* a,
+                                      const void* neg_expA, const void* dt_bias,
+                                      const void* conv_state_in,
+                                      void* conv_state_out,
+                                      void* q_out, void* k_out, void* v_out,
+                                      void* beta, void* g,
+                                      double qscale, int rep, int nv,
+                                      int dk, int dv, int kdim, int conv_dim,
+                                      void* stream, char* err, int errlen);
+
+int coffin_delta_seq(const void* q, const void* k, const void* v,
+                     const void* beta, const void* g, void* st, void* out,
+                     int T, int heads, int dk, int dv, void* stream,
+                     char* err, int errlen);
+
+int coffin_attn_decode_short(const void* q, const void* gate,
+                             const void* kc, const void* vc,
+                             const void* ks, const void* vs,
+                             const void* slots, void* out,
+                             int n, int nh, int nkv, int hd, int rep,
+                             float scale, void* stream, char* err, int errlen);
+
+int coffin_silu_mul_to_bf16(const void* gate_f32, const void* up_f32,
+                            void* out_bf16, long long n,
+                            void* stream, char* err, int errlen);
+
+int coffin_f32_to_bf16(const void* in_f32, void* out_bf16, long long n,
+                       void* stream, char* err, int errlen);
+
+int coffin_interleave_gu_i8(const void* w_src, const void* s_src,
+                            void* w_dst, void* s_dst,
+                            long long I, long long K,
+                            void* stream, char* err, int errlen);
+
+int coffin_gemv_gu_silu_intlv_bf16x(const void* w_intlv, const void* x_bf16,
+                                    const void* s_intlv, long long I, long long K,
+                                    void* y_bf16, void* stream,
+                                    char* err, int errlen);
+
+int coffin_delta_rms_gated_bf16(const void* q, const void* k, const void* v,
+                                const void* beta, const void* g, void* st,
+                                const void* norm_w, const void* z,
+                                void* out_bf16, int heads, int dk, int dv,
+                                float eps, void* stream, char* err, int errlen);
+
+int coffin_delta_rms_gated_f16(const void* q, const void* k, const void* v,
+                               const void* beta, const void* g, void* st,
+                               const void* norm_w, const void* z,
+                               void* out_f16, int heads, int dk, int dv,
+                               float eps, void* stream, char* err, int errlen);
+
+int coffin_attn_decode_short_bf16(const void* q, const void* gate,
+                                  const void* kc, const void* vc,
+                                  const void* ks, const void* vs,
+                                  const void* slots, void* out_bf16,
+                                  int n, int nh, int nkv, int hd, int rep,
+                                  float scale, void* stream, char* err, int errlen);
+
+int coffin_attn_prefill_gqa4(const void* q, const void* gate,
+                             const void* kc, const void* vc,
+                             const void* ks, const void* vs,
+                             void* out, const void* slots,
+                             int q_rows, int nh, int nkv, int hd,
+                             float scale, void* stream, char* err, int errlen);
+
+int coffin_attn_decode_gqa4_split(const void* q, const void* kc, const void* vc,
+                                  const void* ks, const void* vs,
+                                  const void* slots, void* part_acc, void* part_ml,
+                                  int n, int nh, int nkv, int hd, int split,
+                                  float scale, void* stream, char* err, int errlen);
+
+// ---- Prefill W8A8 / GDN / Flash-style libcublas FP16 helpers --------------
+
+int coffin_w8a8_gu_silu_quant_i8(const void* c_i32, const void* xs_f32,
+                                 const void* ws_f32, void* out_q, void* out_s,
+                                 long long m, long long I, void* stream,
+                                 char* err, int errlen);
+
+int coffin_delta_prologue_seq_strided(const void* qkv, const void* b, const void* a,
+                                      const void* neg_expA, const void* dt_bias,
+                                      void* q_out, void* k_out, void* v_out,
+                                      void* beta, void* g, double qscale,
+                                      int rows, int rep, int nv, int dk, int dv,
+                                      int kdim, int conv_dim, int ba_stride,
+                                      void* stream, char* err, int errlen);
+
+int coffin_rms_norm_gated_strided(const void* xp, const void* wp,
+                                  const void* gatep, void* yp,
+                                  int tokens, int num_v, int dv,
+                                  long long gate_stride, float eps,
+                                  void* stream, char* errbuf, int errlen);
+
+int coffin_attn_prefill_pack_f16(const void* q_f32, const void* kc_i8,
+                                 const void* vc_i8, const void* ks_f32,
+                                 const void* vs_f32, const void* slots_i64,
+                                 void* q_f16, void* k_f16, void* v_f16,
+                                 int T, int nh, int nkv, int hd,
+                                 void* stream, char* err, int errlen);
+
+int coffin_softmax_causal_f16(void* sc_f16, int batch, int T, int q_off,
+                              void* stream, char* err, int errlen);
+
+int coffin_attn_prefill_unpack_gate_f16(const void* o_f16, const void* gate_f32,
+                                        void* out_f32, int T, int nh, int hd,
+                                        void* stream, char* err, int errlen);
+
+int coffin_full_attn_prep_prefill_f16(
+    const void* qkv, const void* q_norm, const void* k_norm,
+    const void* cos_tbl, const void* sin_tbl,
+    void* gate_out, void* q_f16, void* k_f16, void* v_f16,
+    void* kc, void* vc, void* ks, void* vs,
+    const void* slots_i64, int T, int nh, int nkv, int hd, int rot,
+    float eps, void* stream, char* err, int errlen);
+
+// ---- C=64 Block-Schur Tensor Core WY GDN prefill kernels ------------------
+
+int coffin_gdn_wy_prologue_pack_f16(
+    const void* conv_out, const void* b_in, const void* a_in,
+    const void* neg_expA, const void* dt_bias,
+    void* Qh, void* Kh, void* Vb, void* QGh,
+    void* G_out, void* gl_out, void* egl_out, void* beta_out, void* beg_out,
+    double qscale, int T, int rep, int H, int kdim, int conv_dim,
+    int ba_stride, int NC, void* stream, char* err, int errlen);
+
+int coffin_gdn_wy_mask_inv16_f16(
+    void* KK_A, void* QK, const void* beta_c, const void* G_in,
+    int T, int H, int NC, void* stream, char* err, int errlen);
+
+int coffin_gdn_wy_merge16_f16(
+    void* A, int H, int NC, void* stream, char* err, int errlen);
+
+int coffin_gdn_wy_scale_a_cols_f16(
+    const void* A, void* Aw, const void* beg,
+    int H, int NC, void* stream, char* err, int errlen);
+
+int coffin_gdn_wy_scan_prep_f16(
+    const void* Uh, void* Us, void* S, void* S_all,
+    const void* gl, const void* egl, int cid, int H, int NC,
+    void* stream, char* err, int errlen);
+
+int coffin_gdn_wy_load_st_f16(const void* st, void* Sh, int n,
+                              void* stream, char* err, int errlen);
+
+int coffin_gdn_wy_store_st_f16(const void* Sh, void* st, int n,
+                               void* stream, char* err, int errlen);
+
+// ---- Fused prefill norm + int8 activation quantization --------------------
+
+int coffin_rms_norm_quant_i8(const void* xp, const void* wp,
+                             void* out_q, void* out_s,
+                             int m, int n, long long pitch, float eps,
+                             void* stream, char* err, int errlen);
+
+int coffin_add_rms_norm_quant_i8(const void* addp, void* xp, const void* wp,
+                                 void* out_q, void* out_s,
+                                 int m, int n, long long pitch, float eps,
+                                 void* stream, char* err, int errlen);
+
+int coffin_rms_norm_gated_oh_f16_quant_i8(
+    const void* Oh, const void* wp, const void* gate_strided,
+    void* out_q, void* out_s,
+    int T, int H, int NC, int C, int D, long long gate_stride, float eps,
+    void* stream, char* err, int errlen);
+
+int coffin_rms_norm_gated_oh_f16(
+    const void* Oh, const void* wp, const void* gate_strided, void* y_f32,
+    int T, int H, int NC, int C, int D, long long gate_stride, float eps,
+    void* stream, char* err, int errlen);
+
+// ---- Chunked prefill (start_pos > 0) FP16 attention helpers ---------------
+
+int coffin_softmax_causal_f16_rect(void* sc_f16, int batch, int q_rows,
+                                   int k_len, int q_off,
+                                   void* stream, char* err, int errlen);
+
+int coffin_attn_prefill_pack_kv_f16(const void* kc_i8, const void* vc_i8,
+                                    const void* ks_f32, const void* vs_f32,
+                                    const void* slots_i64,
+                                    void* k_f16, void* v_f16,
+                                    int k_len, int nkv, int hd,
+                                    void* stream, char* err, int errlen);
+
+// 对齐到 8 的倍数以避开 BI-V100 libcublas FP16 奇数/非对齐回退（实测快 2.4-4.1x）。
+int coffin_full_attn_prep_prefill_f16_pad(
+    const void* qkv, const void* q_norm, const void* k_norm,
+    const void* cos_tbl, const void* sin_tbl,
+    void* gate_out, void* q_f16, void* k_f16, void* v_f16,
+    void* kc, void* vc, void* ks, void* vs,
+    const void* slots_i64, int T, int q_pad, int nh, int nkv, int hd, int rot,
+    float eps, void* stream, char* err, int errlen);
+
+int coffin_attn_prefill_pack_kv_f16_pad(const void* kc_i8, const void* vc_i8,
+                                        const void* ks_f32, const void* vs_f32,
+                                        const void* slots_i64,
+                                        void* k_f16, void* v_f16,
+                                        int k_len, int k_pad, int nkv, int hd,
+                                        void* stream, char* err, int errlen);
+
+int coffin_softmax_causal_f16_rect_pad(void* sc_f16, int batch, int q_rows,
+                                       int q_pad, int k_len, int k_pad, int q_off,
+                                       void* stream, char* err, int errlen);
+
+int coffin_attn_prefill_unpack_gate_f16_pad(const void* o_f16,
+                                            const void* gate_f32,
+                                            void* out_f32,
+                                            int T, int q_pad, int nh, int hd,
+                                            void* stream, char* err, int errlen);
+
+// ---- ATG / BI-V100 NT+ldc32 prefill & zero-spin decode fusions ------------
+
+int coffin_transpose_i8(const void* src, void* dst,
+                        long long rows, long long cols,
+                        long long src_ld, long long dst_ld,
+                        void* stream, char* errbuf, int errlen);
+
+int coffin_w8a8_epilogue_ldc(const void* cp, const void* xsp, const void* wsp,
+                             void* outp, long long rows, long long cols,
+                             long long ldc, long long out_stride, int code,
+                             void* stream, char* errbuf, int errlen);
+
+int coffin_w8a8_gu_silu_quant_i8_ldc(const void* c_i32, const void* xs_f32,
+                                     const void* ws_f32, void* out_q, void* out_s,
+                                     long long m, long long I, long long ldc,
+                                     void* stream, char* errbuf, int errlen);
+
+int coffin_gemv_gu_silu_tpr_bf16x(const void* wtn, const void* x_bf16,
+                                  const void* scale, long long I, long long K,
+                                  void* y_bf16, void* stream,
+                                  char* err, int errlen);
+
+int coffin_gemv_nk_i8_bf16x_add_rms(const void* wtn, const void* x_bf16,
+                                    const void* scale, long long N, long long K,
+                                    void* y_tmp, void* res_x, const void* norm_w,
+                                    void* out_bf16, void* counter, float eps,
+                                    void* stream, char* err, int errlen);
+
+// ---- ATG 4-bit dyadic group-128 decode kernels (__hfma2 FP16x2) -----------
+
+int coffin_pack_i8_to_i4_g128(const void* w_i8, const void* row_scale,
+                              void* out_w4, void* out_gs,
+                              long long N, long long K,
+                              void* stream, char* errbuf, int errlen);
+
+int coffin_gemv_i4_g128_h2(const void* w4, const void* gs_f16,
+                           const void* x_f16, long long N, long long K,
+                           void* y_f32, void* stream,
+                           char* err, int errlen);
+
+int coffin_gemv_gu_silu_i4_h2(const void* w4, const void* gs_f16,
+                              const void* x_f16, long long I, long long K,
+                              void* y_f16, void* stream,
+                              char* err, int errlen);
+
+int coffin_gemv_i4_g128_h2_tpr128(const void* w4, const void* gs_f16,
+                                  const void* x_f16, long long N, long long K,
+                                  void* y_f32, void* stream,
+                                  char* err, int errlen);
+
+int coffin_gemv_gu_silu_i4_h2_tpr128(const void* w4, const void* gs_f16,
+                                      const void* x_f16, long long I, long long K,
+                                      void* y_f16, void* stream,
+                                      char* err, int errlen);
+
+int coffin_gemv_gu_silu_i4_h2_bf16(const void* w4, const void* gs_f16,
+                                   const void* x_f16, long long I, long long K,
+                                   void* y_bf16, void* stream,
+                                   char* err, int errlen);
+
+int coffin_gemv_i4_g128_h2_add_rms_f16(const void* w4, const void* gs_f16,
+                                       const void* x_f16, long long N, long long K,
+                                       void* y_tmp, void* res_x,
+                                       const void* norm_w, void* out_f16,
+                                       void* counter, float eps,
+                                       void* stream, char* err, int errlen);
+
+int coffin_bf16_to_f16(const void* in_bf16, void* out_f16, long long n,
+                       void* stream, char* err, int errlen);
+
+int coffin_f32_to_f16(const void* in_f32, void* out_f16, long long n,
+                      void* stream, char* err, int errlen);
+
+int coffin_rms_norm_to_f16(const void* xp, const void* wp, void* y_f16,
+                           int m, int n, long long pitch, float eps,
+                           void* stream, char* errbuf, int errlen);
+
+int coffin_add_rms_norm_to_f16(const void* addp, void* xp, const void* wp,
+                               void* y_f16, int m, int n, long long pitch,
+                               float eps, void* stream, char* errbuf, int errlen);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

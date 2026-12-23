@@ -21,15 +21,19 @@ QWeight QWeight::quantize(const float* w, int64_t n, int64_t k) {
   Tensor q({n, k}, DType::I8);
   int8_t* qp = q.i8();
   std::vector<float> scale(static_cast<size_t>(n));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
   for (int64_t r = 0; r < n; ++r) {
     const float* row = w + r * k;
     float amax = 0.0f;
     for (int64_t c = 0; c < k; ++c) amax = std::max(amax, std::fabs(row[c]));
     float s = std::max(amax, 1e-8f) / 127.0f;
+    const float inv = 1.0f / s;
     scale[static_cast<size_t>(r)] = s;
     int8_t* qrow = qp + r * k;
     for (int64_t c = 0; c < k; ++c) {
-      float v = std::nearbyint(row[c] / s);
+      float v = std::nearbyint(row[c] * inv);
       if (v > 127.0f) v = 127.0f;
       if (v < -127.0f) v = -127.0f;
       qrow[c] = static_cast<int8_t>(v);

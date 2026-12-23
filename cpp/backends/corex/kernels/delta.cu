@@ -55,3 +55,90 @@ extern "C" int coffin_delta_commit(const void* base, const void* record, void* s
       static_cast<float*>(st), heads, dk, dv, steps);
   return cx::finish(e);
 }
+
+extern "C" int coffin_delta_seq(const void* q, const void* k, const void* v,
+                                const void* beta, const void* g, void* st, void* out,
+                                int T, int heads, int dk, int dv, void* stream,
+                                char* err, int errlen) {
+  const cx::Err e{err, errlen};
+  if (!q || !k || !v || !beta || !g || !st || !out) {
+    return cx::fail(e, "delta_seq needs non-null pointers");
+  }
+  if (T <= 0 || heads <= 0 || dk <= 0 || dv <= 0) {
+    return cx::fail(e, "delta_seq bad dims T=%d heads=%d dk=%d dv=%d", T, heads, dk, dv);
+  }
+  if (dk == 128 && (dv % 8) == 0 && dv >= 8 &&
+      (reinterpret_cast<uintptr_t>(st) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(v) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+    // BI-V100 cx4b10 预填充冠军：零屏障 float4 寄存器常驻（T=512/2048 快 12.1-12.5x）。
+    constexpr int nw = 4;
+    const int blocks_y = (dv + 8 * nw - 1) / (8 * nw);
+    delta_warp_f4_kernel<16, 2, 8><<<dim3(static_cast<unsigned>(heads),
+                                          static_cast<unsigned>(blocks_y)),
+                                     nw * 32, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(q), static_cast<const float*>(k),
+        static_cast<const float*>(v), static_cast<const float*>(beta),
+        static_cast<const float*>(g), static_cast<float*>(st),
+        static_cast<float*>(out), T, heads, dk, dv);
+    return cx::finish(e);
+  }
+  int ncol = dv < CX_DELTA_THREADS / CX_DELTA_WAY ? dv : CX_DELTA_THREADS / CX_DELTA_WAY;
+  int blocks_y = (dv + ncol - 1) / ncol;
+  const int threads = ncol * CX_DELTA_WAY;
+  const size_t smem = static_cast<size_t>(2 * dk + CX_DELTA_WAY * dv) * sizeof(float);
+  delta_seq_kernel<CX_DELTA_WAY><<<dim3(static_cast<unsigned>(heads),
+                                        static_cast<unsigned>(blocks_y)),
+                                   threads, smem, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(q), static_cast<const float*>(k),
+      static_cast<const float*>(v), static_cast<const float*>(beta),
+      static_cast<const float*>(g), static_cast<float*>(st),
+      static_cast<float*>(out), T, heads, dk, dv);
+  return cx::finish(e);
+}
+
+extern "C" int coffin_delta_rms_gated_bf16(const void* q, const void* k, const void* v,
+                                           const void* beta, const void* g, void* st,
+                                           const void* norm_w, const void* z,
+                                           void* out_bf16, int heads, int dk, int dv,
+                                           float eps, void* stream, char* err,
+                                           int errlen) {
+  const cx::Err e{err, errlen};
+  if (!q || !k || !v || !beta || !g || !st || !norm_w || !z || !out_bf16) {
+    return cx::fail(e, "delta_rms_gated_bf16 needs non-null pointers");
+  }
+  if (heads <= 0 || dk != 128 || dv != 128) {
+    return cx::fail(e, "delta_rms_gated_bf16 requires dk=dv=128, got %d/%d", dk, dv);
+  }
+  delta_rms_gated_bf16_kernel<4, 8, 32, 16><<<dim3(static_cast<unsigned>(heads)),
+                                              512, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(q), static_cast<const float*>(k),
+      static_cast<const float*>(v), static_cast<const float*>(beta),
+      static_cast<const float*>(g), static_cast<float*>(st),
+      static_cast<const float*>(norm_w), static_cast<const float*>(z),
+      static_cast<uint16_t*>(out_bf16), heads, dk, dv, eps);
+  return cx::finish(e);
+}
+
+extern "C" int coffin_delta_rms_gated_f16(const void* q, const void* k, const void* v,
+                                          const void* beta, const void* g, void* st,
+                                          const void* norm_w, const void* z,
+                                          void* out_f16, int heads, int dk, int dv,
+                                          float eps, void* stream, char* err,
+                                          int errlen) {
+  const cx::Err e{err, errlen};
+  if (!q || !k || !v || !beta || !g || !st || !norm_w || !z || !out_f16) {
+    return cx::fail(e, "delta_rms_gated_f16 needs non-null pointers");
+  }
+  if (heads <= 0 || dk != 128 || dv != 128) {
+    return cx::fail(e, "delta_rms_gated_f16 requires dk=dv=128, got %d/%d", dk, dv);
+  }
+  delta_rms_gated_f16_kernel<4, 8, 32, 16><<<dim3(static_cast<unsigned>(heads)),
+                                             512, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(q), static_cast<const float*>(k),
+      static_cast<const float*>(v), static_cast<const float*>(beta),
+      static_cast<const float*>(g), static_cast<float*>(st),
+      static_cast<const float*>(norm_w), static_cast<const float*>(z),
+      static_cast<__half*>(out_f16), heads, dk, dv, eps);
+  return cx::finish(e);
+}

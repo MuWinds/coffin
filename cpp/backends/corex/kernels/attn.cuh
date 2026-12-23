@@ -83,9 +83,10 @@ __global__ void kv_quant_kernel(const T* __restrict__ x, int8_t* __restrict__ ou
   amax = block_reduce(amax, red, true);
 
   const float s = fmaxf(amax, 1e-5f) / 127.0f;
+  const float inv = 1.0f / s;
   int8_t* qr = out_q + (size_t)row * N;
   for (int i = t; i < N; i += blockDim.x) {
-    int v = __float2int_rn(CxScalar<T>::to_float(xr[i]) / s);
+    int v = __float2int_rn(CxScalar<T>::to_float(xr[i]) * inv);
     if (v > 127) v = 127;
     if (v < -127) v = -127;
     qr[i] = (int8_t)v;

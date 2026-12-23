@@ -1,35 +1,36 @@
 // @file backend_corex.cpp
-// @brief CoreX GPU backend.
+// @brief CoreX (Iluvatar BI-V100) GPU backend:
+//   * dlopen libcublas zero-copy TN path (W8A8 int8 39.5 TOPS / f32 12.6 TF)
+//   * 32-lane warp-shuffle coalesced GEMV (450-512 GB/s)
+//   * grow-only device scratch buffers + pinned host staging + cached weights/norms
+//   * streaming split-K paged attention (KEY_BLOCK + int4 K loads)
+//   * CorexQwen35Runner: full VRAM-resident single-stream Qwen3.5 forward
 //
-// Module: coffin/engine. Selected through backend_registry.cpp by name "corex".
-//
-// Build split:
-//   * When COFFIN_HAVE_COREX is defined (cmake/corex.cmake, COFFIN_ENABLE_COREX=ON)
-//     the file compiles the real CorexBackend: 设备权重驻留缓存 + 复用激活缓冲，
-//     kernel entries from backends/corex/kernels through the C ABI in
-//     backends/corex/include/coffin/corex/corex_abi.h.
-//   * When the CoreX SDK was not compiled in, this TU contains no CoreX/private
-//     headers at all: create_corex_backend() returns nullptr and reports that the
-//     backend was not compiled in. The default CPU-only g++ build is unaffected.
-//
-// Reference semantics are aligned against src/backend_cpu.cpp (same guard
-// conditions, gate order, rounding). The C++ engine holds fp32 activations;
-// device kernels are instantiated on fp32.
+// Hard hardware constraints (platform/scow/AGENTS.md & BI-V100-card-profile.md):
+//   * NO CUDA graph, NO cp.async, NO cudaMallocAsync.
+//   * CUDA_R_8I = 3 (NOT 8); libcublas default computeType = legacy (10 / 0).
+//   * i8 lda requires 32-byte alignment (guarded by K % 128 == 0); N > 131072 chunked.
 
 #include "coffin/backend_accel.hpp"
-#include "coffin/ops.hpp"
 #include "coffin/dtype.hpp"
+#include "coffin/kv_cache.hpp"
+#include "coffin/ops.hpp"
+#include "coffin/quant.hpp"
 #include "coffin/weight_cache.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef COFFIN_HAVE_COREX
+
+#include <dlfcn.h>
 
 #include "coffin/corex/corex_abi.h"
 #include "coffin/corex/corex_runtime.h"
@@ -40,51 +41,309 @@ namespace {
 using namespace corex;
 
 constexpr int CX_ERR_LEN = 512;
+constexpr int64_t CX_LIB_MAX_N = 131072;  // libcublas row-chunk ceiling (lm_head=248320)
 
-//: Per-operation host context: owns the error buffer and exposes RAII device
-//: buffer helpers. Device buffers are released automatically on scope exit.
-class CxOpContext {
+// ---- libcublas dynamic loader (matches coffin/cxrt/linalg.py) -------------
+
+constexpr int CX_CUBLAS_OP_N = 0;
+constexpr int CX_CUBLAS_OP_T = 1;
+constexpr int CX_CUDA_R_32F = 0;
+constexpr int CX_CUDA_R_16F = 2;
+constexpr int CX_CUDA_R_8I = 3;  // NOT 8 (8 is CUDA_R_8U!)
+constexpr int CX_CUDA_R_32I = 10;
+constexpr int CX_CUBLAS_COMPUTE_32I_NEW = 0;
+constexpr int CX_CUBLAS_COMPUTE_32F_NEW = 1;
+constexpr int CX_CUBLAS_COMPUTE_32I_LEGACY = 10;
+constexpr int CX_CUBLAS_COMPUTE_32F_LEGACY = 0;
+constexpr int CX_CUBLAS_GEMM_DEFAULT = -1;
+
+bool env_flag_default(const char* name, bool def) {
+  const char* v = std::getenv(name);
+  if (v == nullptr || *v == '\0') return def;
+  return (*v != '0' && *v != 'n' && *v != 'N' && *v != 'f' && *v != 'F');
+}
+
+class CublasGemm {
  public:
-  explicit CxOpContext(corex::CxDevice& dev) : dev_(dev) {}
-
-  CxOpContext(const CxOpContext&) = delete;
-  CxOpContext& operator=(const CxOpContext&) = delete;
-
-  corex::CxDeviceBuffer upload(const void* host, size_t bytes) {
-    corex::CxDeviceBuffer buf(bytes);
-    if (bytes > 0) buf.copy_host_to_device(host, bytes);
-    return buf;
-  }
-
-  corex::CxDeviceBuffer alloc(size_t bytes) { return corex::CxDeviceBuffer(bytes); }
-
-  void finish() { dev_.synchronize(); }
-
-  void check(int rc, const char* op) {
-    if (rc != 0) {
-      const std::string msg = errbuf_[0] ? errbuf_ : std::string("unknown failure");
-      throw corex::CxError(std::string("CoreX ") + op + ": " + msg);
+  CublasGemm() { try_load(); }
+  ~CublasGemm() {
+    if (handle_ != nullptr && destroy_fn_ != nullptr) {
+      destroy_fn_(handle_);
+      handle_ = nullptr;
+    }
+    if (lib_ != nullptr) {
+      dlclose(lib_);
+      lib_ = nullptr;
     }
   }
 
-  char* errbuf() { return errbuf_; }
-  int errlen() const { return CX_ERR_LEN; }
-  void* stream() { return dev_.stream(); }
+  CublasGemm(const CublasGemm&) = delete;
+  CublasGemm& operator=(const CublasGemm&) = delete;
+
+  bool available() const { return ok_; }
+  bool has_strided_batched() const { return ok_ && gemm_sb_ex_fn_ != nullptr; }
+
+  // Zero-copy TN int8 GEMM: y[M,N] = xq[M,K] @ w[N,K]^T -> c_i32[M,N] (row-major).
+  // Returns 0 on success, non-zero if caller should fall back to custom kernel.
+  int gemm_ex_i8_tn(const int8_t* w_i8, const int8_t* xq_i8, int32_t* c_i32,
+                    int M, int N, int K, CXstream stream) {
+    if (!ok_) return -1;
+    if (set_stream_fn_(handle_, stream) != 0) return -1;
+    const int32_t alpha = 1;
+    const int32_t beta = 0;
+    return gemm_ex_fn_(handle_, CX_CUBLAS_OP_T, CX_CUBLAS_OP_N,
+                       N, M, K, &alpha,
+                       w_i8, CX_CUDA_R_8I, K,
+                       xq_i8, CX_CUDA_R_8I, K,
+                       &beta,
+                       c_i32, CX_CUDA_R_32I, N,
+                       compute_32i_, CX_CUBLAS_GEMM_DEFAULT);
+  }
+
+  // NN int8 GEMM with transposed weight W_kn [K,N] and row-major x_mk [M,K]:
+  //   c_i32[M, ldc] = x_mk @ w_kn (atgp3 BI-V100: ldc=N+32 jumps 38T -> 51.5T!).
+  int gemm_ex_i8_nn(const int8_t* w_kn, const int8_t* x_mk, int32_t* c_i32,
+                    int M, int N, int K, int ldc, CXstream stream) {
+    if (!ok_) return -1;
+    if (set_stream_fn_(handle_, stream) != 0) return -1;
+    const int32_t alpha = 1;
+    const int32_t beta = 0;
+    return gemm_ex_fn_(handle_, CX_CUBLAS_OP_N, CX_CUBLAS_OP_N,
+                       N, M, K, &alpha,
+                       w_kn, CX_CUDA_R_8I, N,
+                       x_mk, CX_CUDA_R_8I, K,
+                       &beta,
+                       c_i32, CX_CUDA_R_32I, ldc,
+                       compute_32i_, CX_CUBLAS_GEMM_DEFAULT);
+  }
+
+  // NT int8 GEMM with transposed weight W_kn [K,N] and transposed x_km [K,ldb]:
+  //   c_i32[Mp, ldc] = x_km^T @ w_kn (atgp3 BI-V100: ldc=N+32 jumps 32T -> 53.6T!).
+  int gemm_ex_i8_nt(const int8_t* w_kn, const int8_t* x_km, int32_t* c_i32,
+                    int Mp, int N, int K, int ldb, int ldc, CXstream stream) {
+    if (!ok_) return -1;
+    if (set_stream_fn_(handle_, stream) != 0) return -1;
+    const int32_t alpha = 1;
+    const int32_t beta = 0;
+    return gemm_ex_fn_(handle_, CX_CUBLAS_OP_N, CX_CUBLAS_OP_T,
+                       N, Mp, K, &alpha,
+                       w_kn, CX_CUDA_R_8I, N,
+                       x_km, CX_CUDA_R_8I, ldb,
+                       &beta,
+                       c_i32, CX_CUDA_R_32I, ldc,
+                       compute_32i_, CX_CUBLAS_GEMM_DEFAULT);
+  }
+
+  // StridedBatched FP16 GEMM (accumulate FP32 via legacy computeType on BI-V100).
+  int gemm_sb_ex_f16(int opA, int opB, int m, int n, int k, float alpha,
+                     const void* A, int lda, long long strideA,
+                     const void* B, int ldb, long long strideB,
+                     float beta, void* C, int ldc, long long strideC,
+                     int batchCount, CXstream stream) {
+    if (!ok_ || gemm_sb_ex_fn_ == nullptr) return -1;
+    if (set_stream_fn_(handle_, stream) != 0) return -1;
+    return gemm_sb_ex_fn_(handle_, opA, opB, m, n, k, &alpha,
+                          A, CX_CUDA_R_16F, lda, strideA,
+                          B, CX_CUDA_R_16F, ldb, strideB,
+                          &beta, C, CX_CUDA_R_16F, ldc, strideC,
+                          batchCount, CX_CUBLAS_COMPUTE_32F_LEGACY,
+                          CX_CUBLAS_GEMM_DEFAULT);
+  }
+
+  // Zero-copy TN f32 GEMM: y[M,N] = x[M,K] @ w[N,K]^T.
+  int gemm_ex_f32_tn(const float* w_f32, const float* x_f32, float* y_f32,
+                     int M, int N, int K, CXstream stream) {
+    if (!ok_) return -1;
+    if (set_stream_fn_(handle_, stream) != 0) return -1;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    return gemm_ex_fn_(handle_, CX_CUBLAS_OP_T, CX_CUBLAS_OP_N,
+                       N, M, K, &alpha,
+                       w_f32, CX_CUDA_R_32F, K,
+                       x_f32, CX_CUDA_R_32F, K,
+                       &beta,
+                       y_f32, CX_CUDA_R_32F, N,
+                       compute_32f_, CX_CUBLAS_GEMM_DEFAULT);
+  }
 
  private:
-  corex::CxDevice& dev_;
-  char errbuf_[CX_ERR_LEN] = {0};
+  using CreateFn = int (*)(void**);
+  using DestroyFn = int (*)(void*);
+  using SetStreamFn = int (*)(void*, void*);
+  using GemmExFn = int (*)(void*, int, int, int, int, int, const void*,
+                           const void*, int, int, const void*, int, int,
+                           const void*, void*, int, int, int, int);
+  using GemmSBExFn = int (*)(void*, int, int, int, int, int, const void*,
+                             const void*, int, int, long long,
+                             const void*, int, int, long long,
+                             const void*, void*, int, int, long long,
+                             int, int, int);
+
+  void try_load() {
+    if (!env_flag_default("COFFIN_USE_CUBLAS", true)) return;
+    const char* env_comp = std::getenv("COFFIN_CUBLAS_COMPUTE");
+    const bool use_new = (env_comp != nullptr && std::strcmp(env_comp, "new") == 0);
+    compute_32i_ = use_new ? CX_CUBLAS_COMPUTE_32I_NEW : CX_CUBLAS_COMPUTE_32I_LEGACY;
+    compute_32f_ = use_new ? CX_CUBLAS_COMPUTE_32F_NEW : CX_CUBLAS_COMPUTE_32F_LEGACY;
+
+    std::vector<std::string> candidates;
+    if (const char* p = std::getenv("COFFIN_CUBLAS"); p != nullptr && *p != '\0') {
+      candidates.emplace_back(p);
+    }
+    candidates.emplace_back("libcublas.so.10");
+    candidates.emplace_back("libcublas.so.11");
+    candidates.emplace_back("libcublas.so");
+    candidates.emplace_back("/usr/local/corex/lib64/libcublas.so.10");
+    candidates.emplace_back("/usr/local/corex/lib64/libcublas.so");
+    candidates.emplace_back("/usr/local/corex/lib/libcublas.so.10");
+    candidates.emplace_back("/usr/local/corex/lib/libcublas.so");
+
+    for (const auto& c : candidates) {
+      void* h = dlopen(c.c_str(), RTLD_LAZY | RTLD_LOCAL);
+      if (h == nullptr) continue;
+      auto cr = reinterpret_cast<CreateFn>(dlsym(h, "cublasCreate_v2"));
+      auto ds = reinterpret_cast<DestroyFn>(dlsym(h, "cublasDestroy_v2"));
+      auto ss = reinterpret_cast<SetStreamFn>(dlsym(h, "cublasSetStream_v2"));
+      auto gx = reinterpret_cast<GemmExFn>(dlsym(h, "cublasGemmEx"));
+      auto gsb = reinterpret_cast<GemmSBExFn>(dlsym(h, "cublasGemmStridedBatchedEx"));
+      if (!cr || !ds || !ss || !gx) {
+        dlclose(h);
+        continue;
+      }
+      void* handle = nullptr;
+      if (cr(&handle) != 0 || handle == nullptr) {
+        dlclose(h);
+        continue;
+      }
+      lib_ = h;
+      handle_ = handle;
+      destroy_fn_ = ds;
+      set_stream_fn_ = ss;
+      gemm_ex_fn_ = gx;
+      gemm_sb_ex_fn_ = gsb;
+      ok_ = true;
+      return;
+    }
+  }
+
+  void* lib_ = nullptr;
+  void* handle_ = nullptr;
+  DestroyFn destroy_fn_ = nullptr;
+  SetStreamFn set_stream_fn_ = nullptr;
+  GemmExFn gemm_ex_fn_ = nullptr;
+  GemmSBExFn gemm_sb_ex_fn_ = nullptr;
+  int compute_32i_ = CX_CUBLAS_COMPUTE_32I_LEGACY;
+  int compute_32f_ = CX_CUBLAS_COMPUTE_32F_LEGACY;
+  bool ok_ = false;
 };
 
-//: CoreX backend. One device handle and one non-default stream per instance.
-//: 权重按 host 标识驻留设备缓存，激活缓冲按需扩容复用，避免每算子重复上传权重、
-//: 重复 malloc/free 激活。
+struct CxErrBuf {
+  char buf[CX_ERR_LEN] = {0};
+
+  void check(int rc, const char* op) {
+    if (rc != 0) {
+      const std::string msg = buf[0] ? buf : std::string("unknown failure");
+      throw corex::CxError(std::string("CoreX ") + op + ": " + msg);
+    }
+  }
+};
+
+// Grow-only device buffer slot.
+struct GrowBuf {
+  corex::CxDeviceBuffer buf;
+  size_t cap = 0;
+
+  corex::CxDeviceBuffer& ensure(size_t bytes) {
+    if (cap >= bytes) return buf;
+    buf = corex::CxDeviceBuffer(bytes);
+    cap = bytes;
+    return buf;
+  }
+
+  void* ptr(size_t bytes) { return ensure(bytes).ptr(); }
+};
+
+enum class W8Mode { TN, NN, NT };
+
+inline W8Mode get_w8_mode() {
+  static const W8Mode mode = []() {
+    const char* v = std::getenv("COFFIN_CX_W8_MODE");
+    if (v == nullptr || *v == '\0') return W8Mode::NN;
+    if (std::strcmp(v, "tn") == 0 || std::strcmp(v, "TN") == 0) return W8Mode::TN;
+    if (std::strcmp(v, "nt") == 0 || std::strcmp(v, "NT") == 0) return W8Mode::NT;
+    return W8Mode::NN;
+  }();
+  return mode;
+}
+
+// BI-V100 atgp3 实测: c_i32 输出步长 ldc 按 +32 (gate_up +96) 错开 L2/HBM 银行冲突，
+// 将 NT 算力从 32-39 TOPS 推升到 51-55 TOPS (down K=9216 保持 +0 = 60.1 TOPS)。
+inline int64_t pick_i8_ldc(int64_t N, int64_t K) {
+  if (get_w8_mode() == W8Mode::TN) return N;
+  if (N == 18432 && K == 2560) return N + 96;
+  if (N == 2560 && K == 9216) return N;
+  if ((N & 63) == 0) return N + 32;
+  return N;
+}
+
+struct CachedWeight {
+  corex::CxDeviceBuffer w;
+  corex::CxDeviceBuffer s;  // empty for dense
+  mutable corex::CxDeviceBuffer w_kn;   // [K, N] transposed cache for BI-V100 NT/NN prefill
+  mutable corex::CxDeviceBuffer w4;     // [N, K/8] uint32 ATG 4-bit dyadic cache for decode
+  mutable corex::CxDeviceBuffer w4_gs;  // [N, K/128] fp16 group scales (row scale folded)
+  int64_t n = 0;
+  int64_t k = 0;
+  bool quantized = false;
+};
+
+inline int pick_attn_split(int64_t ctx_len, int64_t nh, int sm_count) {
+  if (ctx_len < 256) return 1;
+  int target_blocks = sm_count * 4;
+  int split = static_cast<int>((target_blocks + nh - 1) / std::max<int64_t>(1, nh));
+  if (split < 2) split = 2;
+  if (split > 16) split = 16;
+  const int max_by_len = static_cast<int>(std::max<int64_t>(1, ctx_len / 128));
+  if (split > max_by_len) split = max_by_len;
+  return std::max(1, split);
+}
+
+// ---- CorexBackend ---------------------------------------------------------
+
 class CorexBackend : public Backend {
  public:
   CorexBackend() = default;
 
   const char* name() const override { return "corex"; }
 
+  corex::CxDevice& device() { return device_; }
+  CublasGemm& cublas() { return cublas_; }
+
+  const CachedWeight& cache_weight(const LinearWeight& w, bool force_quant_f32 = false);
+  const corex::CxDeviceBuffer& cache_f32(const float* host, int64_t n);
+  const int8_t* ensure_w_kn(const CachedWeight& cw);
+  bool ensure_w4(const CachedWeight& cw);
+
+  // Device-to-device projection on the backend's stream (no host sync/copies).
+  void linear_dev(const CachedWeight& cw, const void* x_dev, int64_t m, void* y_dev,
+                  CxErrBuf& err);
+  // Pre-quantized W8A8 projection: caller already produced (xq_i8, xs_f32).
+  bool linear_dev_prequant(const CachedWeight& cw, const void* xq_dev,
+                           const void* xs_dev, int64_t m, void* y_dev,
+                           CxErrBuf& err);
+  // Prefill fusion helper: gate_up W8A8 GEMM + fused epilogue/silu/quant_i8 + down W8A8 GEMM.
+  bool linear_dev_gu_down_prefill(const CachedWeight& gu, const CachedWeight& dn,
+                                  const void* x_dev, int64_t m, void* y_dev,
+                                  GrowBuf& down_q, GrowBuf& down_s, CxErrBuf& err);
+  bool linear_dev_gu_down_prefill_prequant(const CachedWeight& gu, const CachedWeight& dn,
+                                           const void* xq_dev, const void* xs_dev,
+                                           int64_t m, void* y_dev,
+                                           GrowBuf& down_q, GrowBuf& down_s,
+                                           CxErrBuf& err);
+  static void reset_gemm_prof();
+  static void dump_gemm_prof(int64_t m);
+
+  // Backend interface (host pointers).
   void linear(const LinearWeight& w, const float* x, int64_t m, float* out) override;
   void linear_seq(const LinearWeight& w, const float* x, int64_t m, float* out) override;
   void rms_norm(const float* x, const float* gain, int64_t rows, int64_t cols,
@@ -98,9 +357,9 @@ class CorexBackend : public Backend {
                   int64_t rows, int64_t nh, int64_t nkv, int64_t hd, int64_t rotary_dim,
                   float* q_out, float* k_out) override;
   void mrope_apply(const float* q, const float* k, const float* cos, const float* sin,
-                  int64_t rows, int64_t nh, int64_t nkv, int64_t hd, int64_t rotary_dim,
-                  const std::vector<int64_t>& sections, float* q_out,
-                  float* k_out) override;
+                   int64_t rows, int64_t nh, int64_t nkv, int64_t hd, int64_t rotary_dim,
+                   const std::vector<int64_t>& sections, float* q_out,
+                   float* k_out) override;
   void kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* out_q,
                 float* out_s) override;
   void attn_paged(const float* q, const float* gate, const int8_t* kpool,
@@ -132,174 +391,616 @@ class CorexBackend : public Backend {
 
  private:
   corex::CxDevice device_;
-  // 设备权重驻留缓存：同一 LinearWeight 只上传一次；后端析构时一并释放。
-  WeightDeviceCache<corex::CxDeviceBuffer> weight_cache_;
-  WeightDeviceCache<corex::CxDeviceBuffer> scale_cache_;
-  // 复用激活缓冲（按需扩容），避免每算子 malloc/free。
-  corex::CxDeviceBuffer xbuf_;
-  size_t xbuf_bytes_ = 0;
-  corex::CxDeviceBuffer ybuf_;
-  size_t ybuf_bytes_ = 0;
-  // mRoPE sections 小缓冲复用。
-  corex::CxDeviceBuffer sections_buf_;
-  size_t sections_bytes_ = 0;
+  CublasGemm cublas_;
 
-  // 缓冲按需扩容：已够大则直接复用，否则重新分配并更新容量。
-  corex::CxDeviceBuffer& ensure(corex::CxDeviceBuffer& buf, size_t bytes, size_t& cap);
+  // Resident caches (weights, scales, norms, conv taps, A/dt_bias).
+  WeightDeviceCache<CachedWeight> weight_cache_;
+  WeightDeviceCache<corex::CxDeviceBuffer> const_cache_;
+
+  // Grow-only scratch buffers (zero cudaMalloc/cudaFree in steady state).
+  GrowBuf xbuf_, ybuf_, abuf_, bbuf_, cbuf_, dbuf_, ebuf_;
+  GrowBuf qbuf_, kbuf_, vbuf_, gbuf_, sbuf_, tbuf_;
+  GrowBuf xq_i8_, xs_f32_, c_i32_, xkm_i8_;  // W8A8 prefill workspace (+ transposed x_km)
+  GrowBuf part_acc_, part_ml_;      // split-K attention workspace
+  GrowBuf sections_buf_;
 };
 
-corex::CxDeviceBuffer& CorexBackend::ensure(corex::CxDeviceBuffer& buf, size_t bytes,
-                                            size_t& cap) {
-  if (cap >= bytes) return buf;
-  buf = corex::CxDeviceBuffer(bytes);
-  cap = bytes;
-  return buf;
+const CachedWeight& CorexBackend::cache_weight(const LinearWeight& w,
+                                               bool force_quant_f32) {
+  const bool want_q = w.quantized || force_quant_f32;
+  const void* ptr = w.quantized ? static_cast<const void*>(w.q.wq.i8())
+                                : static_cast<const void*>(w.dense.f32());
+  const WeightCacheKey key{ptr, w.n, w.k, want_q};
+  if (const CachedWeight* hit = weight_cache_.find(key); hit != nullptr) {
+    return *hit;
+  }
+
+  CachedWeight cw;
+  cw.n = w.n;
+  cw.k = w.k;
+  cw.quantized = want_q;
+
+  if (w.quantized) {
+    const size_t wbytes = static_cast<size_t>(w.n) * w.k;
+    cw.w = corex::CxDeviceBuffer(wbytes);
+    cw.w.copy_host_to_device(w.q.wq.i8(), wbytes);
+    const size_t sbytes = static_cast<size_t>(w.n) * sizeof(float);
+    cw.s = corex::CxDeviceBuffer(sbytes);
+    cw.s.copy_host_to_device(w.q.scale.data(), sbytes);
+  } else if (force_quant_f32) {
+    // Optional BI-V100 fast path: quantize dense lm_head [248320, 2560] to int8-nk
+    // on upload (saves ~1.9 GB VRAM and ~3.8 ms/token on every decode step).
+    QWeight qw = QWeight::quantize(w.dense.f32(), w.n, w.k);
+    const size_t wbytes = static_cast<size_t>(w.n) * w.k;
+    cw.w = corex::CxDeviceBuffer(wbytes);
+    cw.w.copy_host_to_device(qw.wq.i8(), wbytes);
+    const size_t sbytes = static_cast<size_t>(w.n) * sizeof(float);
+    cw.s = corex::CxDeviceBuffer(sbytes);
+    cw.s.copy_host_to_device(qw.scale.data(), sbytes);
+  } else {
+    const size_t wbytes = static_cast<size_t>(w.n) * w.k * sizeof(float);
+    cw.w = corex::CxDeviceBuffer(wbytes);
+    cw.w.copy_host_to_device(w.dense.f32(), wbytes);
+  }
+  return weight_cache_.get_or_insert(key, std::move(cw));
+}
+
+const corex::CxDeviceBuffer& CorexBackend::cache_f32(const float* host, int64_t n) {
+  const WeightCacheKey key{host, n, 0, false};
+  if (const corex::CxDeviceBuffer* hit = const_cache_.find(key); hit != nullptr) {
+    return *hit;
+  }
+  const size_t bytes = static_cast<size_t>(n) * sizeof(float);
+  corex::CxDeviceBuffer buf(bytes);
+  buf.copy_host_to_device(host, bytes);
+  return const_cache_.get_or_insert(key, std::move(buf));
+}
+
+const int8_t* CorexBackend::ensure_w_kn(const CachedWeight& cw) {
+  if (!cw.quantized || cw.n <= 0 || cw.k <= 0 || cw.n > CX_LIB_MAX_N ||
+      (cw.k % 128) != 0) {
+    return nullptr;
+  }
+  if (cw.w_kn.ptr() != nullptr) return static_cast<const int8_t*>(cw.w_kn.ptr());
+  const size_t bytes = static_cast<size_t>(cw.n) * cw.k;
+  cw.w_kn = corex::CxDeviceBuffer(bytes);
+  CxErrBuf err;
+  err.check(coffin_transpose_i8(cw.w.ptr(), cw.w_kn.ptr(), cw.n, cw.k,
+                                cw.k, cw.n, device_.stream(), err.buf, CX_ERR_LEN),
+            "transpose_i8(w_kn)");
+  return static_cast<const int8_t*>(cw.w_kn.ptr());
+}
+
+bool CorexBackend::ensure_w4(const CachedWeight& cw) {
+  if (!cw.quantized || cw.n <= 0 || cw.k <= 0 || (cw.k & 127) != 0) return false;
+  if (cw.w4.ptr() != nullptr) return true;
+  const size_t w4_bytes = static_cast<size_t>(cw.n) * (static_cast<size_t>(cw.k) >> 3) * sizeof(uint32_t);
+  const size_t gs_bytes = static_cast<size_t>(cw.n) * (static_cast<size_t>(cw.k) >> 7) * sizeof(uint16_t);
+  cw.w4 = corex::CxDeviceBuffer(w4_bytes);
+  cw.w4_gs = corex::CxDeviceBuffer(gs_bytes);
+  CxErrBuf err;
+  err.check(coffin_pack_i8_to_i4_g128(cw.w.ptr(), cw.s.ptr(), cw.w4.ptr(), cw.w4_gs.ptr(),
+                                      cw.n, cw.k, device_.stream(), err.buf, CX_ERR_LEN),
+            "pack_i8_to_i4_g128");
+  return true;
+}
+
+namespace {
+struct GemmProfAcc {
+  double quant_ms = 0, gemm_ms = 0, epi_ms = 0;
+  double gu_quant_ms = 0, gu_gemm_ms = 0, gu_fus_ms = 0, dn_gemm_ms = 0, dn_epi_ms = 0;
+  int calls = 0, gu_calls = 0;
+};
+GemmProfAcc g_gprof;
+}  // namespace
+
+void CorexBackend::reset_gemm_prof() { g_gprof = GemmProfAcc{}; }
+void CorexBackend::dump_gemm_prof(int64_t m) {
+  if (g_gprof.calls == 0 && g_gprof.gu_calls == 0) return;
+  std::fprintf(stderr,
+               "[prof_gemm] M=%lld lin(%d calls): quant=%.2f gemm=%.2f epi=%.2f ms | "
+               "mlp(%d calls): q=%.2f gu=%.2f fus=%.2f dn=%.2f epi=%.2f ms\n",
+               static_cast<long long>(m), g_gprof.calls,
+               g_gprof.quant_ms, g_gprof.gemm_ms, g_gprof.epi_ms,
+               g_gprof.gu_calls, g_gprof.gu_quant_ms, g_gprof.gu_gemm_ms,
+               g_gprof.gu_fus_ms, g_gprof.dn_gemm_ms, g_gprof.dn_epi_ms);
+  std::fflush(stderr);
+}
+
+void CorexBackend::linear_dev(const CachedWeight& cw, const void* x_dev, int64_t m,
+                              void* y_dev, CxErrBuf& err) {
+  void* st = device_.stream();
+  const int64_t N = cw.n;
+  const int64_t K = cw.k;
+
+  if (cw.quantized) {
+    // Decode / tiny batch (M <= 8): BI-V100 warp-shuffle coalesced GEMV (450-512 GB/s).
+    if (m == 1) {
+      const int rc = coffin_gemv_nk_i8(cw.w.ptr(), x_dev, CX_KF32, cw.s.ptr(), N, K,
+                                       y_dev, 128, 4, (N >= 2560 ? 2 : 1), st,
+                                       err.buf, CX_ERR_LEN);
+      err.check(rc, "gemv_nk_i8");
+      return;
+    }
+    // Prefill (M > 8, K % 128 == 0): libcublas W8A8 zero-copy TN (39.5 TOPS on BI-V100).
+    if (m > 8 && cublas_.available() && (K % 128) == 0) {
+      static const bool pg = env_flag_default("COFFIN_COREX_PROF_GEMM", false);
+      auto ev_ms = [&](CXevent a, CXevent b) {
+        detail::cudaEventSynchronize(b);
+        float ms = 0.f; detail::cudaEventElapsedTime(&ms, a, b); return ms;
+      };
+      CXevent ea = nullptr, eb = nullptr;
+      if (pg) { detail::cudaEventCreate(&ea); detail::cudaEventCreate(&eb); detail::cudaEventRecord(ea, device_.stream()); }
+      const size_t xq_bytes = static_cast<size_t>(m) * K;
+      const size_t xs_bytes = static_cast<size_t>(m) * sizeof(float);
+      auto& xqb = xq_i8_.ensure(xq_bytes);
+      auto& xsb = xs_f32_.ensure(xs_bytes);
+      const int qrc = coffin_quant_act_i8(x_dev, xqb.ptr(), xsb.ptr(), m, K,
+                                          CX_KF32, st, err.buf, CX_ERR_LEN);
+      err.check(qrc, "quant_act_i8");
+      if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.quant_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+
+      const W8Mode mode = get_w8_mode();
+      const int8_t* w_kn = (mode != W8Mode::TN && N <= CX_LIB_MAX_N) ? ensure_w_kn(cw) : nullptr;
+      const int64_t max_nb = std::min<int64_t>(N, CX_LIB_MAX_N);
+      const int64_t ldc = (w_kn != nullptr) ? pick_i8_ldc(N, K) : max_nb;
+      const int64_t mp = (mode == W8Mode::NT && w_kn != nullptr) ? ((m + 15) & ~15) : m;
+      const int64_t ldb = mp + 32;
+      auto& cb = c_i32_.ensure(static_cast<size_t>(mp) * ldc * sizeof(int32_t));
+      if (mode == W8Mode::NT && w_kn != nullptr) {
+        auto& xkm = xkm_i8_.ensure(static_cast<size_t>(K) * ldb);
+        err.check(coffin_transpose_i8(xqb.ptr(), xkm.ptr(), m, K, K, ldb, st,
+                                      err.buf, CX_ERR_LEN),
+                  "transpose_i8(xkm)");
+      }
+      bool cublas_ok = true;
+      for (int64_t n0 = 0; n0 < N; n0 += CX_LIB_MAX_N) {
+        const int64_t nb = std::min<int64_t>(CX_LIB_MAX_N, N - n0);
+        int grc = -1;
+        if (mode == W8Mode::NT && w_kn != nullptr) {
+          grc = cublas_.gemm_ex_i8_nt(w_kn, static_cast<const int8_t*>(xkm_i8_.buf.ptr()),
+                                      static_cast<int32_t*>(cb.ptr()),
+                                      static_cast<int>(mp), static_cast<int>(nb),
+                                      static_cast<int>(K), static_cast<int>(ldb),
+                                      static_cast<int>(ldc), device_.stream());
+        } else if (mode == W8Mode::NN && w_kn != nullptr) {
+          grc = cublas_.gemm_ex_i8_nn(w_kn, static_cast<const int8_t*>(xqb.ptr()),
+                                      static_cast<int32_t*>(cb.ptr()),
+                                      static_cast<int>(m), static_cast<int>(nb),
+                                      static_cast<int>(K), static_cast<int>(ldc),
+                                      device_.stream());
+        } else {
+          const int8_t* wptr = static_cast<const int8_t*>(cw.w.ptr()) +
+                               static_cast<size_t>(n0) * K;
+          grc = cublas_.gemm_ex_i8_tn(wptr, static_cast<const int8_t*>(xqb.ptr()),
+                                      static_cast<int32_t*>(cb.ptr()),
+                                      static_cast<int>(m), static_cast<int>(nb),
+                                      static_cast<int>(K), device_.stream());
+        }
+        if (grc != 0) {
+          cublas_ok = false;
+          break;
+        }
+        if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.gemm_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+        const float* wsptr = static_cast<const float*>(cw.s.ptr()) + n0;
+        float* yptr = static_cast<float*>(y_dev) + n0;
+        const int64_t use_ldc = (w_kn != nullptr) ? ldc : nb;
+        const int erc = coffin_w8a8_epilogue_ldc(cb.ptr(), xsb.ptr(), wsptr, yptr, m, nb,
+                                                 use_ldc, N, CX_KF32, st, err.buf, CX_ERR_LEN);
+        err.check(erc, "w8a8_epilogue_ldc");
+        if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.epi_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+      }
+      if (pg) { ++g_gprof.calls; detail::cudaEventDestroy(ea); detail::cudaEventDestroy(eb); }
+      if (cublas_ok) return;
+    }
+    // Fallback: tiled warp-shuffle kernel (handles M in 2..8 or non-aligned K).
+    const int rc = coffin_gemm_seq_i8(cw.w.ptr(), x_dev, CX_KF32, cw.s.ptr(), m, N, K,
+                                      y_dev, 128, (N >= 2560 ? 2 : 1), st,
+                                      err.buf, CX_ERR_LEN);
+    err.check(rc, "gemm_seq_i8");
+    return;
+  }
+
+  // Dense F32 path.
+  if (m == 1) {
+    const int rc = coffin_gemv_nk_dense(cw.w.ptr(), x_dev, CX_KF32, N, K, y_dev, 128,
+                                        st, err.buf, CX_ERR_LEN);
+    err.check(rc, "gemv_nk_dense");
+    return;
+  }
+  if (m > 8 && cublas_.available() && (K % 32) == 0) {
+    bool cublas_ok = true;
+    for (int64_t n0 = 0; n0 < N; n0 += CX_LIB_MAX_N) {
+      const int64_t nb = std::min<int64_t>(CX_LIB_MAX_N, N - n0);
+      const float* wptr = static_cast<const float*>(cw.w.ptr()) +
+                          static_cast<size_t>(n0) * K;
+      float* yptr = static_cast<float*>(y_dev) + n0;
+      if (N == nb) {
+        if (cublas_.gemm_ex_f32_tn(wptr, static_cast<const float*>(x_dev), yptr,
+                                    static_cast<int>(m), static_cast<int>(nb),
+                                    static_cast<int>(K), device_.stream()) != 0) {
+          cublas_ok = false;
+          break;
+        }
+      } else {
+        // Non-contiguous ldc slice: write into scratch row-major [m, nb] then scatter.
+        auto& tmp = c_i32_.ensure(static_cast<size_t>(m) * nb * sizeof(float));
+        if (cublas_.gemm_ex_f32_tn(wptr, static_cast<const float*>(x_dev),
+                                    static_cast<float*>(tmp.ptr()),
+                                    static_cast<int>(m), static_cast<int>(nb),
+                                    static_cast<int>(K), device_.stream()) != 0) {
+          cublas_ok = false;
+          break;
+        }
+        // Fallback when N > 131072 dense (rare; lm_head uses int8 by default).
+        cublas_ok = false;
+        break;
+      }
+    }
+    if (cublas_ok) return;
+  }
+  const int rc = coffin_gemm_seq_dense(cw.w.ptr(), x_dev, CX_KF32, m, N, K, y_dev, 128,
+                                       st, err.buf, CX_ERR_LEN);
+  err.check(rc, "gemm_seq_dense");
+}
+
+bool CorexBackend::linear_dev_prequant(const CachedWeight& cw, const void* xq_dev,
+                                       const void* xs_dev, int64_t m, void* y_dev,
+                                       CxErrBuf& err) {
+  const int64_t N = cw.n;
+  const int64_t K = cw.k;
+  if (m <= 8 || !cw.quantized || !cublas_.available() || (K % 128) != 0) {
+    return false;
+  }
+  static const bool pg = env_flag_default("COFFIN_COREX_PROF_GEMM", false);
+  auto ev_ms = [&](CXevent a, CXevent b) {
+    detail::cudaEventSynchronize(b);
+    float ms = 0.f; detail::cudaEventElapsedTime(&ms, a, b); return ms;
+  };
+  CXevent ea = nullptr, eb = nullptr;
+  if (pg) { detail::cudaEventCreate(&ea); detail::cudaEventCreate(&eb); }
+  void* st = device_.stream();
+  const W8Mode mode = get_w8_mode();
+  const int8_t* w_kn = (mode != W8Mode::TN && N <= CX_LIB_MAX_N) ? ensure_w_kn(cw) : nullptr;
+  const int64_t max_nb = std::min<int64_t>(N, CX_LIB_MAX_N);
+  const int64_t ldc = (w_kn != nullptr) ? pick_i8_ldc(N, K) : max_nb;
+  const int64_t mp = (mode == W8Mode::NT && w_kn != nullptr) ? ((m + 15) & ~15) : m;
+  const int64_t ldb = mp + 32;
+  auto& cb = c_i32_.ensure(static_cast<size_t>(mp) * ldc * sizeof(int32_t));
+  if (mode == W8Mode::NT && w_kn != nullptr) {
+    auto& xkm = xkm_i8_.ensure(static_cast<size_t>(K) * ldb);
+    err.check(coffin_transpose_i8(xq_dev, xkm.ptr(), m, K, K, ldb, st,
+                                  err.buf, CX_ERR_LEN),
+              "transpose_i8(xkm_pq)");
+  }
+  bool ok = true;
+  for (int64_t n0 = 0; n0 < N; n0 += CX_LIB_MAX_N) {
+    const int64_t nb = std::min<int64_t>(CX_LIB_MAX_N, N - n0);
+    if (pg) detail::cudaEventRecord(ea, device_.stream());
+    int grc = -1;
+    if (mode == W8Mode::NT && w_kn != nullptr) {
+      grc = cublas_.gemm_ex_i8_nt(w_kn, static_cast<const int8_t*>(xkm_i8_.buf.ptr()),
+                                  static_cast<int32_t*>(cb.ptr()),
+                                  static_cast<int>(mp), static_cast<int>(nb),
+                                  static_cast<int>(K), static_cast<int>(ldb),
+                                  static_cast<int>(ldc), device_.stream());
+    } else if (mode == W8Mode::NN && w_kn != nullptr) {
+      grc = cublas_.gemm_ex_i8_nn(w_kn, static_cast<const int8_t*>(xq_dev),
+                                  static_cast<int32_t*>(cb.ptr()),
+                                  static_cast<int>(m), static_cast<int>(nb),
+                                  static_cast<int>(K), static_cast<int>(ldc),
+                                  device_.stream());
+    } else {
+      const int8_t* wptr = static_cast<const int8_t*>(cw.w.ptr()) +
+                           static_cast<size_t>(n0) * K;
+      grc = cublas_.gemm_ex_i8_tn(wptr, static_cast<const int8_t*>(xq_dev),
+                                  static_cast<int32_t*>(cb.ptr()),
+                                  static_cast<int>(m), static_cast<int>(nb),
+                                  static_cast<int>(K), device_.stream());
+    }
+    if (grc != 0) {
+      ok = false;
+      break;
+    }
+    if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.gemm_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+    const float* wsptr = static_cast<const float*>(cw.s.ptr()) + n0;
+    float* yptr = static_cast<float*>(y_dev) + n0;
+    const int64_t use_ldc = (w_kn != nullptr) ? ldc : nb;
+    err.check(coffin_w8a8_epilogue_ldc(cb.ptr(), xs_dev, wsptr, yptr, m, nb,
+                                       use_ldc, N, CX_KF32, st, err.buf, CX_ERR_LEN),
+              "w8a8_epilogue_ldc(prequant)");
+    if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.epi_ms += ev_ms(ea, eb); }
+  }
+  if (pg) { if (ok) ++g_gprof.calls; detail::cudaEventDestroy(ea); detail::cudaEventDestroy(eb); }
+  return ok;
+}
+
+bool CorexBackend::linear_dev_gu_down_prefill_prequant(
+    const CachedWeight& gu, const CachedWeight& dn,
+    const void* xq_dev, const void* xs_dev, int64_t m, void* y_dev,
+    GrowBuf& down_q, GrowBuf& down_s, CxErrBuf& err) {
+  const int64_t I = gu.n / 2;
+  const int64_t H = gu.k;
+  if (m <= 8 || !gu.quantized || !dn.quantized || !cublas_.available() ||
+      (H % 128) != 0 || (I % 128) != 0 || gu.n > CX_LIB_MAX_N || dn.n > CX_LIB_MAX_N ||
+      dn.k != I || static_cast<size_t>(I) * sizeof(float) > 48 * 1024) {
+    return false;
+  }
+  static const bool pg = env_flag_default("COFFIN_COREX_PROF_GEMM", false);
+  auto ev_ms = [&](CXevent a, CXevent b) {
+    detail::cudaEventSynchronize(b);
+    float ms = 0.f; detail::cudaEventElapsedTime(&ms, a, b); return ms;
+  };
+  CXevent ea = nullptr, eb = nullptr;
+  if (pg) { detail::cudaEventCreate(&ea); detail::cudaEventCreate(&eb); detail::cudaEventRecord(ea, device_.stream()); }
+  void* st = device_.stream();
+  const W8Mode mode = get_w8_mode();
+  const int8_t* gu_kn = (mode != W8Mode::TN) ? ensure_w_kn(gu) : nullptr;
+  const int8_t* dn_kn = (mode != W8Mode::TN) ? ensure_w_kn(dn) : nullptr;
+  const int64_t gu_ldc = (gu_kn != nullptr) ? pick_i8_ldc(gu.n, H) : gu.n;
+  const int64_t dn_ldc = (dn_kn != nullptr) ? pick_i8_ldc(dn.n, I) : dn.n;
+  const int64_t mp = (mode == W8Mode::NT && gu_kn != nullptr) ? ((m + 15) & ~15) : m;
+  const int64_t ldb = mp + 32;
+  auto& cb_gu = c_i32_.ensure(static_cast<size_t>(mp) * gu_ldc * sizeof(int32_t));
+  int grc_gu = -1;
+  if (mode == W8Mode::NT && gu_kn != nullptr) {
+    auto& xkm = xkm_i8_.ensure(static_cast<size_t>(std::max(H, I)) * ldb);
+    err.check(coffin_transpose_i8(xq_dev, xkm.ptr(), m, H, H, ldb, st,
+                                  err.buf, CX_ERR_LEN),
+              "transpose_i8(gu_xkm)");
+    grc_gu = cublas_.gemm_ex_i8_nt(gu_kn, static_cast<const int8_t*>(xkm.ptr()),
+                                   static_cast<int32_t*>(cb_gu.ptr()),
+                                   static_cast<int>(mp), static_cast<int>(gu.n),
+                                   static_cast<int>(H), static_cast<int>(ldb),
+                                   static_cast<int>(gu_ldc), device_.stream());
+  } else if (mode == W8Mode::NN && gu_kn != nullptr) {
+    grc_gu = cublas_.gemm_ex_i8_nn(gu_kn, static_cast<const int8_t*>(xq_dev),
+                                   static_cast<int32_t*>(cb_gu.ptr()),
+                                   static_cast<int>(m), static_cast<int>(gu.n),
+                                   static_cast<int>(H), static_cast<int>(gu_ldc),
+                                   device_.stream());
+  } else {
+    grc_gu = cublas_.gemm_ex_i8_tn(static_cast<const int8_t*>(gu.w.ptr()),
+                                   static_cast<const int8_t*>(xq_dev),
+                                   static_cast<int32_t*>(cb_gu.ptr()),
+                                   static_cast<int>(m), static_cast<int>(gu.n),
+                                   static_cast<int>(H), device_.stream());
+  }
+  if (grc_gu != 0) {
+    if (pg) { detail::cudaEventDestroy(ea); detail::cudaEventDestroy(eb); }
+    return false;
+  }
+  if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.gu_gemm_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+  auto& dqb = down_q.ensure(static_cast<size_t>(m) * I);
+  auto& dsb = down_s.ensure(static_cast<size_t>(m) * sizeof(float));
+  err.check(coffin_w8a8_gu_silu_quant_i8_ldc(cb_gu.ptr(), xs_dev, gu.s.ptr(),
+                                             dqb.ptr(), dsb.ptr(), m, I, gu_ldc, st,
+                                             err.buf, CX_ERR_LEN),
+            "w8a8_gu_silu_quant_i8_ldc(pq)");
+  if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.gu_fus_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+  int grc_dn = -1;
+  if (mode == W8Mode::NT && dn_kn != nullptr) {
+    auto& xkm = xkm_i8_.ensure(static_cast<size_t>(std::max(H, I)) * ldb);
+    err.check(coffin_transpose_i8(dqb.ptr(), xkm.ptr(), m, I, I, ldb, st,
+                                  err.buf, CX_ERR_LEN),
+              "transpose_i8(dn_xkm)");
+    grc_dn = cublas_.gemm_ex_i8_nt(dn_kn, static_cast<const int8_t*>(xkm.ptr()),
+                                   static_cast<int32_t*>(cb_gu.ptr()),
+                                   static_cast<int>(mp), static_cast<int>(dn.n),
+                                   static_cast<int>(I), static_cast<int>(ldb),
+                                   static_cast<int>(dn_ldc), device_.stream());
+  } else if (mode == W8Mode::NN && dn_kn != nullptr) {
+    grc_dn = cublas_.gemm_ex_i8_nn(dn_kn, static_cast<const int8_t*>(dqb.ptr()),
+                                   static_cast<int32_t*>(cb_gu.ptr()),
+                                   static_cast<int>(m), static_cast<int>(dn.n),
+                                   static_cast<int>(I), static_cast<int>(dn_ldc),
+                                   device_.stream());
+  } else {
+    grc_dn = cublas_.gemm_ex_i8_tn(static_cast<const int8_t*>(dn.w.ptr()),
+                                   static_cast<const int8_t*>(dqb.ptr()),
+                                   static_cast<int32_t*>(cb_gu.ptr()),
+                                   static_cast<int>(m), static_cast<int>(dn.n),
+                                   static_cast<int>(I), device_.stream());
+  }
+  if (grc_dn != 0) {
+    if (pg) { detail::cudaEventDestroy(ea); detail::cudaEventDestroy(eb); }
+    return false;
+  }
+  if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.dn_gemm_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+  err.check(coffin_w8a8_epilogue_ldc(cb_gu.ptr(), dsb.ptr(), dn.s.ptr(), y_dev,
+                                     m, dn.n, dn_ldc, dn.n, CX_KF32, st,
+                                     err.buf, CX_ERR_LEN),
+            "w8a8_epilogue_ldc(down_pq)");
+  if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.dn_epi_ms += ev_ms(ea, eb); ++g_gprof.gu_calls; detail::cudaEventDestroy(ea); detail::cudaEventDestroy(eb); }
+  return true;
+}
+
+bool CorexBackend::linear_dev_gu_down_prefill(const CachedWeight& gu,
+                                              const CachedWeight& dn,
+                                              const void* x_dev, int64_t m,
+                                              void* y_dev, GrowBuf& down_q,
+                                              GrowBuf& down_s, CxErrBuf& err) {
+  const int64_t I = gu.n / 2;
+  const int64_t H = gu.k;
+  if (m <= 8 || !gu.quantized || !dn.quantized || !cublas_.available() ||
+      (H % 128) != 0 || (I % 128) != 0 || gu.n > CX_LIB_MAX_N || dn.n > CX_LIB_MAX_N ||
+      dn.k != I || static_cast<size_t>(I) * sizeof(float) > 48 * 1024) {
+    return false;
+  }
+  static const bool pg = env_flag_default("COFFIN_COREX_PROF_GEMM", false);
+  auto ev_ms = [&](CXevent a, CXevent b) {
+    detail::cudaEventSynchronize(b);
+    float ms = 0.f; detail::cudaEventElapsedTime(&ms, a, b); return ms;
+  };
+  CXevent ea = nullptr, eb = nullptr;
+  if (pg) { detail::cudaEventCreate(&ea); detail::cudaEventCreate(&eb); detail::cudaEventRecord(ea, device_.stream()); }
+  void* st = device_.stream();
+  auto& xqb = xq_i8_.ensure(static_cast<size_t>(m) * H);
+  auto& xsb = xs_f32_.ensure(static_cast<size_t>(m) * sizeof(float));
+  err.check(coffin_quant_act_i8(x_dev, xqb.ptr(), xsb.ptr(), m, H, CX_KF32, st,
+                                err.buf, CX_ERR_LEN),
+            "quant_act_i8(gu)");
+  if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.gu_quant_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+  auto& cb_gu = c_i32_.ensure(static_cast<size_t>(m) * gu.n * sizeof(int32_t));
+  if (cublas_.gemm_ex_i8_tn(static_cast<const int8_t*>(gu.w.ptr()),
+                            static_cast<const int8_t*>(xqb.ptr()),
+                            static_cast<int32_t*>(cb_gu.ptr()),
+                            static_cast<int>(m), static_cast<int>(gu.n),
+                            static_cast<int>(H), device_.stream()) != 0) {
+    if (pg) { detail::cudaEventDestroy(ea); detail::cudaEventDestroy(eb); }
+    return false;
+  }
+  if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.gu_gemm_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+  auto& dqb = down_q.ensure(static_cast<size_t>(m) * I);
+  auto& dsb = down_s.ensure(static_cast<size_t>(m) * sizeof(float));
+  err.check(coffin_w8a8_gu_silu_quant_i8(cb_gu.ptr(), xsb.ptr(), gu.s.ptr(),
+                                         dqb.ptr(), dsb.ptr(), m, I, st,
+                                         err.buf, CX_ERR_LEN),
+            "w8a8_gu_silu_quant_i8");
+  if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.gu_fus_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+  if (cublas_.gemm_ex_i8_tn(static_cast<const int8_t*>(dn.w.ptr()),
+                            static_cast<const int8_t*>(dqb.ptr()),
+                            static_cast<int32_t*>(cb_gu.ptr()),
+                            static_cast<int>(m), static_cast<int>(dn.n),
+                            static_cast<int>(I), device_.stream()) != 0) {
+    if (pg) { detail::cudaEventDestroy(ea); detail::cudaEventDestroy(eb); }
+    return false;
+  }
+  if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.dn_gemm_ms += ev_ms(ea, eb); detail::cudaEventRecord(ea, device_.stream()); }
+  err.check(coffin_w8a8_epilogue(cb_gu.ptr(), dsb.ptr(), dn.s.ptr(), y_dev,
+                                 m, dn.n, dn.n, CX_KF32, st, err.buf, CX_ERR_LEN),
+            "w8a8_epilogue(down)");
+  if (pg) { detail::cudaEventRecord(eb, device_.stream()); g_gprof.dn_epi_ms += ev_ms(ea, eb); ++g_gprof.gu_calls; detail::cudaEventDestroy(ea); detail::cudaEventDestroy(eb); }
+  return true;
 }
 
 // ---- projection -----------------------------------------------------------
 
 void CorexBackend::linear(const LinearWeight& w, const float* x, int64_t m, float* out) {
-  if (w.n <= 0 || w.k <= 0) return;
-  CxOpContext op(device_);
-
-  // 权重驻留：按 host 指针 + 形状 + 格式缓存设备缓冲，同一投影只上传一次。
-  WeightCacheKey key;
-  const corex::CxDeviceBuffer* wb;
-  const corex::CxDeviceBuffer* sb = nullptr;
-  if (w.quantized) {
-    key = WeightCacheKey{w.q.wq.i8(), w.n, w.k, true};
-    wb = weight_cache_.find(key);
-    if (wb == nullptr) {
-      corex::CxDeviceBuffer tmp(static_cast<size_t>(w.n) * w.k);
-      tmp.copy_host_to_device(w.q.wq.i8(), static_cast<size_t>(w.n) * w.k);
-      wb = &weight_cache_.get_or_insert(key, std::move(tmp));
-    }
-    const WeightCacheKey skey{w.q.scale.data(), w.n, 0, true};
-    sb = scale_cache_.find(skey);
-    if (sb == nullptr) {
-      corex::CxDeviceBuffer tmp(static_cast<size_t>(w.n) * sizeof(float));
-      tmp.copy_host_to_device(w.q.scale.data(), static_cast<size_t>(w.n) * sizeof(float));
-      sb = &scale_cache_.get_or_insert(skey, std::move(tmp));
-    }
-  } else {
-    key = WeightCacheKey{w.dense.f32(), w.n, w.k, false};
-    wb = weight_cache_.find(key);
-    if (wb == nullptr) {
-      corex::CxDeviceBuffer tmp(static_cast<size_t>(w.n) * w.k * sizeof(float));
-      tmp.copy_host_to_device(w.dense.f32(), static_cast<size_t>(w.n) * w.k * sizeof(float));
-      wb = &weight_cache_.get_or_insert(key, std::move(tmp));
-    }
-  }
-
-  // 整批激活一次上传，复用 x/y 缓冲。
-  auto& xb = ensure(xbuf_, static_cast<size_t>(m) * w.k * sizeof(float), xbuf_bytes_);
-  xb.copy_host_to_device(x, static_cast<size_t>(m) * w.k * sizeof(float));
-  auto& yb = ensure(ybuf_, static_cast<size_t>(m) * w.n * sizeof(float), ybuf_bytes_);
-
-  int rc;
-  if (!w.quantized) {
-    rc = coffin_gemm_seq_dense(wb->ptr(), xb.ptr(), CX_KF32, m, w.n, w.k, yb.ptr(), 128,
-                               op.stream(), op.errbuf(), op.errlen());
-  } else {
-    rc = coffin_gemm_seq_i8(wb->ptr(), xb.ptr(), CX_KF32, sb->ptr(), m, w.n, w.k, yb.ptr(),
-                             128, 4, op.stream(), op.errbuf(), op.errlen());
-  }
-  op.check(rc, "linear");
-  yb.copy_device_to_host(out, static_cast<size_t>(m) * w.n * sizeof(float));
-  op.finish();
+  if (w.n <= 0 || w.k <= 0 || m <= 0) return;
+  CxErrBuf err;
+  const CachedWeight& cw = cache_weight(w);
+  auto& xb = xbuf_.ensure(static_cast<size_t>(m) * w.k * sizeof(float));
+  xb.copy_host_to_device_async(x, static_cast<size_t>(m) * w.k * sizeof(float),
+                               device_.stream());
+  auto& yb = ybuf_.ensure(static_cast<size_t>(m) * w.n * sizeof(float));
+  linear_dev(cw, xb.ptr(), m, yb.ptr(), err);
+  yb.copy_device_to_host_async(out, static_cast<size_t>(m) * w.n * sizeof(float),
+                               device_.stream());
+  device_.synchronize();
 }
 
-void CorexBackend::linear_seq(const LinearWeight& w, const float* x, int64_t m, float* out) {
-  // 整批 GEMM 已在 linear 内实现，这里显式对齐批量接口语义。
+void CorexBackend::linear_seq(const LinearWeight& w, const float* x, int64_t m,
+                              float* out) {
   linear(w, x, m, out);
 }
 
 // ---- norms ----------------------------------------------------------------
 
 void CorexBackend::rms_norm(const float* x, const float* gain, int64_t rows, int64_t cols,
-                             float eps, float* out) {
+                            float eps, float* out) {
   if (rows <= 0 || cols <= 0) return;
-  CxOpContext op(device_);
-  auto xb = op.upload(x, (size_t)rows * cols * sizeof(float));
-  auto gb = op.upload(gain, (size_t)cols * sizeof(float));
-  auto yb = op.alloc((size_t)rows * cols * sizeof(float));
-  int rc = coffin_rms_norm(xb.ptr(), gb.ptr(), yb.ptr(), (int)rows, (int)cols, cols,
-                           eps, CX_KF32, op.stream(), op.errbuf(), op.errlen());
-  op.check(rc, "rms_norm");
-  yb.copy_device_to_host(out, (size_t)rows * cols * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  const size_t xbytes = static_cast<size_t>(rows) * cols * sizeof(float);
+  auto& xb = xbuf_.ensure(xbytes);
+  xb.copy_host_to_device_async(x, xbytes, device_.stream());
+  const auto& gb = cache_f32(gain, cols);
+  auto& yb = ybuf_.ensure(xbytes);
+  const int rc = coffin_rms_norm(xb.ptr(), gb.ptr(), yb.ptr(), static_cast<int>(rows),
+                                 static_cast<int>(cols), cols, eps, CX_KF32,
+                                 device_.stream(), err.buf, CX_ERR_LEN);
+  err.check(rc, "rms_norm");
+  yb.copy_device_to_host_async(out, xbytes, device_.stream());
+  device_.synchronize();
 }
 
 void CorexBackend::add_rms_norm(float* x, const float* add, const float* gain,
                                 int64_t rows, int64_t cols, float eps, float* out) {
   if (rows <= 0 || cols <= 0) return;
-  CxOpContext op(device_);
-  auto xb = op.upload(x, (size_t)rows * cols * sizeof(float));
-  auto ab = op.upload(add, (size_t)rows * cols * sizeof(float));
-  auto gb = op.upload(gain, (size_t)cols * sizeof(float));
-  auto yb = op.alloc((size_t)rows * cols * sizeof(float));
-  int rc = coffin_add_rms_norm(ab.ptr(), xb.ptr(), gb.ptr(), yb.ptr(), (int)rows,
-                               (int)cols, cols, eps, CX_KF32, op.stream(), op.errbuf(),
-                               op.errlen());
-  op.check(rc, "add_rms_norm");
-  yb.copy_device_to_host(out, (size_t)rows * cols * sizeof(float));
-  // x is updated in place by the residual add.
-  xb.copy_device_to_host(x, (size_t)rows * cols * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  const size_t xbytes = static_cast<size_t>(rows) * cols * sizeof(float);
+  auto& xb = xbuf_.ensure(xbytes);
+  auto& ab = abuf_.ensure(xbytes);
+  xb.copy_host_to_device_async(x, xbytes, device_.stream());
+  ab.copy_host_to_device_async(add, xbytes, device_.stream());
+  const auto& gb = cache_f32(gain, cols);
+  auto& yb = ybuf_.ensure(xbytes);
+  const int rc = coffin_add_rms_norm(ab.ptr(), xb.ptr(), gb.ptr(), yb.ptr(),
+                                     static_cast<int>(rows), static_cast<int>(cols),
+                                     cols, eps, CX_KF32, device_.stream(),
+                                     err.buf, CX_ERR_LEN);
+  err.check(rc, "add_rms_norm");
+  yb.copy_device_to_host_async(out, xbytes, device_.stream());
+  xb.copy_device_to_host_async(x, xbytes, device_.stream());
+  device_.synchronize();
 }
 
 void CorexBackend::rms_norm_gated(const float* x, const float* gain, const float* gate,
                                   int64_t rows, int64_t dv, float eps, float* out) {
   if (rows <= 0 || dv <= 0) return;
-  CxOpContext op(device_);
-  auto xb = op.upload(x, (size_t)rows * dv * sizeof(float));
-  auto gb = op.upload(gain, (size_t)dv * sizeof(float));
-  auto gateb = op.upload(gate, (size_t)rows * dv * sizeof(float));
-  auto yb = op.alloc((size_t)rows * dv * sizeof(float));
-  int rc = coffin_rms_norm_gated(xb.ptr(), gb.ptr(), gateb.ptr(), yb.ptr(), (int)rows,
-                                 (int)dv, eps, CX_KF32, op.stream(), op.errbuf(),
-                                 op.errlen());
-  op.check(rc, "rms_norm_gated");
-  yb.copy_device_to_host(out, (size_t)rows * dv * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  const size_t xbytes = static_cast<size_t>(rows) * dv * sizeof(float);
+  auto& xb = xbuf_.ensure(xbytes);
+  auto& gateb = gbuf_.ensure(xbytes);
+  xb.copy_host_to_device_async(x, xbytes, device_.stream());
+  gateb.copy_host_to_device_async(gate, xbytes, device_.stream());
+  const auto& gb = cache_f32(gain, dv);
+  auto& yb = ybuf_.ensure(xbytes);
+  const int rc = coffin_rms_norm_gated(xb.ptr(), gb.ptr(), gateb.ptr(), yb.ptr(),
+                                       static_cast<int>(rows), static_cast<int>(dv),
+                                       eps, CX_KF32, device_.stream(),
+                                       err.buf, CX_ERR_LEN);
+  err.check(rc, "rms_norm_gated");
+  yb.copy_device_to_host_async(out, xbytes, device_.stream());
+  device_.synchronize();
 }
 
 void CorexBackend::silu_mul(const float* gate, const float* up, int64_t n, float* out) {
   if (n <= 0) return;
-  CxOpContext op(device_);
-  auto gateb = op.upload(gate, (size_t)n * sizeof(float));
-  auto upb = op.upload(up, (size_t)n * sizeof(float));
-  auto yb = op.alloc((size_t)n * sizeof(float));
-  int rc = coffin_silu_mul(gateb.ptr(), upb.ptr(), yb.ptr(), 1, n, n, n, n, CX_KF32,
-                           op.stream(), op.errbuf(), op.errlen());
-  op.check(rc, "silu_mul");
-  yb.copy_device_to_host(out, (size_t)n * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  const size_t bytes = static_cast<size_t>(n) * sizeof(float);
+  auto& gb = gbuf_.ensure(bytes);
+  auto& ub = abuf_.ensure(bytes);
+  auto& yb = ybuf_.ensure(bytes);
+  gb.copy_host_to_device_async(gate, bytes, device_.stream());
+  ub.copy_host_to_device_async(up, bytes, device_.stream());
+  const int rc = coffin_silu_mul(gb.ptr(), ub.ptr(), yb.ptr(), 1, n, n, n, n, CX_KF32,
+                                 device_.stream(), err.buf, CX_ERR_LEN);
+  err.check(rc, "silu_mul");
+  yb.copy_device_to_host_async(out, bytes, device_.stream());
+  device_.synchronize();
 }
 
 // ---- RoPE -----------------------------------------------------------------
 
 void CorexBackend::rope_apply(const float* q, const float* k, const float* cos,
-                             const float* sin, int64_t rows, int64_t nh, int64_t nkv,
-                             int64_t hd, int64_t rotary_dim, float* q_out, float* k_out) {
+                              const float* sin, int64_t rows, int64_t nh, int64_t nkv,
+                              int64_t hd, int64_t rotary_dim, float* q_out,
+                              float* k_out) {
   if (rows <= 0 || nh <= 0 || nkv <= 0 || hd <= 0 || rotary_dim <= 0) return;
-  CxOpContext op(device_);
-  auto qb = op.upload(q, (size_t)rows * nh * hd * sizeof(float));
-  auto kb = op.upload(k, (size_t)rows * nkv * hd * sizeof(float));
-  auto cosb = op.upload(cos, (size_t)rows * rotary_dim * sizeof(float));
-  auto sinb = op.upload(sin, (size_t)rows * rotary_dim * sizeof(float));
-  auto qoutb = op.alloc((size_t)rows * nh * hd * sizeof(float));
-  auto koutb = op.alloc((size_t)rows * nkv * hd * sizeof(float));
-  int rc = coffin_rope_apply(qb.ptr(), kb.ptr(), cosb.ptr(), sinb.ptr(), qoutb.ptr(),
-                             koutb.ptr(), rows, nh, nkv, hd, rotary_dim, op.stream(),
-                             op.errbuf(), op.errlen());
-  op.check(rc, "rope_apply");
-  qoutb.copy_device_to_host(q_out, (size_t)rows * nh * hd * sizeof(float));
-  koutb.copy_device_to_host(k_out, (size_t)rows * nkv * hd * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  const size_t qb_n = static_cast<size_t>(rows) * nh * hd * sizeof(float);
+  const size_t kb_n = static_cast<size_t>(rows) * nkv * hd * sizeof(float);
+  const size_t cb_n = static_cast<size_t>(rows) * rotary_dim * sizeof(float);
+  auto& qb = qbuf_.ensure(qb_n);
+  auto& kb = kbuf_.ensure(kb_n);
+  auto& cosb = cbuf_.ensure(cb_n);
+  auto& sinb = dbuf_.ensure(cb_n);
+  auto& qob = abuf_.ensure(qb_n);
+  auto& kob = bbuf_.ensure(kb_n);
+  qb.copy_host_to_device_async(q, qb_n, device_.stream());
+  kb.copy_host_to_device_async(k, kb_n, device_.stream());
+  cosb.copy_host_to_device_async(cos, cb_n, device_.stream());
+  sinb.copy_host_to_device_async(sin, cb_n, device_.stream());
+  const int rc = coffin_rope_apply(qb.ptr(), kb.ptr(), cosb.ptr(), sinb.ptr(),
+                                   qob.ptr(), kob.ptr(), rows, nh, nkv, hd,
+                                   rotary_dim, device_.stream(), err.buf, CX_ERR_LEN);
+  err.check(rc, "rope_apply");
+  qob.copy_device_to_host_async(q_out, qb_n, device_.stream());
+  kob.copy_device_to_host_async(k_out, kb_n, device_.stream());
+  device_.synchronize();
 }
 
-// 三轴 mRoPE 设备内核：sections 上传到复用小缓冲，配对与轴分段与 CPU 参考一致。
 void CorexBackend::mrope_apply(const float* q, const float* k, const float* cos,
                                const float* sin, int64_t rows, int64_t nh, int64_t nkv,
                                int64_t hd, int64_t rotary_dim,
@@ -307,24 +1008,29 @@ void CorexBackend::mrope_apply(const float* q, const float* k, const float* cos,
                                float* k_out) {
   if (rows <= 0 || nh <= 0 || nkv <= 0 || hd <= 0 || rotary_dim <= 0) return;
   if (sections.size() != 3) throw std::invalid_argument("mrope_apply: sections must be 3");
-  CxOpContext op(device_);
-
-  auto& sb = ensure(sections_buf_, sections.size() * sizeof(int64_t), sections_bytes_);
-  sb.copy_host_to_device(sections.data(), sections.size() * sizeof(int64_t));
-
-  auto qb = op.upload(q, (size_t)rows * nh * hd * sizeof(float));
-  auto kb = op.upload(k, (size_t)rows * nkv * hd * sizeof(float));
-  auto cosb = op.upload(cos, (size_t)rows * 3 * rotary_dim * sizeof(float));
-  auto sinb = op.upload(sin, (size_t)rows * 3 * rotary_dim * sizeof(float));
-  auto qoutb = op.alloc((size_t)rows * nh * hd * sizeof(float));
-  auto koutb = op.alloc((size_t)rows * nkv * hd * sizeof(float));
-  int rc = coffin_mrope_apply(qb.ptr(), kb.ptr(), cosb.ptr(), sinb.ptr(), sb.ptr(),
-                              qoutb.ptr(), koutb.ptr(), rows, nh, nkv, hd, rotary_dim,
-                              op.stream(), op.errbuf(), op.errlen());
-  op.check(rc, "mrope_apply");
-  qoutb.copy_device_to_host(q_out, (size_t)rows * nh * hd * sizeof(float));
-  koutb.copy_device_to_host(k_out, (size_t)rows * nkv * hd * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  auto& sb = sections_buf_.ensure(3 * sizeof(int64_t));
+  sb.copy_host_to_device_async(sections.data(), 3 * sizeof(int64_t), device_.stream());
+  const size_t qb_n = static_cast<size_t>(rows) * nh * hd * sizeof(float);
+  const size_t kb_n = static_cast<size_t>(rows) * nkv * hd * sizeof(float);
+  const size_t cb_n = static_cast<size_t>(rows) * 3 * rotary_dim * sizeof(float);
+  auto& qb = qbuf_.ensure(qb_n);
+  auto& kb = kbuf_.ensure(kb_n);
+  auto& cosb = cbuf_.ensure(cb_n);
+  auto& sinb = dbuf_.ensure(cb_n);
+  auto& qob = abuf_.ensure(qb_n);
+  auto& kob = bbuf_.ensure(kb_n);
+  qb.copy_host_to_device_async(q, qb_n, device_.stream());
+  kb.copy_host_to_device_async(k, kb_n, device_.stream());
+  cosb.copy_host_to_device_async(cos, cb_n, device_.stream());
+  sinb.copy_host_to_device_async(sin, cb_n, device_.stream());
+  const int rc = coffin_mrope_apply(qb.ptr(), kb.ptr(), cosb.ptr(), sinb.ptr(),
+                                    sb.ptr(), qob.ptr(), kob.ptr(), rows, nh, nkv, hd,
+                                    rotary_dim, device_.stream(), err.buf, CX_ERR_LEN);
+  err.check(rc, "mrope_apply");
+  qob.copy_device_to_host_async(q_out, qb_n, device_.stream());
+  kob.copy_device_to_host_async(k_out, kb_n, device_.stream());
+  device_.synchronize();
 }
 
 // ---- KV cache quantisation ------------------------------------------------
@@ -332,16 +1038,20 @@ void CorexBackend::mrope_apply(const float* q, const float* k, const float* cos,
 void CorexBackend::kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* out_q,
                             float* out_s) {
   if (rows <= 0 || cols <= 0) return;
-  CxOpContext op(device_);
-  auto xb = op.upload(x, (size_t)rows * cols * sizeof(float));
-  auto qb = op.alloc((size_t)rows * cols * sizeof(int8_t));
-  auto sb = op.alloc((size_t)rows * sizeof(float));
-  int rc = coffin_kv_quant(xb.ptr(), qb.ptr(), sb.ptr(), rows, cols, cols, CX_KF32,
-                           op.stream(), op.errbuf(), op.errlen());
-  op.check(rc, "kv_quant");
-  qb.copy_device_to_host(out_q, (size_t)rows * cols * sizeof(int8_t));
-  sb.copy_device_to_host(out_s, (size_t)rows * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  const size_t xb_n = static_cast<size_t>(rows) * cols * sizeof(float);
+  const size_t qb_n = static_cast<size_t>(rows) * cols;
+  const size_t sb_n = static_cast<size_t>(rows) * sizeof(float);
+  auto& xb = xbuf_.ensure(xb_n);
+  auto& qb = qbuf_.ensure(qb_n);
+  auto& sb = sbuf_.ensure(sb_n);
+  xb.copy_host_to_device_async(x, xb_n, device_.stream());
+  const int rc = coffin_kv_quant(xb.ptr(), qb.ptr(), sb.ptr(), rows, cols, cols,
+                                 CX_KF32, device_.stream(), err.buf, CX_ERR_LEN);
+  err.check(rc, "kv_quant");
+  qb.copy_device_to_host_async(out_q, qb_n, device_.stream());
+  sb.copy_device_to_host_async(out_s, sb_n, device_.stream());
+  device_.synchronize();
 }
 
 // ---- paged attention ------------------------------------------------------
@@ -353,34 +1063,65 @@ void CorexBackend::attn_paged(const float* q, const float* gate, const int8_t* k
                               float* out) {
   if (nh <= 0 || nkv <= 0 || hd <= 0) return;
   if (n <= 0) {
-    std::memset(out, 0, (size_t)nh * hd * sizeof(float));
+    std::memset(out, 0, static_cast<size_t>(nh) * hd * sizeof(float));
     return;
   }
   const int64_t rep = nh / nkv;
-  CxOpContext op(device_);
-  // The interface does not carry the pool row count; slots hold physical pool
-  // indices, so the reachable extent is max(slots) + 1 rows. Upload that many.
+  CxErrBuf err;
   int64_t max_slot = 0;
   for (int64_t j = 0; j < n; ++j) max_slot = std::max(max_slot, slots[j]);
   const int64_t nslots = max_slot + 1;
-  auto qb = op.upload(q, (size_t)nh * hd * sizeof(float));
-  auto gateb = op.upload(gate, (size_t)nh * hd * sizeof(float));
-  auto kpb = op.upload(kpool, (size_t)nslots * nkv * hd * sizeof(int8_t));
-  auto vpb = op.upload(vpool, (size_t)nslots * nkv * hd * sizeof(int8_t));
-  auto ksb = op.upload(kscale, (size_t)nslots * nkv * sizeof(float));
-  auto vsb = op.upload(vscale, (size_t)nslots * nkv * sizeof(float));
-  auto slotsb = op.upload(slots, (size_t)n * sizeof(int64_t));
-  auto ob = op.alloc((size_t)nh * hd * sizeof(float));
-  int rc = coffin_attn_slice(qb.ptr(), gateb.ptr(), kpb.ptr(), vpb.ptr(), ksb.ptr(),
-                             vsb.ptr(), ob.ptr(), slotsb.ptr(), (int)n, (int)nh,
-                             (int)nkv, (int)hd, (int)rep, scale, op.stream(),
-                             op.errbuf(), op.errlen());
-  op.check(rc, "attn_paged");
-  ob.copy_device_to_host(out, (size_t)nh * hd * sizeof(float));
-  op.finish();
+
+  const size_t q_n = static_cast<size_t>(nh) * hd * sizeof(float);
+  const size_t kv_n = static_cast<size_t>(nslots) * nkv * hd;
+  const size_t kvs_n = static_cast<size_t>(nslots) * nkv * sizeof(float);
+  const size_t sl_n = static_cast<size_t>(n) * sizeof(int64_t);
+
+  auto& qb = qbuf_.ensure(q_n);
+  auto& gb = gbuf_.ensure(q_n);
+  auto& kpb = kbuf_.ensure(kv_n);
+  auto& vpb = vbuf_.ensure(kv_n);
+  auto& ksb = cbuf_.ensure(kvs_n);
+  auto& vsb = dbuf_.ensure(kvs_n);
+  auto& slb = sbuf_.ensure(sl_n);
+  auto& ob = ybuf_.ensure(q_n);
+
+  qb.copy_host_to_device_async(q, q_n, device_.stream());
+  gb.copy_host_to_device_async(gate, q_n, device_.stream());
+  kpb.copy_host_to_device_async(kpool, kv_n, device_.stream());
+  vpb.copy_host_to_device_async(vpool, kv_n, device_.stream());
+  ksb.copy_host_to_device_async(kscale, kvs_n, device_.stream());
+  vsb.copy_host_to_device_async(vscale, kvs_n, device_.stream());
+  slb.copy_host_to_device_async(slots, sl_n, device_.stream());
+
+  const int split = pick_attn_split(n, nh, device_.sm_count());
+  if (split > 1) {
+    auto& pa = part_acc_.ensure(static_cast<size_t>(nh) * split * hd * sizeof(float));
+    auto& pm = part_ml_.ensure(static_cast<size_t>(nh) * split * 2 * sizeof(float));
+    int rc = coffin_attn_slice_split(qb.ptr(), kpb.ptr(), vpb.ptr(), ksb.ptr(),
+                                     vsb.ptr(), slb.ptr(), pa.ptr(), pm.ptr(),
+                                     static_cast<int>(n), static_cast<int>(nh),
+                                     static_cast<int>(nkv), static_cast<int>(hd),
+                                     static_cast<int>(rep), split, scale,
+                                     device_.stream(), err.buf, CX_ERR_LEN);
+    err.check(rc, "attn_slice_split");
+    rc = coffin_attn_combine(pa.ptr(), pm.ptr(), gb.ptr(), ob.ptr(),
+                             static_cast<int>(nh), static_cast<int>(hd), split,
+                             device_.stream(), err.buf, CX_ERR_LEN);
+    err.check(rc, "attn_combine");
+  } else {
+    const int rc = coffin_attn_slice(qb.ptr(), gb.ptr(), kpb.ptr(), vpb.ptr(),
+                                     ksb.ptr(), vsb.ptr(), ob.ptr(), slb.ptr(),
+                                     static_cast<int>(n), static_cast<int>(nh),
+                                     static_cast<int>(nkv), static_cast<int>(hd),
+                                     static_cast<int>(rep), scale, device_.stream(),
+                                     err.buf, CX_ERR_LEN);
+    err.check(rc, "attn_paged");
+  }
+  ob.copy_device_to_host_async(out, q_n, device_.stream());
+  device_.synchronize();
 }
 
-// 多 token 因果 prefill：整批 query 一次内核，query t 只 attend 历史 0..t。
 void CorexBackend::attn_prefill(const float* q, const float* gate, const int8_t* kpool,
                                 const int8_t* vpool, const float* kscale,
                                 const float* vscale, const int64_t* slots,
@@ -388,61 +1129,89 @@ void CorexBackend::attn_prefill(const float* q, const float* gate, const int8_t*
                                 float scale, float* out) {
   if (q_rows <= 0 || nh <= 0 || nkv <= 0 || hd <= 0) return;
   const int64_t rep = nh / nkv;
-  CxOpContext op(device_);
+  CxErrBuf err;
   int64_t max_slot = 0;
   for (int64_t j = 0; j < q_rows; ++j) max_slot = std::max(max_slot, slots[j]);
   const int64_t nslots = max_slot + 1;
-  auto qb = op.upload(q, (size_t)q_rows * nh * hd * sizeof(float));
-  auto gateb = op.upload(gate, (size_t)q_rows * nh * hd * sizeof(float));
-  auto kpb = op.upload(kpool, (size_t)nslots * nkv * hd * sizeof(int8_t));
-  auto vpb = op.upload(vpool, (size_t)nslots * nkv * hd * sizeof(int8_t));
-  auto ksb = op.upload(kscale, (size_t)nslots * nkv * sizeof(float));
-  auto vsb = op.upload(vscale, (size_t)nslots * nkv * sizeof(float));
-  auto slotsb = op.upload(slots, (size_t)q_rows * sizeof(int64_t));
-  auto ob = op.alloc((size_t)q_rows * nh * hd * sizeof(float));
-  int rc = coffin_attn_prefill(qb.ptr(), gateb.ptr(), kpb.ptr(), vpb.ptr(), ksb.ptr(),
-                               vsb.ptr(), ob.ptr(), slotsb.ptr(), (int)q_rows, (int)nh,
-                               (int)nkv, (int)hd, (int)rep, scale, op.stream(),
-                               op.errbuf(), op.errlen());
-  op.check(rc, "attn_prefill");
-  ob.copy_device_to_host(out, (size_t)q_rows * nh * hd * sizeof(float));
-  op.finish();
+
+  const size_t q_n = static_cast<size_t>(q_rows) * nh * hd * sizeof(float);
+  const size_t kv_n = static_cast<size_t>(nslots) * nkv * hd;
+  const size_t kvs_n = static_cast<size_t>(nslots) * nkv * sizeof(float);
+  const size_t sl_n = static_cast<size_t>(q_rows) * sizeof(int64_t);
+
+  auto& qb = qbuf_.ensure(q_n);
+  auto& gb = gbuf_.ensure(q_n);
+  auto& kpb = kbuf_.ensure(kv_n);
+  auto& vpb = vbuf_.ensure(kv_n);
+  auto& ksb = cbuf_.ensure(kvs_n);
+  auto& vsb = dbuf_.ensure(kvs_n);
+  auto& slb = sbuf_.ensure(sl_n);
+  auto& ob = ybuf_.ensure(q_n);
+
+  qb.copy_host_to_device_async(q, q_n, device_.stream());
+  gb.copy_host_to_device_async(gate, q_n, device_.stream());
+  kpb.copy_host_to_device_async(kpool, kv_n, device_.stream());
+  vpb.copy_host_to_device_async(vpool, kv_n, device_.stream());
+  ksb.copy_host_to_device_async(kscale, kvs_n, device_.stream());
+  vsb.copy_host_to_device_async(vscale, kvs_n, device_.stream());
+  slb.copy_host_to_device_async(slots, sl_n, device_.stream());
+
+  const int rc = coffin_attn_prefill(qb.ptr(), gb.ptr(), kpb.ptr(), vpb.ptr(),
+                                     ksb.ptr(), vsb.ptr(), ob.ptr(), slb.ptr(),
+                                     static_cast<int>(q_rows), static_cast<int>(nh),
+                                     static_cast<int>(nkv), static_cast<int>(hd),
+                                     static_cast<int>(rep), scale, device_.stream(),
+                                     err.buf, CX_ERR_LEN);
+  err.check(rc, "attn_prefill");
+  ob.copy_device_to_host_async(out, q_n, device_.stream());
+  device_.synchronize();
 }
 
 // ---- depthwise causal conv1d + SiLU --------------------------------------
 
 void CorexBackend::conv1d_silu(const float* conv_w, const float* x, float* conv_state,
-                                int64_t C, int64_t K, float* out) {
+                               int64_t C, int64_t K, float* out) {
   if (C <= 0) return;
-  (void)K;  // kernel is the 4-tap depthwise conv; see README.
-  CxOpContext op(device_);
-  auto wb = op.upload(conv_w, (size_t)C * 4 * sizeof(float));
-  auto xb = op.upload(x, (size_t)C * sizeof(float));
-  auto sb = op.upload(conv_state, (size_t)C * 3 * sizeof(float));
-  auto ob = op.alloc((size_t)C * sizeof(float));
-  int rc = coffin_conv1d_silu(wb.ptr(), xb.ptr(), sb.ptr(), ob.ptr(), (int)C,
-                              op.stream(), op.errbuf(), op.errlen());
-  op.check(rc, "conv1d_silu");
-  ob.copy_device_to_host(out, (size_t)C * sizeof(float));
-  sb.copy_device_to_host(conv_state, (size_t)C * 3 * sizeof(float));
-  op.finish();
+  (void)K;
+  CxErrBuf err;
+  const auto& wb = cache_f32(conv_w, C * 4);
+  const size_t x_n = static_cast<size_t>(C) * sizeof(float);
+  const size_t s_n = static_cast<size_t>(C) * 3 * sizeof(float);
+  auto& xb = xbuf_.ensure(x_n);
+  auto& sb = sbuf_.ensure(s_n);
+  auto& ob = ybuf_.ensure(x_n);
+  xb.copy_host_to_device_async(x, x_n, device_.stream());
+  sb.copy_host_to_device_async(conv_state, s_n, device_.stream());
+  const int rc = coffin_conv1d_silu(wb.ptr(), xb.ptr(), sb.ptr(), ob.ptr(),
+                                    static_cast<int>(C), device_.stream(),
+                                    err.buf, CX_ERR_LEN);
+  err.check(rc, "conv1d_silu");
+  ob.copy_device_to_host_async(out, x_n, device_.stream());
+  sb.copy_device_to_host_async(conv_state, s_n, device_.stream());
+  device_.synchronize();
 }
 
 void CorexBackend::conv1d_silu_seq(const float* conv_w, const float* x, int64_t T,
-                                   int64_t C, int64_t K, float* conv_state, float* out) {
+                                   int64_t C, int64_t K, float* conv_state,
+                                   float* out) {
   if (T <= 0 || C <= 0) return;
   (void)K;
-  CxOpContext op(device_);
-  auto wb = op.upload(conv_w, (size_t)C * 4 * sizeof(float));
-  auto xb = op.upload(x, (size_t)T * C * sizeof(float));
-  auto sb = op.upload(conv_state, (size_t)C * 3 * sizeof(float));
-  auto ob = op.alloc((size_t)T * C * sizeof(float));
-  int rc = coffin_conv1d_silu_seq(wb.ptr(), xb.ptr(), sb.ptr(), ob.ptr(), (int)T,
-                                  (int)C, C, op.stream(), op.errbuf(), op.errlen());
-  op.check(rc, "conv1d_silu_seq");
-  ob.copy_device_to_host(out, (size_t)T * C * sizeof(float));
-  sb.copy_device_to_host(conv_state, (size_t)C * 3 * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  const auto& wb = cache_f32(conv_w, C * 4);
+  const size_t x_n = static_cast<size_t>(T) * C * sizeof(float);
+  const size_t s_n = static_cast<size_t>(C) * 3 * sizeof(float);
+  auto& xb = xbuf_.ensure(x_n);
+  auto& sb = sbuf_.ensure(s_n);
+  auto& ob = ybuf_.ensure(x_n);
+  xb.copy_host_to_device_async(x, x_n, device_.stream());
+  sb.copy_host_to_device_async(conv_state, s_n, device_.stream());
+  const int rc = coffin_conv1d_silu_seq(wb.ptr(), xb.ptr(), sb.ptr(), ob.ptr(),
+                                        static_cast<int>(T), static_cast<int>(C), C,
+                                        device_.stream(), err.buf, CX_ERR_LEN);
+  err.check(rc, "conv1d_silu_seq");
+  ob.copy_device_to_host_async(out, x_n, device_.stream());
+  sb.copy_device_to_host_async(conv_state, s_n, device_.stream());
+  device_.synchronize();
 }
 
 // ---- gated delta rule -----------------------------------------------------
@@ -450,107 +1219,1766 @@ void CorexBackend::conv1d_silu_seq(const float* conv_w, const float* x, int64_t 
 void CorexBackend::delta_prologue(const float* q, const float* k, const float* v,
                                   const float* b, const float* a,
                                   const float* neg_expA, const float* dt_bias,
-                                  float* q_out, float* k_out, float* v_out, float* beta,
-                                  float* g, int64_t num_v, int64_t dk, int64_t dv,
-                                  int64_t rep, float qscale) {
+                                  float* q_out, float* k_out, float* v_out,
+                                  float* beta, float* g, int64_t num_v, int64_t dk,
+                                  int64_t dv, int64_t rep, float qscale) {
   if (num_v <= 0 || dk <= 0 || dv <= 0 || rep <= 0) return;
   const int64_t num_k = num_v / rep;
-  CxOpContext op(device_);
-  auto qb = op.upload(q, (size_t)num_k * dk * sizeof(float));
-  auto kb = op.upload(k, (size_t)num_k * dk * sizeof(float));
-  auto vb = op.upload(v, (size_t)num_v * dv * sizeof(float));
-  auto bb = op.upload(b, (size_t)num_v * sizeof(float));
-  auto ab = op.upload(a, (size_t)num_v * sizeof(float));
-  auto negb = op.upload(neg_expA, (size_t)num_v * sizeof(float));
-  auto dtb = op.upload(dt_bias, (size_t)num_v * sizeof(float));
-  auto qoutb = op.alloc((size_t)num_v * dk * sizeof(float));
-  auto koutb = op.alloc((size_t)num_v * dk * sizeof(float));
-  auto voutb = op.alloc((size_t)num_v * dv * sizeof(float));
-  auto betab = op.alloc((size_t)num_v * sizeof(float));
-  auto gb = op.alloc((size_t)num_v * sizeof(float));
-  int rc = coffin_delta_prologue(qb.ptr(), kb.ptr(), vb.ptr(), bb.ptr(), ab.ptr(),
-                                 negb.ptr(), dtb.ptr(), qoutb.ptr(), koutb.ptr(),
-                                 voutb.ptr(), betab.ptr(), gb.ptr(), (double)qscale,
-                                 (int)rep, (int)num_v, (int)dk, (int)dv, op.stream(),
-                                 op.errbuf(), op.errlen());
-  op.check(rc, "delta_prologue");
-  qoutb.copy_device_to_host(q_out, (size_t)num_v * dk * sizeof(float));
-  koutb.copy_device_to_host(k_out, (size_t)num_v * dk * sizeof(float));
-  voutb.copy_device_to_host(v_out, (size_t)num_v * dv * sizeof(float));
-  betab.copy_device_to_host(beta, (size_t)num_v * sizeof(float));
-  gb.copy_device_to_host(g, (size_t)num_v * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  const size_t qk_in_n = static_cast<size_t>(num_k) * dk * sizeof(float);
+  const size_t qk_out_n = static_cast<size_t>(num_v) * dk * sizeof(float);
+  const size_t v_n = static_cast<size_t>(num_v) * dv * sizeof(float);
+  const size_t nv_n = static_cast<size_t>(num_v) * sizeof(float);
+
+  auto& qb = qbuf_.ensure(qk_in_n);
+  auto& kb = kbuf_.ensure(qk_in_n);
+  auto& vb = vbuf_.ensure(v_n);
+  auto& bb = bbuf_.ensure(nv_n);
+  auto& ab = abuf_.ensure(nv_n);
+  const auto& negb = cache_f32(neg_expA, num_v);
+  const auto& dtb = cache_f32(dt_bias, num_v);
+  auto& qob = cbuf_.ensure(qk_out_n);
+  auto& kob = dbuf_.ensure(qk_out_n);
+  auto& vob = ebuf_.ensure(v_n);
+  auto& betab = sbuf_.ensure(nv_n);
+  auto& gb = gbuf_.ensure(nv_n);
+
+  qb.copy_host_to_device_async(q, qk_in_n, device_.stream());
+  kb.copy_host_to_device_async(k, qk_in_n, device_.stream());
+  vb.copy_host_to_device_async(v, v_n, device_.stream());
+  bb.copy_host_to_device_async(b, nv_n, device_.stream());
+  ab.copy_host_to_device_async(a, nv_n, device_.stream());
+
+  const int rc = coffin_delta_prologue(qb.ptr(), kb.ptr(), vb.ptr(), bb.ptr(), ab.ptr(),
+                                       negb.ptr(), dtb.ptr(), qob.ptr(), kob.ptr(),
+                                       vob.ptr(), betab.ptr(), gb.ptr(),
+                                       static_cast<double>(qscale),
+                                       static_cast<int>(rep), static_cast<int>(num_v),
+                                       static_cast<int>(dk), static_cast<int>(dv),
+                                       device_.stream(), err.buf, CX_ERR_LEN);
+  err.check(rc, "delta_prologue");
+  qob.copy_device_to_host_async(q_out, qk_out_n, device_.stream());
+  kob.copy_device_to_host_async(k_out, qk_out_n, device_.stream());
+  vob.copy_device_to_host_async(v_out, v_n, device_.stream());
+  betab.copy_device_to_host_async(beta, nv_n, device_.stream());
+  gb.copy_device_to_host_async(g, nv_n, device_.stream());
+  device_.synchronize();
 }
 
 void CorexBackend::delta_step(const float* q, const float* k, const float* v,
-                             const float* beta, const float* g, float* state,
-                             int64_t num_v, int64_t dk, int64_t dv, float* out) {
+                              const float* beta, const float* g, float* state,
+                              int64_t num_v, int64_t dk, int64_t dv, float* out) {
   if (num_v <= 0 || dk <= 0 || dv <= 0) return;
-  CxOpContext op(device_);
-  auto qb = op.upload(q, (size_t)num_v * dk * sizeof(float));
-  auto kb = op.upload(k, (size_t)num_v * dk * sizeof(float));
-  auto vb = op.upload(v, (size_t)num_v * dv * sizeof(float));
-  auto betab = op.upload(beta, (size_t)num_v * sizeof(float));
-  auto gb = op.upload(g, (size_t)num_v * sizeof(float));
-  auto stateb = op.upload(state, (size_t)num_v * dk * dv * sizeof(float));
-  auto outb = op.alloc((size_t)num_v * dv * sizeof(float));
-  int rc = coffin_delta(qb.ptr(), kb.ptr(), vb.ptr(), betab.ptr(), gb.ptr(), stateb.ptr(),
-                        outb.ptr(), nullptr, 0, 0, 1, (int)num_v, (int)dk, (int)dv,
-                        op.stream(), op.errbuf(), op.errlen());
-  op.check(rc, "delta_step");
-  stateb.copy_device_to_host(state, (size_t)num_v * dk * dv * sizeof(float));
-  outb.copy_device_to_host(out, (size_t)num_v * dv * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  const size_t qk_n = static_cast<size_t>(num_v) * dk * sizeof(float);
+  const size_t v_n = static_cast<size_t>(num_v) * dv * sizeof(float);
+  const size_t nv_n = static_cast<size_t>(num_v) * sizeof(float);
+  const size_t st_n = static_cast<size_t>(num_v) * dk * dv * sizeof(float);
+
+  auto& qb = qbuf_.ensure(qk_n);
+  auto& kb = kbuf_.ensure(qk_n);
+  auto& vb = vbuf_.ensure(v_n);
+  auto& betab = bbuf_.ensure(nv_n);
+  auto& gb = gbuf_.ensure(nv_n);
+  auto& stb = sbuf_.ensure(st_n);
+  auto& ob = ybuf_.ensure(v_n);
+
+  qb.copy_host_to_device_async(q, qk_n, device_.stream());
+  kb.copy_host_to_device_async(k, qk_n, device_.stream());
+  vb.copy_host_to_device_async(v, v_n, device_.stream());
+  betab.copy_host_to_device_async(beta, nv_n, device_.stream());
+  gb.copy_host_to_device_async(g, nv_n, device_.stream());
+  stb.copy_host_to_device_async(state, st_n, device_.stream());
+
+  const int rc = coffin_delta(qb.ptr(), kb.ptr(), vb.ptr(), betab.ptr(), gb.ptr(),
+                              stb.ptr(), ob.ptr(), nullptr, 0, 0, 1,
+                              static_cast<int>(num_v), static_cast<int>(dk),
+                              static_cast<int>(dv), device_.stream(),
+                              err.buf, CX_ERR_LEN);
+  err.check(rc, "delta_step");
+  stb.copy_device_to_host_async(state, st_n, device_.stream());
+  ob.copy_device_to_host_async(out, v_n, device_.stream());
+  device_.synchronize();
 }
 
 void CorexBackend::delta_step_record(const float* q, const float* k, const float* v,
-                                    const float* beta, const float* g, float* state,
-                                    int64_t num_v, int64_t dk, int64_t dv, float* out,
-                                    float* record, int64_t slot) {
+                                     const float* beta, const float* g, float* state,
+                                     int64_t num_v, int64_t dk, int64_t dv, float* out,
+                                     float* record, int64_t slot) {
   if (num_v <= 0 || dk <= 0 || dv <= 0) return;
   const int64_t rec_stride = dk + dv + 1;
-  CxOpContext op(device_);
-  auto qb = op.upload(q, (size_t)num_v * dk * sizeof(float));
-  auto kb = op.upload(k, (size_t)num_v * dk * sizeof(float));
-  auto vb = op.upload(v, (size_t)num_v * dv * sizeof(float));
-  auto betab = op.upload(beta, (size_t)num_v * sizeof(float));
-  auto gb = op.upload(g, (size_t)num_v * sizeof(float));
-  auto stateb = op.upload(state, (size_t)num_v * dk * dv * sizeof(float));
-  auto outb = op.alloc((size_t)num_v * dv * sizeof(float));
-  // 接口不带总槽位数；只传输当前 slot 这一行，设备缓冲为单行 scratch，内核按
-  // row=0、slot=0 写入，避免把整段 record 前缀反复上传下载。
+  CxErrBuf err;
+  const size_t qk_n = static_cast<size_t>(num_v) * dk * sizeof(float);
+  const size_t v_n = static_cast<size_t>(num_v) * dv * sizeof(float);
+  const size_t nv_n = static_cast<size_t>(num_v) * sizeof(float);
+  const size_t st_n = static_cast<size_t>(num_v) * dk * dv * sizeof(float);
   const size_t row_bytes = static_cast<size_t>(num_v) * rec_stride * sizeof(float);
-  auto recordb = op.alloc(row_bytes);
-  std::vector<float> row(recordb.bytes() / sizeof(float));
-  std::memcpy(row.data(), record + static_cast<size_t>(slot) * num_v * rec_stride,
-              row_bytes);
-  recordb.copy_host_to_device(row.data(), row_bytes);
-  int rc = coffin_delta(qb.ptr(), kb.ptr(), vb.ptr(), betab.ptr(), gb.ptr(), stateb.ptr(),
-                        outb.ptr(), recordb.ptr(), 0, 1, 1, (int)num_v, (int)dk, (int)dv,
-                        op.stream(), op.errbuf(), op.errlen());
-  op.check(rc, "delta_step_record");
-  stateb.copy_device_to_host(state, (size_t)num_v * dk * dv * sizeof(float));
-  outb.copy_device_to_host(out, (size_t)num_v * dv * sizeof(float));
-  recordb.copy_device_to_host(row.data(), row_bytes);
-  std::memcpy(record + static_cast<size_t>(slot) * num_v * rec_stride, row.data(),
-              row_bytes);
-  op.finish();
+
+  auto& qb = qbuf_.ensure(qk_n);
+  auto& kb = kbuf_.ensure(qk_n);
+  auto& vb = vbuf_.ensure(v_n);
+  auto& betab = bbuf_.ensure(nv_n);
+  auto& gb = gbuf_.ensure(nv_n);
+  auto& stb = sbuf_.ensure(st_n);
+  auto& ob = ybuf_.ensure(v_n);
+  auto& recb = tbuf_.ensure(row_bytes);
+
+  qb.copy_host_to_device_async(q, qk_n, device_.stream());
+  kb.copy_host_to_device_async(k, qk_n, device_.stream());
+  vb.copy_host_to_device_async(v, v_n, device_.stream());
+  betab.copy_host_to_device_async(beta, nv_n, device_.stream());
+  gb.copy_host_to_device_async(g, nv_n, device_.stream());
+  stb.copy_host_to_device_async(state, st_n, device_.stream());
+  recb.copy_host_to_device_async(record + static_cast<size_t>(slot) * num_v * rec_stride,
+                                 row_bytes, device_.stream());
+
+  const int rc = coffin_delta(qb.ptr(), kb.ptr(), vb.ptr(), betab.ptr(), gb.ptr(),
+                              stb.ptr(), ob.ptr(), recb.ptr(), 0, 1, 1,
+                              static_cast<int>(num_v), static_cast<int>(dk),
+                              static_cast<int>(dv), device_.stream(),
+                              err.buf, CX_ERR_LEN);
+  err.check(rc, "delta_step_record");
+  stb.copy_device_to_host_async(state, st_n, device_.stream());
+  ob.copy_device_to_host_async(out, v_n, device_.stream());
+  recb.copy_device_to_host_async(record + static_cast<size_t>(slot) * num_v * rec_stride,
+                                 row_bytes, device_.stream());
+  device_.synchronize();
 }
 
 void CorexBackend::delta_commit(const float* base, const float* record, int64_t steps,
-                               int64_t num_v, int64_t dk, int64_t dv, float* state) {
+                                int64_t num_v, int64_t dk, int64_t dv, float* state) {
   if (steps <= 0 || num_v <= 0 || dk <= 0 || dv <= 0) return;
   const int64_t rec_stride = dk + dv + 1;
-  CxOpContext op(device_);
-  auto baseb = op.upload(base, (size_t)num_v * dk * dv * sizeof(float));
-  auto recordb = op.upload(record, (size_t)steps * num_v * rec_stride * sizeof(float));
-  auto stateb = op.alloc((size_t)num_v * dk * dv * sizeof(float));
-  int rc = coffin_delta_commit(baseb.ptr(), recordb.ptr(), stateb.ptr(), (int)num_v,
-                               (int)dk, (int)dv, (int)steps, op.stream(), op.errbuf(),
-                               op.errlen());
-  op.check(rc, "delta_commit");
-  stateb.copy_device_to_host(state, (size_t)num_v * dk * dv * sizeof(float));
-  op.finish();
+  CxErrBuf err;
+  const size_t st_n = static_cast<size_t>(num_v) * dk * dv * sizeof(float);
+  const size_t rec_n = static_cast<size_t>(steps) * num_v * rec_stride * sizeof(float);
+  auto& baseb = abuf_.ensure(st_n);
+  auto& recb = tbuf_.ensure(rec_n);
+  auto& stb = sbuf_.ensure(st_n);
+  baseb.copy_host_to_device_async(base, st_n, device_.stream());
+  recb.copy_host_to_device_async(record, rec_n, device_.stream());
+  const int rc = coffin_delta_commit(baseb.ptr(), recb.ptr(), stb.ptr(),
+                                     static_cast<int>(num_v), static_cast<int>(dk),
+                                     static_cast<int>(dv), static_cast<int>(steps),
+                                     device_.stream(), err.buf, CX_ERR_LEN);
+  err.check(rc, "delta_commit");
+  stb.copy_device_to_host_async(state, st_n, device_.stream());
+  device_.synchronize();
+}
+
+// ---- CorexQwen35Runner: full VRAM-resident single-stream execution --------
+
+class CorexQwen35Runner : public Qwen35DeviceRunner {
+ public:
+  CorexQwen35Runner(CorexBackend& backend, const Qwen35DeviceSpec& spec)
+      : be_(backend), spec_(spec) {
+    init_weights_and_state();
+  }
+
+  VerifyResult run(const ForwardRequest& req, int keep, bool want_hidden) override;
+  void reset_all() override;
+  void reset_row(int row) override;
+  void sync_state_to_host(int row, int state_idx, float* conv_dst,
+                          float* rec_dst) override;
+  void upload_state_from_host(int row, int state_idx, const float* conv_src,
+                              const float* rec_src) override;
+  void mark_kv_dirty() override;
+
+ private:
+  struct DevLayer {
+    bool is_linear = false;
+    const corex::CxDeviceBuffer* in_ln = nullptr;
+    const corex::CxDeviceBuffer* post_ln = nullptr;
+    const CachedWeight* gate_up = nullptr;
+    corex::CxDeviceBuffer gu_intlv_w;  // 交错 [g0,u0,g1,u1,...] 副本（仅 decode 融合使用）
+    corex::CxDeviceBuffer gu_intlv_s;
+    const CachedWeight* down = nullptr;
+    // linear_attention
+    const CachedWeight* qkvzb_a = nullptr;
+    const CachedWeight* lin_out_proj = nullptr;
+    const corex::CxDeviceBuffer* lin_norm = nullptr;
+    const corex::CxDeviceBuffer* conv_w = nullptr;
+    const corex::CxDeviceBuffer* neg_expA = nullptr;
+    const corex::CxDeviceBuffer* dt_bias = nullptr;
+    // full_attention
+    const CachedWeight* qkv = nullptr;
+    const CachedWeight* o_proj = nullptr;
+    const corex::CxDeviceBuffer* q_norm = nullptr;
+    const corex::CxDeviceBuffer* k_norm = nullptr;
+  };
+
+  struct DevKVPool {
+    corex::CxDeviceBuffer k;
+    corex::CxDeviceBuffer v;
+    corex::CxDeviceBuffer ks;
+    corex::CxDeviceBuffer vs;
+  };
+
+  void init_weights_and_state();
+  void ensure_kv_prefix_resident(int row, const int32_t* slot_row, int count);
+
+  CorexBackend& be_;
+  Qwen35DeviceSpec spec_;
+  bool lm_head_i8_ = true;
+  bool embed_tied_ = false;
+
+  const CachedWeight* embed_w_ = nullptr;
+  const CachedWeight* lm_head_w_ = nullptr;
+  const corex::CxDeviceBuffer* final_norm_ = nullptr;
+  corex::CxDeviceBuffer cos_dev_;
+  corex::CxDeviceBuffer sin_dev_;
+
+  std::vector<DevLayer> layers_;
+  std::vector<DevKVPool> kv_pools_;
+  std::vector<uint8_t> slot_resident_;  // length = kv->num_slots()
+
+  // Device-resident linear states: [rows * n_linear]
+  std::vector<corex::CxDeviceBuffer> conv_states_;
+  std::vector<corex::CxDeviceBuffer> rec_states_;
+  // 零竞态 conv_delta_prologue_decode 输出双缓冲（每层交换，仅占一份 96 KB）。
+  corex::CxDeviceBuffer conv_next_;
+
+  // Grow-only activation workspace on GPU.
+  GrowBuf tok_dev_, slots_dev_;
+  GrowBuf x_, norm_x_, h_, mlp_in_, mlp_out_;
+  GrowBuf fused_, qkv_s_, z_s_, b_s_, a_s_, conv_out_;
+  GrowBuf q_pro_, k_pro_, v_pro_, beta_d_, g_d_, delta_out_, gated_;
+  GrowBuf q_raw_, gate_, qn_, kn_, q_out_, k_out_;
+  GrowBuf k_i8_, v_i8_, k_s_, v_s_, attn_out_;
+  GrowBuf gu_buf_, logits_dev_;
+  GrowBuf part_acc_, part_ml_;
+
+  // Pinned staging for small per-step H2D (token ids / slots) and logits D2H.
+  corex::CxPinnedBuffer tok_pin_, slots_pin_, logits_pin_;
+  corex::CxDeviceBuffer cta_ctr_;  // 4-byte atomic counter for zero-spin last-CTA decode fusions
+  GrowBuf bf16_act_;   // bf16 normalized activation scratch for bf16x GEMVs (621 GB/s!)
+  GrowBuf bf16_next_;  // separate output buffer for fused GEMV+add_rms_norm_to_bf16 (zero aliasing)
+  // Prefill FP16 libcublas attention & fused gate_up->down scratch buffers.
+  GrowBuf attn_qh_, attn_kh_, attn_vh_, attn_sc_, attn_oh_;
+  GrowBuf attn_kall_, attn_vall_;  // chunked prefill (start_pos > 0) full [0..ctx_len] K/V
+  GrowBuf pf_down_q_, pf_down_s_;
+  // Prefill fused norm+quant & C=64 Block-Schur WY GDN scratch buffers.
+  GrowBuf pf_act_q_, pf_act_s_;
+  GrowBuf wy_qh_, wy_kh_, wy_vb_, wy_qgh_, wy_kk_a_, wy_qk_, wy_aw_, wy_t32_;
+  GrowBuf wy_wh_, wy_uh_, wy_us_, wy_sh_, wy_sall_, wy_oh_;
+  GrowBuf wy_g_, wy_gl_, wy_egl_, wy_beta_, wy_beg_;
+  std::vector<int32_t> tok_host_;
+  std::vector<int64_t> slots_host_;
+};
+
+void CorexQwen35Runner::init_weights_and_state() {
+  // Quantize dense F32 lm_head to int8-nk by default on BI-V100 (saves 1.9 GB VRAM
+  // and ~3.8 ms/token on Qwen3.5-4B). Override with COFFIN_COREX_LMHEAD_I8=0.
+  lm_head_i8_ = env_flag_default("COFFIN_COREX_LMHEAD_I8", true);
+  embed_tied_ = (!spec_.embed->quantized && !spec_.lm_head->quantized &&
+                 spec_.embed->dense.f32() == spec_.lm_head->dense.f32());
+
+  const bool quant_lm = lm_head_i8_ && !spec_.lm_head->quantized;
+  lm_head_w_ = &be_.cache_weight(*spec_.lm_head, quant_lm);
+  if (embed_tied_ && quant_lm) {
+    // Share the quantized lm_head buffer for token embedding lookup too (saves 2.54 GB!).
+    embed_w_ = lm_head_w_;
+  } else {
+    embed_w_ = &be_.cache_weight(*spec_.embed, false);
+  }
+  final_norm_ = &be_.cache_f32(spec_.final_norm, spec_.hidden);
+
+  const size_t rope_bytes =
+      static_cast<size_t>(spec_.max_seq) * spec_.rotary_dim * sizeof(float);
+  cos_dev_ = corex::CxDeviceBuffer(rope_bytes);
+  sin_dev_ = corex::CxDeviceBuffer(rope_bytes);
+  cos_dev_.copy_host_to_device(spec_.cos_table, rope_bytes);
+  sin_dev_.copy_host_to_device(spec_.sin_table, rope_bytes);
+
+  layers_.resize(spec_.layers.size());
+  for (size_t i = 0; i < spec_.layers.size(); ++i) {
+    const Qwen35DeviceLayer& sl = spec_.layers[i];
+    DevLayer& dl = layers_[i];
+    dl.is_linear = sl.is_linear;
+    dl.in_ln = &be_.cache_f32(sl.in_ln, spec_.hidden);
+    dl.post_ln = &be_.cache_f32(sl.post_ln, spec_.hidden);
+    dl.gate_up = &be_.cache_weight(*sl.gate_up);
+    if (dl.gate_up->quantized && (dl.gate_up->n % 2) == 0 &&
+        env_flag_default("COFFIN_CX_INTLV_GU", false)) {
+      const int64_t I = dl.gate_up->n / 2;
+      const int64_t K = dl.gate_up->k;
+      dl.gu_intlv_w = corex::CxDeviceBuffer(static_cast<size_t>(2 * I) * K);
+      dl.gu_intlv_s = corex::CxDeviceBuffer(static_cast<size_t>(2 * I) * sizeof(float));
+      CxErrBuf ierr;
+      ierr.check(coffin_interleave_gu_i8(dl.gate_up->w.ptr(), dl.gate_up->s.ptr(),
+                                         dl.gu_intlv_w.ptr(), dl.gu_intlv_s.ptr(),
+                                         I, K, be_.device().stream(), ierr.buf, CX_ERR_LEN),
+                 "interleave_gu_i8");
+    }
+    dl.down = &be_.cache_weight(*sl.down);
+    if (sl.is_linear) {
+      dl.qkvzb_a = &be_.cache_weight(*sl.qkvzb_a);
+      dl.lin_out_proj = &be_.cache_weight(*sl.lin_out_proj);
+      dl.lin_norm = &be_.cache_f32(sl.lin_norm, sl.dv);
+      dl.conv_w = &be_.cache_f32(sl.conv_w, static_cast<int64_t>(sl.conv_dim) * sl.kernel);
+      dl.neg_expA = &be_.cache_f32(sl.neg_expA, sl.num_v);
+      dl.dt_bias = &be_.cache_f32(sl.dt_bias, sl.num_v);
+    } else {
+      dl.qkv = &be_.cache_weight(*sl.qkv);
+      dl.o_proj = &be_.cache_weight(*sl.o_proj);
+      dl.q_norm = &be_.cache_f32(sl.q_norm, spec_.hd);
+      dl.k_norm = &be_.cache_f32(sl.k_norm, spec_.hd);
+    }
+  }
+
+  // Allocate device-resident KV pools matching PagedKVCache layout.
+  const int nslots = spec_.kv->num_slots();
+  const size_t kv_bytes = static_cast<size_t>(nslots) * spec_.nkv * spec_.hd;
+  const size_t kvs_bytes = static_cast<size_t>(nslots) * spec_.nkv * sizeof(float);
+  kv_pools_.resize(static_cast<size_t>(spec_.n_full));
+  for (int p = 0; p < spec_.n_full; ++p) {
+    kv_pools_[p].k = corex::CxDeviceBuffer(kv_bytes);
+    kv_pools_[p].v = corex::CxDeviceBuffer(kv_bytes);
+    kv_pools_[p].ks = corex::CxDeviceBuffer(kvs_bytes);
+    kv_pools_[p].vs = corex::CxDeviceBuffer(kvs_bytes);
+  }
+  slot_resident_.assign(static_cast<size_t>(nslots), 0);
+
+  // Allocate device-resident linear-attention states.
+  conv_states_.resize(static_cast<size_t>(spec_.rows) * spec_.n_linear);
+  rec_states_.resize(static_cast<size_t>(spec_.rows) * spec_.n_linear);
+  size_t max_cbytes = 0;
+  for (const auto& sl : spec_.layers) {
+    if (!sl.is_linear) continue;
+    const size_t cbytes =
+        static_cast<size_t>(sl.conv_dim) * (sl.kernel - 1) * sizeof(float);
+    max_cbytes = std::max(max_cbytes, cbytes);
+    const size_t rbytes =
+        static_cast<size_t>(sl.num_v) * sl.dk * sl.dv * sizeof(float);
+    for (int r = 0; r < spec_.rows; ++r) {
+      const size_t idx = static_cast<size_t>(r) * spec_.n_linear + sl.state_idx;
+      conv_states_[idx] = corex::CxDeviceBuffer(cbytes);
+      rec_states_[idx] = corex::CxDeviceBuffer(rbytes);
+      conv_states_[idx].zero_async(cbytes, be_.device().stream());
+      rec_states_[idx].zero_async(rbytes, be_.device().stream());
+    }
+  }
+  if (max_cbytes > 0) conv_next_ = corex::CxDeviceBuffer(max_cbytes);
+  cta_ctr_ = corex::CxDeviceBuffer(sizeof(unsigned int));
+  cta_ctr_.zero_async(sizeof(unsigned int), be_.device().stream());
+  // Pre-build transposed [K, N] int8 caches for transformer weights on BI-V100 NT/NN prefill
+  // (skips lm_head/embed so only ~3.57 GB VRAM on Qwen3.5-4B).
+  if (get_w8_mode() != W8Mode::TN && be_.cublas().available()) {
+    for (const auto& dl : layers_) {
+      if (dl.gate_up) be_.ensure_w_kn(*dl.gate_up);
+      if (dl.down) be_.ensure_w_kn(*dl.down);
+      if (dl.is_linear) {
+        if (dl.qkvzb_a) be_.ensure_w_kn(*dl.qkvzb_a);
+        if (dl.lin_out_proj) be_.ensure_w_kn(*dl.lin_out_proj);
+      } else {
+        if (dl.qkv) be_.ensure_w_kn(*dl.qkv);
+        if (dl.o_proj) be_.ensure_w_kn(*dl.o_proj);
+      }
+    }
+  }
+  // Pinned staging buffers for token IDs, slots & decode logits (avoids per-token page pinning).
+  tok_pin_ = corex::CxPinnedBuffer(static_cast<size_t>(spec_.max_seq) * sizeof(int32_t));
+  slots_pin_ = corex::CxPinnedBuffer(static_cast<size_t>(spec_.max_seq) * sizeof(int64_t));
+  logits_pin_ = corex::CxPinnedBuffer(static_cast<size_t>(spec_.vocab) * sizeof(float));
+  // Pre-pack ATG 4-bit dyadic group-128 decode weights when COFFIN_CX_W4_DECODE=1.
+  // Selective-precision knobs (Z + G decomposition) let sensitive tensors stay INT8.
+  if (env_flag_default("COFFIN_CX_W4_DECODE", false)) {
+    const bool keep_lmhead = env_flag_default("COFFIN_CX_W4_KEEP_LMHEAD", false);
+    const bool keep_down = env_flag_default("COFFIN_CX_W4_KEEP_DOWN", false);
+    const bool keep_out = env_flag_default("COFFIN_CX_W4_KEEP_OUT", false);
+    if (!keep_lmhead && lm_head_w_ != nullptr) be_.ensure_w4(*lm_head_w_);
+    for (const auto& dl : layers_) {
+      if (dl.gate_up) be_.ensure_w4(*dl.gate_up);
+      if (!keep_down && dl.down) be_.ensure_w4(*dl.down);
+      if (dl.is_linear) {
+        if (dl.qkvzb_a) be_.ensure_w4(*dl.qkvzb_a);
+        if (!keep_out && dl.lin_out_proj) be_.ensure_w4(*dl.lin_out_proj);
+      } else {
+        if (dl.qkv) be_.ensure_w4(*dl.qkv);
+        if (!keep_out && dl.o_proj) be_.ensure_w4(*dl.o_proj);
+      }
+    }
+  }
+  be_.device().synchronize();
+}
+
+void CorexQwen35Runner::reset_all() {
+  void* st = be_.device().stream();
+  std::fill(slot_resident_.begin(), slot_resident_.end(), 0);
+  for (size_t i = 0; i < conv_states_.size(); ++i) {
+    conv_states_[i].zero_async(conv_states_[i].bytes(), static_cast<CXstream>(st));
+    rec_states_[i].zero_async(rec_states_[i].bytes(), static_cast<CXstream>(st));
+  }
+  be_.device().synchronize();
+}
+
+void CorexQwen35Runner::reset_row(int row) {
+  if (row < 0 || row >= spec_.rows) return;
+  void* st = be_.device().stream();
+  for (int j = 0; j < spec_.n_linear; ++j) {
+    const size_t idx = static_cast<size_t>(row) * spec_.n_linear + j;
+    conv_states_[idx].zero_async(conv_states_[idx].bytes(), static_cast<CXstream>(st));
+    rec_states_[idx].zero_async(rec_states_[idx].bytes(), static_cast<CXstream>(st));
+  }
+  be_.device().synchronize();
+}
+
+void CorexQwen35Runner::sync_state_to_host(int row, int state_idx, float* conv_dst,
+                                           float* rec_dst) {
+  if (row < 0 || row >= spec_.rows || state_idx < 0 || state_idx >= spec_.n_linear) return;
+  const size_t idx = static_cast<size_t>(row) * spec_.n_linear + state_idx;
+  conv_states_[idx].copy_device_to_host_async(conv_dst, conv_states_[idx].bytes(),
+                                              be_.device().stream());
+  rec_states_[idx].copy_device_to_host_async(rec_dst, rec_states_[idx].bytes(),
+                                             be_.device().stream());
+  be_.device().synchronize();
+}
+
+void CorexQwen35Runner::upload_state_from_host(int row, int state_idx,
+                                               const float* conv_src,
+                                               const float* rec_src) {
+  if (row < 0 || row >= spec_.rows || state_idx < 0 || state_idx >= spec_.n_linear) return;
+  const size_t idx = static_cast<size_t>(row) * spec_.n_linear + state_idx;
+  conv_states_[idx].copy_host_to_device_async(conv_src, conv_states_[idx].bytes(),
+                                              be_.device().stream());
+  rec_states_[idx].copy_host_to_device_async(rec_src, rec_states_[idx].bytes(),
+                                             be_.device().stream());
+  be_.device().synchronize();
+}
+
+void CorexQwen35Runner::mark_kv_dirty() {
+  std::fill(slot_resident_.begin(), slot_resident_.end(), 0);
+}
+
+void CorexQwen35Runner::ensure_kv_prefix_resident(int row, const int32_t* slot_row,
+                                                  int count) {
+  (void)row;
+  if (count <= 0) return;
+  bool any_missing = false;
+  for (int p = 0; p < count; ++p) {
+    const int s = slot_row[p];
+    if (s >= 0 && s < static_cast<int>(slot_resident_.size()) && !slot_resident_[s]) {
+      any_missing = true;
+      break;
+    }
+  }
+  if (!any_missing) return;
+  // Upload only the missing slot rows from host PagedKVCache (e.g. radix cache restore).
+  const size_t row_kv = static_cast<size_t>(spec_.nkv) * spec_.hd;
+  const size_t row_s = static_cast<size_t>(spec_.nkv) * sizeof(float);
+  for (int p = 0; p < count; ++p) {
+    const int s = slot_row[p];
+    if (s < 0 || s >= static_cast<int>(slot_resident_.size()) || slot_resident_[s]) continue;
+    for (int l = 0; l < spec_.n_full; ++l) {
+      DevKVPool& dp = kv_pools_[l];
+      const size_t off_kv = static_cast<size_t>(s) * row_kv;
+      const size_t off_s = static_cast<size_t>(s) * row_s;
+      corex::checkCx(detail::cudaMemcpyAsync(static_cast<uint8_t*>(dp.k.ptr()) + off_kv,
+                                             spec_.kv->k_data(l) + off_kv, row_kv,
+                                             CX_MEMCPY_HOST_TO_DEVICE, be_.device().stream()),
+                     "kv prefix K H2D");
+      corex::checkCx(detail::cudaMemcpyAsync(static_cast<uint8_t*>(dp.v.ptr()) + off_kv,
+                                             spec_.kv->v_data(l) + off_kv, row_kv,
+                                             CX_MEMCPY_HOST_TO_DEVICE, be_.device().stream()),
+                     "kv prefix V H2D");
+      corex::checkCx(detail::cudaMemcpyAsync(
+                         static_cast<uint8_t*>(dp.ks.ptr()) + off_s,
+                         reinterpret_cast<const uint8_t*>(spec_.kv->k_scale(l)) + off_s,
+                         row_s, CX_MEMCPY_HOST_TO_DEVICE, be_.device().stream()),
+                     "kv prefix Ks H2D");
+      corex::checkCx(detail::cudaMemcpyAsync(
+                         static_cast<uint8_t*>(dp.vs.ptr()) + off_s,
+                         reinterpret_cast<const uint8_t*>(spec_.kv->v_scale(l)) + off_s,
+                         row_s, CX_MEMCPY_HOST_TO_DEVICE, be_.device().stream()),
+                     "kv prefix Vs H2D");
+    }
+    slot_resident_[s] = 1;
+  }
+}
+
+VerifyResult CorexQwen35Runner::run(const ForwardRequest& req, int keep,
+                                    bool want_hidden) {
+  const int total = static_cast<int>(req.tokens.size());
+  keep = std::max(1, std::min(keep, total));
+  const int row = req.row;
+  const int H = spec_.hidden;
+  const int V = spec_.vocab;
+  const int nh = spec_.nh;
+  const int nkv = spec_.nkv;
+  const int hd = spec_.hd;
+  const int rot = spec_.rotary_dim;
+  const int rep = nh / nkv;
+  const int start_pos = req.start_pos;
+  const int ctx_len = start_pos + total;
+  void* st = be_.device().stream();
+  CxErrBuf err;
+
+  if (start_pos > 0) {
+    ensure_kv_prefix_resident(row, req.slot_row, start_pos);
+  }
+
+  static const bool prof_on = env_flag_default("COFFIN_COREX_PROF", false);
+  static const bool prof_pf_on = env_flag_default("COFFIN_COREX_PROF_PF", false);
+  static const bool use_bf16x = env_flag_default("COFFIN_CX_BF16X", true);
+  // cx4b8 实测旧非交错 gemv_gu_silu_bf16x 退化，默认关闭；cx4b12 交错融合与
+  // delta+rms_norm_gated 融合均取得大幅正收益，默认开启。
+  static const bool use_fuse_gu = env_flag_default("COFFIN_CX_FUSE_GU", false);
+  // cx4b13 实测 INTLV_GU=0 达 76.44 tok/s 且省 1.5 GB 显存和 96 ms 启动开销，故默认关闭。
+  static const bool use_intlv_gu = env_flag_default("COFFIN_CX_INTLV_GU", false);
+  static const bool use_fuse_drg = env_flag_default("COFFIN_CX_FUSE_DRG", true);
+  static const bool use_fuse_fa = env_flag_default("COFFIN_CX_FUSE_FA", true);
+  static const bool use_fuse_cd = env_flag_default("COFFIN_CX_FUSE_CD", true);
+  static const bool use_attn_f16 = env_flag_default("COFFIN_CX_ATTN_F16", true);
+  static const bool use_fuse_gu_pf = env_flag_default("COFFIN_CX_FUSE_GU_PF", true);
+  static const bool use_wy_gdn = env_flag_default("COFFIN_CX_WY_GDN", true);
+  static const bool use_fuse_lnq = env_flag_default("COFFIN_CX_FUSE_LNQ", true);
+  static const bool use_fuse_gu_tpr = env_flag_default("COFFIN_CX_FUSE_GU_TPR", false);
+  static const bool use_fuse_gemv_rms = env_flag_default("COFFIN_CX_FUSE_GEMV_RMS", false);
+  static const bool use_w4_decode = env_flag_default("COFFIN_CX_W4_DECODE", false);
+  static const bool use_w4_fuse_rms = env_flag_default("COFFIN_CX_W4_FUSE_RMS", false);
+  static const bool use_w4_gu_tpr128 = env_flag_default("COFFIN_CX_W4_GU_TPR128", true);
+  const bool do_prof = (prof_on && (total == 1)) || (prof_pf_on && (total > 8));
+  // Accumulate per-op GPU ms over decode steps when COFFIN_COREX_PROF=1.
+  enum ProfIdx {
+    P_EMBED = 0, P_INLN, P_QKVZBA, P_CONV, P_DPRO, P_DELTA, P_LNGATE, P_LOUT,
+    P_QKV, P_SPLITQG, P_QKNORM, P_ROPE, P_KVQ, P_KVW, P_ATTN, P_OPROJ,
+    P_POSTLN, P_GU, P_SILU, P_DOWN, P_FINLN, P_LMHEAD, P_D2H, P_COUNT
+  };
+  static const char* const kProfNames[P_COUNT] = {
+      "embed", "in_ln", "qkvzb_a", "conv1d", "delta_pro", "delta", "rms_gated", "lin_out",
+      "qkv", "split_qg", "qk_norm", "rope", "kv_quant", "kv_write", "attn", "o_proj",
+      "post_ln", "gate_up", "silu_mul", "down", "final_ln", "lm_head", "d2h"
+  };
+  static double p_acc[P_COUNT] = {0};
+  static int p_steps = 0;
+  CXevent ev_a = nullptr, ev_b = nullptr;
+  auto p_start = [&]() {
+    if (!do_prof) return;
+    if (!ev_a) {
+      detail::cudaEventCreate(&ev_a);
+      detail::cudaEventCreate(&ev_b);
+    }
+    detail::cudaEventRecord(ev_a, be_.device().stream());
+  };
+  auto p_end = [&](int idx) {
+    if (!do_prof) return;
+    detail::cudaEventRecord(ev_b, be_.device().stream());
+    detail::cudaEventSynchronize(ev_b);
+    float ms = 0.0f;
+    detail::cudaEventElapsedTime(&ms, ev_a, ev_b);
+    p_acc[idx] += ms;
+  };
+
+  // Stage token IDs and slot mapping in pinned host memory -> single async H2D.
+  int32_t* tpin = static_cast<int32_t*>(tok_pin_.ptr());
+  for (int i = 0; i < total; ++i) tpin[i] = req.tokens[i];
+  auto& tok_d = tok_dev_.ensure(static_cast<size_t>(total) * sizeof(int32_t));
+  tok_d.copy_host_to_device_async(tpin, static_cast<size_t>(total) * sizeof(int32_t),
+                                  be_.device().stream());
+
+  int64_t* spin = static_cast<int64_t*>(slots_pin_.ptr());
+  for (int p = 0; p < ctx_len; ++p) spin[p] = req.slot_row[p];
+  auto& slots_d = slots_dev_.ensure(static_cast<size_t>(ctx_len) * sizeof(int64_t));
+  slots_d.copy_host_to_device_async(spin, static_cast<size_t>(ctx_len) * sizeof(int64_t),
+                                    be_.device().stream());
+  const int64_t* cur_slots = static_cast<const int64_t*>(slots_d.ptr()) + start_pos;
+
+  // Allocate/reuse device activations [total, H].
+  const size_t x_bytes = static_cast<size_t>(total) * H * sizeof(float);
+  void* xd = x_.ptr(x_bytes);
+  void* nxd = norm_x_.ptr(x_bytes);
+  void* hd_buf = h_.ptr(x_bytes);
+  void* mid = mlp_in_.ptr(x_bytes);
+  void* mod = mlp_out_.ptr(x_bytes);
+
+  // 1. Token embedding lookup on device (zero H2D of hidden vectors).
+  p_start();
+  if (embed_w_->quantized) {
+    err.check(coffin_embed_lookup_i8(embed_w_->w.ptr(), embed_w_->s.ptr(), tok_d.ptr(),
+                                     xd, total, H, V, st, err.buf, CX_ERR_LEN),
+              "embed_lookup_i8");
+  } else {
+    err.check(coffin_embed_lookup_f32(embed_w_->w.ptr(), tok_d.ptr(), xd, total, H, V,
+                                      st, err.buf, CX_ERR_LEN),
+              "embed_lookup_f32");
+  }
+  p_end(P_EMBED);
+
+  // 2. Transformer layers: single stream, ZERO host syncs across all 32 layers.
+  const int n_layers = static_cast<int>(layers_.size());
+  bool have_fused_in_ln = false;
+  for (int li = 0; li < n_layers; ++li) {
+    const Qwen35DeviceLayer& sl = spec_.layers[li];
+    const DevLayer& dl = layers_[li];
+
+    // Layer 0 runs rms_norm; layers 1..L-1 fuse previous MLP residual add + in_ln!
+    // Decode path writes bf16 directly (and skips in_ln entirely when previous down fused it!).
+    // Prefill path fuses in_ln + quant_act_i8 directly when downstream proj is W8A8!
+    void* nxd_bf16 = bf16_act_.ptr(static_cast<size_t>(H) * sizeof(uint16_t));
+    const CachedWeight* in_proj_w = dl.is_linear ? dl.qkvzb_a : dl.qkv;
+    const bool in_lnq_ok =
+        (total > 8 && use_fuse_lnq && in_proj_w->quantized &&
+         be_.cublas().available() && (H % 128) == 0 &&
+         static_cast<size_t>(H + 32) * sizeof(float) <= 48 * 1024);
+    void* pf_q = nullptr;
+    void* pf_s = nullptr;
+    const bool in_w4_ok = (total == 1 && use_w4_decode && in_proj_w->w4.ptr() != nullptr);
+    if (total == 1 && use_bf16x && have_fused_in_ln) {
+      have_fused_in_ln = false;
+    } else {
+      p_start();
+      if (in_w4_ok) {
+        if (li == 0) {
+          err.check(coffin_rms_norm_to_f16(xd, dl.in_ln->ptr(), nxd_bf16, 1, H, H,
+                                           spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                    "rms_norm_to_f16(in_ln)");
+        } else {
+          err.check(coffin_add_rms_norm_to_f16(mod, xd, dl.in_ln->ptr(), nxd_bf16, 1, H,
+                                               H, spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                    "add_rms_norm_to_f16(in_ln)");
+        }
+      } else if (total == 1 && use_bf16x) {
+        if (li == 0) {
+          err.check(coffin_rms_norm_to_bf16(xd, dl.in_ln->ptr(), nxd_bf16, 1, H, H,
+                                            spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                    "rms_norm_to_bf16(in_ln)");
+        } else {
+          err.check(coffin_add_rms_norm_to_bf16(mod, xd, dl.in_ln->ptr(), nxd_bf16, 1, H,
+                                                H, spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                    "add_rms_norm_to_bf16(in_ln)");
+        }
+      } else if (in_lnq_ok) {
+        pf_q = pf_act_q_.ptr(static_cast<size_t>(total) * H);
+        pf_s = pf_act_s_.ptr(static_cast<size_t>(total) * sizeof(float));
+        if (li == 0) {
+          err.check(coffin_rms_norm_quant_i8(xd, dl.in_ln->ptr(), pf_q, pf_s,
+                                             total, H, H, spec_.rms_eps, st,
+                                             err.buf, CX_ERR_LEN),
+                    "rms_norm_quant_i8(in_ln)");
+        } else {
+          err.check(coffin_add_rms_norm_quant_i8(mod, xd, dl.in_ln->ptr(), pf_q, pf_s,
+                                                 total, H, H, spec_.rms_eps, st,
+                                                 err.buf, CX_ERR_LEN),
+                    "add_rms_norm_quant_i8(in_ln)");
+        }
+      } else {
+        if (li == 0) {
+          err.check(coffin_rms_norm(xd, dl.in_ln->ptr(), nxd, total, H, H, spec_.rms_eps,
+                                    CX_KF32, st, err.buf, CX_ERR_LEN),
+                    "rms_norm(in_ln)");
+        } else {
+          err.check(coffin_add_rms_norm(mod, xd, dl.in_ln->ptr(), nxd, total, H, H,
+                                        spec_.rms_eps, CX_KF32, st, err.buf, CX_ERR_LEN),
+                    "add_rms_norm(in_ln)");
+        }
+      }
+      p_end(P_INLN);
+    }
+    bool have_fused_post_ln = false;
+    void* mid_bf16 = bf16_next_.ptr(static_cast<size_t>(H) * sizeof(uint16_t));
+
+    if (dl.is_linear) {
+      const int kdim = sl.kdim;
+      const int vdim = sl.vdim;
+      const int conv_dim = sl.conv_dim;
+      const int num_v = sl.num_v;
+      const int dk = sl.dk;
+      const int dv = sl.dv;
+      const int lrep = sl.num_v / sl.num_k;
+      const int fused_dim = conv_dim + vdim + 2 * num_v;
+      const size_t st_idx = static_cast<size_t>(row) * spec_.n_linear + sl.state_idx;
+
+      void* fused_d = fused_.ptr(static_cast<size_t>(total) * fused_dim * sizeof(float));
+      p_start();
+      if (in_w4_ok) {
+        err.check(coffin_gemv_i4_g128_h2(dl.qkvzb_a->w4.ptr(), dl.qkvzb_a->w4_gs.ptr(),
+                                         nxd_bf16, dl.qkvzb_a->n, dl.qkvzb_a->k,
+                                         fused_d, st, err.buf, CX_ERR_LEN),
+                  "gemv_i4(qkvzb_a)");
+      } else if (total == 1 && use_bf16x && dl.qkvzb_a->quantized) {
+        err.check(coffin_gemv_nk_i8_bf16x(dl.qkvzb_a->w.ptr(), nxd_bf16,
+                                          dl.qkvzb_a->s.ptr(), dl.qkvzb_a->n,
+                                          dl.qkvzb_a->k, fused_d, st,
+                                          err.buf, CX_ERR_LEN),
+                  "gemv_bf16x(qkvzb_a)");
+      } else if (in_lnq_ok && be_.linear_dev_prequant(*dl.qkvzb_a, pf_q, pf_s,
+                                                      total, fused_d, err)) {
+        // Done via fused in_ln+quant_i8!
+      } else {
+        be_.linear_dev(*dl.qkvzb_a, nxd, total, fused_d, err);
+      }
+      p_end(P_QKVZBA);
+
+      void* conv_out_d = conv_out_.ptr(static_cast<size_t>(total) * conv_dim * sizeof(float));
+      void* q_p = q_pro_.ptr(static_cast<size_t>(total) * num_v * dk * sizeof(float));
+      void* k_p = k_pro_.ptr(static_cast<size_t>(total) * num_v * dk * sizeof(float));
+      void* v_p = v_pro_.ptr(static_cast<size_t>(total) * num_v * dv * sizeof(float));
+      void* bt_p = beta_d_.ptr(static_cast<size_t>(total) * num_v * sizeof(float));
+      void* g_p = g_d_.ptr(static_cast<size_t>(total) * num_v * sizeof(float));
+      void* d_out = delta_out_.ptr(static_cast<size_t>(total) * vdim * sizeof(float));
+      void* gt_d = gated_.ptr(static_cast<size_t>(total) * vdim * sizeof(float));
+
+      if (total == 1) {
+        const float* qkv_p = static_cast<const float*>(fused_d);
+        const float* z_p = qkv_p + conv_dim;
+        const float* b_p = z_p + vdim;
+        const float* a_p = b_p + num_v;
+        // Fused 4-tap conv1d_silu + delta_prologue (2 launches -> 1 launch).
+        // 使用 conv_next_ 双缓冲并交换指针，消除同组 kh 的跨块读写竞态且零拷贝。
+        if (use_fuse_cd) {
+          p_start();
+          err.check(coffin_conv_delta_prologue_decode(
+                        dl.conv_w->ptr(), qkv_p, b_p, a_p, dl.neg_expA->ptr(),
+                        dl.dt_bias->ptr(), conv_states_[st_idx].ptr(),
+                        conv_next_.ptr(),
+                        q_p, k_p, v_p, bt_p, g_p, sl.qscale, lrep, num_v, dk, dv,
+                        kdim, conv_dim, st, err.buf, CX_ERR_LEN),
+                    "conv_delta_prologue_decode");
+          std::swap(conv_states_[st_idx], conv_next_);
+          p_end(P_DPRO);
+        } else {
+          p_start();
+          err.check(coffin_conv1d_silu(dl.conv_w->ptr(), qkv_p,
+                                       conv_states_[st_idx].ptr(), conv_out_d,
+                                       conv_dim, st, err.buf, CX_ERR_LEN),
+                    "conv1d_silu");
+          p_end(P_CONV);
+          p_start();
+          err.check(coffin_delta_prologue_seq(conv_out_d, b_p, a_p,
+                                              dl.neg_expA->ptr(), dl.dt_bias->ptr(),
+                                              q_p, k_p, v_p, bt_p, g_p, sl.qscale,
+                                              1, lrep, num_v, dk, dv, kdim, conv_dim,
+                                              st, err.buf, CX_ERR_LEN),
+                    "delta_prologue_seq(1)");
+          p_end(P_DPRO);
+        }
+        if (use_fuse_drg && use_bf16x && dl.lin_out_proj->quantized &&
+            dk == 128 && dv == 128) {
+          if (use_w4_decode && dl.lin_out_proj->w4.ptr() != nullptr) {
+            void* gt_f16 = bf16_act_.ptr(static_cast<size_t>(vdim) * sizeof(uint16_t));
+            p_start();
+            err.check(coffin_delta_rms_gated_f16(q_p, k_p, v_p, bt_p, g_p,
+                                                 rec_states_[st_idx].ptr(),
+                                                 dl.lin_norm->ptr(), z_p, gt_f16,
+                                                 num_v, dk, dv, spec_.rms_eps, st,
+                                                 err.buf, CX_ERR_LEN),
+                      "delta_rms_gated_f16");
+            p_end(P_DELTA);
+            p_start();
+            const bool fus_lo = (use_w4_fuse_rms && dl.lin_out_proj->n == H &&
+                                 dl.gate_up->w4.ptr() != nullptr &&
+                                 dl.down->w4.ptr() != nullptr);
+            if (fus_lo) {
+              err.check(coffin_gemv_i4_g128_h2_add_rms_f16(
+                            dl.lin_out_proj->w4.ptr(), dl.lin_out_proj->w4_gs.ptr(),
+                            gt_f16, dl.lin_out_proj->n, dl.lin_out_proj->k,
+                            hd_buf, xd, dl.post_ln->ptr(), mid_bf16,
+                            cta_ctr_.ptr(), spec_.rms_eps, st,
+                            err.buf, CX_ERR_LEN),
+                        "gemv_i4_add_rms_f16(lin_out)");
+              have_fused_post_ln = true;
+            } else {
+              err.check(coffin_gemv_i4_g128_h2(dl.lin_out_proj->w4.ptr(),
+                                               dl.lin_out_proj->w4_gs.ptr(),
+                                               gt_f16, dl.lin_out_proj->n,
+                                               dl.lin_out_proj->k, hd_buf, st,
+                                               err.buf, CX_ERR_LEN),
+                        "gemv_i4(lin_out)");
+            }
+            p_end(P_LOUT);
+          } else {
+            void* gt_bf16 = bf16_act_.ptr(static_cast<size_t>(vdim) * sizeof(uint16_t));
+            p_start();
+            err.check(coffin_delta_rms_gated_bf16(q_p, k_p, v_p, bt_p, g_p,
+                                                  rec_states_[st_idx].ptr(),
+                                                  dl.lin_norm->ptr(), z_p, gt_bf16,
+                                                  num_v, dk, dv, spec_.rms_eps, st,
+                                                  err.buf, CX_ERR_LEN),
+                      "delta_rms_gated_bf16");
+            p_end(P_DELTA);
+            p_start();
+            if (use_fuse_gemv_rms && dl.lin_out_proj->n == H &&
+                (dl.lin_out_proj->k & 3) == 0 && (H & 3) == 0) {
+              err.check(coffin_gemv_nk_i8_bf16x_add_rms(
+                            dl.lin_out_proj->w.ptr(), gt_bf16,
+                            dl.lin_out_proj->s.ptr(), dl.lin_out_proj->n,
+                            dl.lin_out_proj->k, hd_buf, xd, dl.post_ln->ptr(),
+                            mid_bf16, cta_ctr_.ptr(), spec_.rms_eps, st,
+                            err.buf, CX_ERR_LEN),
+                        "gemv_bf16x_add_rms(lin_out)");
+              have_fused_post_ln = true;
+            } else {
+              err.check(coffin_gemv_nk_i8_bf16x(dl.lin_out_proj->w.ptr(), gt_bf16,
+                                                dl.lin_out_proj->s.ptr(), dl.lin_out_proj->n,
+                                                dl.lin_out_proj->k, hd_buf, st,
+                                                err.buf, CX_ERR_LEN),
+                        "gemv_bf16x(lin_out)");
+            }
+            p_end(P_LOUT);
+          }
+        } else {
+          p_start();
+          err.check(coffin_delta(q_p, k_p, v_p, bt_p, g_p, rec_states_[st_idx].ptr(),
+                                 d_out, nullptr, 0, 0, 1, num_v, dk, dv, st,
+                                 err.buf, CX_ERR_LEN),
+                    "delta");
+          p_end(P_DELTA);
+          if (use_bf16x && dl.lin_out_proj->quantized) {
+            void* gt_bf16 = bf16_act_.ptr(static_cast<size_t>(vdim) * sizeof(uint16_t));
+            p_start();
+            err.check(coffin_rms_norm_gated_to_bf16(d_out, dl.lin_norm->ptr(), z_p, gt_bf16,
+                                                    num_v, dv, spec_.rms_eps, st,
+                                                    err.buf, CX_ERR_LEN),
+                      "rms_norm_gated_to_bf16");
+            p_end(P_LNGATE);
+            p_start();
+            err.check(coffin_gemv_nk_i8_bf16x(dl.lin_out_proj->w.ptr(), gt_bf16,
+                                              dl.lin_out_proj->s.ptr(), dl.lin_out_proj->n,
+                                              dl.lin_out_proj->k, hd_buf, st,
+                                              err.buf, CX_ERR_LEN),
+                      "gemv_bf16x(lin_out)");
+            p_end(P_LOUT);
+          } else {
+            p_start();
+            err.check(coffin_rms_norm_gated(d_out, dl.lin_norm->ptr(), z_p, gt_d,
+                                            num_v, dv, spec_.rms_eps, CX_KF32, st,
+                                            err.buf, CX_ERR_LEN),
+                      "rms_norm_gated");
+            p_end(P_LNGATE);
+            p_start();
+            be_.linear_dev(*dl.lin_out_proj, gt_d, 1, hd_buf, err);
+            p_end(P_LOUT);
+          }
+        }
+      } else {
+        // 直接从 fused_d 按跨步 fused_dim 读取 qkv/z/b/a，跳过 split_qkvzba_f32（省 4.8 GB/2K prefill）。
+        const float* z_strided = static_cast<const float*>(fused_d) + conv_dim;
+        const float* b_strided = z_strided + vdim;
+        const float* a_strided = b_strided + num_v;
+        p_start();
+        err.check(coffin_conv1d_silu_seq(dl.conv_w->ptr(), fused_d,
+                                         conv_states_[st_idx].ptr(), conv_out_d, total,
+                                         conv_dim, fused_dim, st, err.buf, CX_ERR_LEN),
+                  "conv1d_silu_seq");
+        p_end(P_CONV);
+        const bool do_wy = (use_wy_gdn && total >= 256 && dk == 128 && dv == 128 &&
+                            be_.cublas().has_strided_batched());
+        if (do_wy) {
+          constexpr int WY_C = 128;
+          constexpr int WY_D = 128;
+          const int NC = (total + WY_C - 1) / WY_C;
+          const int B = num_v * NC;
+          const size_t szD = static_cast<size_t>(B) * WY_C * WY_D * 2;
+          const size_t szC = static_cast<size_t>(B) * WY_C * WY_C * 2;
+          void* wy_qh = wy_qh_.ptr(szD);
+          void* wy_kh = wy_kh_.ptr(szD);
+          void* wy_vb = wy_vb_.ptr(szD);
+          void* wy_qgh = wy_qgh_.ptr(szD);
+          void* wy_wh = wy_wh_.ptr(szD);
+          void* wy_uh = wy_uh_.ptr(szD);
+          void* wy_oh = wy_oh_.ptr(szD);
+          void* wy_us = wy_us_.ptr(static_cast<size_t>(num_v) * WY_C * WY_D * 2);
+          void* wy_a = wy_kk_a_.ptr(szC);
+          void* wy_qk = wy_qk_.ptr(szC);
+          void* wy_aw = wy_aw_.ptr(szC);
+          void* wy_t64 = wy_t32_.ptr(static_cast<size_t>(B) * 64 * 64 * 2);
+          void* wy_sh = wy_sh_.ptr(static_cast<size_t>(num_v) * WY_D * WY_D * 2);
+          void* wy_sall = wy_sall_.ptr(static_cast<size_t>(B) * WY_D * WY_D * 2);
+          void* wy_g = wy_g_.ptr(static_cast<size_t>(B) * WY_C * sizeof(float));
+          void* wy_gl = wy_gl_.ptr(static_cast<size_t>(B) * sizeof(float));
+          void* wy_egl = wy_egl_.ptr(static_cast<size_t>(B) * WY_C * sizeof(float));
+          void* wy_bt = wy_beta_.ptr(static_cast<size_t>(B) * WY_C * sizeof(float));
+          void* wy_bg = wy_beg_.ptr(static_cast<size_t>(B) * WY_C * sizeof(float));
+          p_start();
+          err.check(coffin_gdn_wy_load_st_f16(rec_states_[st_idx].ptr(), wy_sh,
+                                              num_v * WY_D * WY_D, st, err.buf, CX_ERR_LEN),
+                    "gdn_wy_load_st_f16");
+          err.check(coffin_gdn_wy_prologue_pack_f16(
+                        conv_out_d, b_strided, a_strided,
+                        dl.neg_expA->ptr(), dl.dt_bias->ptr(),
+                        wy_qh, wy_kh, wy_vb, wy_qgh,
+                        wy_g, wy_gl, wy_egl, wy_bt, wy_bg,
+                        sl.qscale, total, lrep, num_v, kdim, conv_dim,
+                        fused_dim, NC, st, err.buf, CX_ERR_LEN),
+                    "gdn_wy_prologue_pack_f16");
+          if (be_.cublas().gemm_sb_ex_f16(
+                  CX_CUBLAS_OP_T, CX_CUBLAS_OP_N, WY_C, WY_C, WY_D, 1.f,
+                  wy_kh, WY_D, WY_C * WY_D,
+                  wy_kh, WY_D, WY_C * WY_D,
+                  0.f, wy_a, WY_C, WY_C * WY_C, B, be_.device().stream()) != 0 ||
+              be_.cublas().gemm_sb_ex_f16(
+                  CX_CUBLAS_OP_T, CX_CUBLAS_OP_N, WY_C, WY_C, WY_D, 1.f,
+                  wy_kh, WY_D, WY_C * WY_D,
+                  wy_qh, WY_D, WY_C * WY_D,
+                  0.f, wy_qk, WY_C, WY_C * WY_C, B, be_.device().stream()) != 0) {
+            throw corex::CxError("CoreX gdn_wy cublas KK/QK failed");
+          }
+          err.check(coffin_gdn_wy_mask_inv16_f16(wy_a, wy_qk, wy_bt, wy_g,
+                                                 total, num_v, NC, st, err.buf, CX_ERR_LEN),
+                    "gdn_wy_mask_inv16_f16");
+          err.check(coffin_gdn_wy_merge16_f16(wy_a, num_v, NC, st, err.buf, CX_ERR_LEN),
+                    "gdn_wy_merge16_f16");
+          const uint16_t* ah_p = static_cast<const uint16_t*>(wy_a);
+          uint16_t* ah_mut = static_cast<uint16_t*>(wy_a);
+          // Merge 4x 32x32 -> 2x 64x64 (two 64x64 diagonal blocks in 128x128).
+          for (int q = 0; q < 2; ++q) {
+            const size_t o = static_cast<size_t>(q * 64) * WY_C + static_cast<size_t>(q * 64);
+            if (be_.cublas().gemm_sb_ex_f16(
+                    CX_CUBLAS_OP_N, CX_CUBLAS_OP_N, 32, 32, 32, -1.f,
+                    ah_p + o + 32 * WY_C, WY_C, WY_C * WY_C,
+                    ah_p + o + 32 * WY_C + 32, WY_C, WY_C * WY_C,
+                    0.f, wy_t64, 32, 32 * 32, B, be_.device().stream()) != 0 ||
+                be_.cublas().gemm_sb_ex_f16(
+                    CX_CUBLAS_OP_N, CX_CUBLAS_OP_N, 32, 32, 32, 1.f,
+                    ah_p + o, WY_C, WY_C * WY_C,
+                    wy_t64, 32, 32 * 32,
+                    0.f, ah_mut + o + 32 * WY_C, WY_C, WY_C * WY_C, B, be_.device().stream()) != 0) {
+              throw corex::CxError("CoreX gdn_wy cublas merge32 failed");
+            }
+          }
+          // Merge 2x 64x64 -> 1x 128x128.
+          if (be_.cublas().gemm_sb_ex_f16(
+                  CX_CUBLAS_OP_N, CX_CUBLAS_OP_N, 64, 64, 64, -1.f,
+                  ah_p + 64 * WY_C, WY_C, WY_C * WY_C,
+                  ah_p + 64 * WY_C + 64, WY_C, WY_C * WY_C,
+                  0.f, wy_t64, 64, 64 * 64, B, be_.device().stream()) != 0 ||
+              be_.cublas().gemm_sb_ex_f16(
+                  CX_CUBLAS_OP_N, CX_CUBLAS_OP_N, 64, 64, 64, 1.f,
+                  ah_p, WY_C, WY_C * WY_C,
+                  wy_t64, 64, 64 * 64,
+                  0.f, ah_mut + 64 * WY_C, WY_C, WY_C * WY_C, B, be_.device().stream()) != 0) {
+            throw corex::CxError("CoreX gdn_wy cublas merge64 failed");
+          }
+          err.check(coffin_gdn_wy_scale_a_cols_f16(wy_a, wy_aw, wy_bg,
+                                                   num_v, NC, st, err.buf, CX_ERR_LEN),
+                    "gdn_wy_scale_a_cols_f16");
+          if (be_.cublas().gemm_sb_ex_f16(
+                  CX_CUBLAS_OP_N, CX_CUBLAS_OP_N, WY_D, WY_C, WY_C, 1.f,
+                  wy_kh, WY_D, WY_C * WY_D,
+                  wy_aw, WY_C, WY_C * WY_C,
+                  0.f, wy_wh, WY_D, WY_C * WY_D, B, be_.device().stream()) != 0 ||
+              be_.cublas().gemm_sb_ex_f16(
+                  CX_CUBLAS_OP_N, CX_CUBLAS_OP_N, WY_D, WY_C, WY_C, 1.f,
+                  wy_vb, WY_D, WY_C * WY_D,
+                  wy_a, WY_C, WY_C * WY_C,
+                  0.f, wy_uh, WY_D, WY_C * WY_D, B, be_.device().stream()) != 0) {
+            throw corex::CxError("CoreX gdn_wy cublas W/U failed");
+          }
+          const long long strD = static_cast<long long>(NC) * WY_C * WY_D;
+          const long long strS = static_cast<long long>(WY_D) * WY_D;
+          const uint16_t* kh_p = static_cast<const uint16_t*>(wy_kh);
+          const uint16_t* wh_p = static_cast<const uint16_t*>(wy_wh);
+          uint16_t* uh_p = static_cast<uint16_t*>(wy_uh);
+          for (int c = 0; c < NC; ++c) {
+            const size_t oD = static_cast<size_t>(c) * WY_C * WY_D;
+            if (be_.cublas().gemm_sb_ex_f16(
+                    CX_CUBLAS_OP_N, CX_CUBLAS_OP_N, WY_D, WY_C, WY_D, -1.f,
+                    wy_sh, WY_D, strS,
+                    wh_p + oD, WY_D, strD,
+                    1.f, uh_p + oD, WY_D, strD,
+                    num_v, be_.device().stream()) != 0) {
+              throw corex::CxError("CoreX gdn_wy cublas scan U-=SW failed");
+            }
+            err.check(coffin_gdn_wy_scan_prep_f16(wy_uh, wy_us, wy_sh, wy_sall,
+                                                  wy_gl, wy_egl, c, num_v, NC,
+                                                  st, err.buf, CX_ERR_LEN),
+                      "gdn_wy_scan_prep_f16");
+            if (be_.cublas().gemm_sb_ex_f16(
+                    CX_CUBLAS_OP_N, CX_CUBLAS_OP_T, WY_D, WY_D, WY_C, 1.f,
+                    wy_us, WY_D, static_cast<long long>(WY_C) * WY_D,
+                    kh_p + oD, WY_D, strD,
+                    1.f, wy_sh, WY_D, strS,
+                    num_v, be_.device().stream()) != 0) {
+              throw corex::CxError("CoreX gdn_wy cublas scan S+=UK failed");
+            }
+          }
+          err.check(coffin_gdn_wy_store_st_f16(wy_sh, rec_states_[st_idx].ptr(),
+                                               num_v * WY_D * WY_D, st, err.buf, CX_ERR_LEN),
+                    "gdn_wy_store_st_f16");
+          if (be_.cublas().gemm_sb_ex_f16(
+                  CX_CUBLAS_OP_N, CX_CUBLAS_OP_N, WY_D, WY_C, WY_D, 1.f,
+                  wy_sall, WY_D, WY_D * WY_D,
+                  wy_qgh, WY_D, WY_C * WY_D,
+                  0.f, wy_oh, WY_D, WY_C * WY_D, B, be_.device().stream()) != 0 ||
+              be_.cublas().gemm_sb_ex_f16(
+                  CX_CUBLAS_OP_N, CX_CUBLAS_OP_N, WY_D, WY_C, WY_C, 1.f,
+                  wy_uh, WY_D, WY_C * WY_D,
+                  wy_qk, WY_C, WY_C * WY_C,
+                  1.f, wy_oh, WY_D, WY_C * WY_D, B, be_.device().stream()) != 0) {
+            throw corex::CxError("CoreX gdn_wy cublas O_inter/O_intra failed");
+          }
+          p_end(P_DELTA);
+          const bool lo_lnq_ok =
+              (use_fuse_lnq && dl.lin_out_proj->quantized &&
+               be_.cublas().available() && (vdim % 128) == 0 &&
+               static_cast<size_t>(vdim + 32) * sizeof(float) <= 48 * 1024);
+          if (lo_lnq_ok) {
+            void* lo_q = pf_act_q_.ptr(static_cast<size_t>(total) * vdim);
+            void* lo_s = pf_act_s_.ptr(static_cast<size_t>(total) * sizeof(float));
+            p_start();
+            err.check(coffin_rms_norm_gated_oh_f16_quant_i8(
+                          wy_oh, dl.lin_norm->ptr(), z_strided, lo_q, lo_s,
+                          total, num_v, NC, WY_C, WY_D, fused_dim,
+                          spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                      "rms_norm_gated_oh_f16_quant_i8");
+            p_end(P_LNGATE);
+            p_start();
+            if (!be_.linear_dev_prequant(*dl.lin_out_proj, lo_q, lo_s, total, hd_buf, err)) {
+              throw corex::CxError("CoreX lin_out_proj prequant failed");
+            }
+            p_end(P_LOUT);
+          } else {
+            p_start();
+            err.check(coffin_rms_norm_gated_oh_f16(
+                          wy_oh, dl.lin_norm->ptr(), z_strided, gt_d,
+                          total, num_v, NC, WY_C, WY_D, fused_dim,
+                          spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                      "rms_norm_gated_oh_f16");
+            p_end(P_LNGATE);
+            p_start();
+            be_.linear_dev(*dl.lin_out_proj, gt_d, total, hd_buf, err);
+            p_end(P_LOUT);
+          }
+        } else {
+          p_start();
+          err.check(coffin_delta_prologue_seq_strided(
+                        conv_out_d, b_strided, a_strided, dl.neg_expA->ptr(),
+                        dl.dt_bias->ptr(), q_p, k_p, v_p, bt_p, g_p,
+                        sl.qscale, total, lrep, num_v, dk, dv, kdim,
+                        conv_dim, fused_dim, st, err.buf, CX_ERR_LEN),
+                    "delta_prologue_seq_strided");
+          p_end(P_DPRO);
+          p_start();
+          // Single-launch fused multi-token delta (eliminates T * 24 kernel launches!).
+          err.check(coffin_delta_seq(q_p, k_p, v_p, bt_p, g_p, rec_states_[st_idx].ptr(),
+                                     d_out, total, num_v, dk, dv, st,
+                                     err.buf, CX_ERR_LEN),
+                    "delta_seq");
+          p_end(P_DELTA);
+          p_start();
+          err.check(coffin_rms_norm_gated_strided(d_out, dl.lin_norm->ptr(), z_strided,
+                                                  gt_d, total, num_v, dv, fused_dim,
+                                                  spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                    "rms_norm_gated_strided");
+          p_end(P_LNGATE);
+          p_start();
+          be_.linear_dev(*dl.lin_out_proj, gt_d, total, hd_buf, err);
+          p_end(P_LOUT);
+        }
+      }
+    } else {
+      const int qg_n = nh * 2 * hd;
+      const int kv_n = nkv * hd;
+      const int q_n = nh * hd;
+      void* fused_d = fused_.ptr(static_cast<size_t>(total) * (qg_n + 2 * kv_n) * sizeof(float));
+      p_start();
+      if (in_w4_ok) {
+        err.check(coffin_gemv_i4_g128_h2(dl.qkv->w4.ptr(), dl.qkv->w4_gs.ptr(),
+                                         nxd_bf16, dl.qkv->n, dl.qkv->k,
+                                         fused_d, st, err.buf, CX_ERR_LEN),
+                  "gemv_i4(qkv)");
+      } else if (total == 1 && use_bf16x && dl.qkv->quantized) {
+        err.check(coffin_gemv_nk_i8_bf16x(dl.qkv->w.ptr(), nxd_bf16, dl.qkv->s.ptr(),
+                                          dl.qkv->n, dl.qkv->k, fused_d, st,
+                                          err.buf, CX_ERR_LEN),
+                  "gemv_bf16x(qkv)");
+      } else if (in_lnq_ok && be_.linear_dev_prequant(*dl.qkv, pf_q, pf_s,
+                                                      total, fused_d, err)) {
+        // Done via fused in_ln+quant_i8!
+      } else {
+        be_.linear_dev(*dl.qkv, nxd, total, fused_d, err);
+      }
+      p_end(P_QKV);
+
+      void* gt_d = gate_.ptr(static_cast<size_t>(total) * q_n * sizeof(float));
+      void* qo_d = q_out_.ptr(static_cast<size_t>(total) * q_n * sizeof(float));
+      const float* cos_p = static_cast<const float*>(cos_dev_.ptr()) +
+                           static_cast<size_t>(start_pos) * rot;
+      const float* sin_p = static_cast<const float*>(sin_dev_.ptr()) +
+                           static_cast<size_t>(start_pos) * rot;
+      DevKVPool& pool = kv_pools_[sl.pool_idx];
+
+      const bool do_attn_f16_pf = (total > 1 && use_attn_f16 &&
+                                   total >= 64 && ctx_len <= 8192 &&
+                                   be_.cublas().has_strided_batched());
+      const int q_pad = (total + 7) & ~7;
+      const int k_pad = (ctx_len + 7) & ~7;
+      void* qh_pf = nullptr;
+      void* kh_pf = nullptr;
+      void* vh_pf = nullptr;
+      if (do_attn_f16_pf) {
+        qh_pf = attn_qh_.ptr(static_cast<size_t>(nh) * q_pad * hd * 2);
+        kh_pf = attn_kh_.ptr(static_cast<size_t>(nkv) * q_pad * hd * 2);
+        vh_pf = attn_vh_.ptr(static_cast<size_t>(nkv) * q_pad * hd * 2);
+      }
+
+      if (total == 1 && use_fuse_fa) {
+        // Fused 7-in-1 prep: split_qg + qk_norm + rope + kv_quant(k/v) + kv_write_paged!
+        p_start();
+        err.check(coffin_full_attn_prep_decode(
+                      fused_d, dl.q_norm->ptr(), dl.k_norm->ptr(), cos_p, sin_p,
+                      qo_d, gt_d, pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(),
+                      pool.vs.ptr(), req.slot_row[start_pos], nh, nkv, hd, rot,
+                      spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                  "full_attn_prep_decode");
+        p_end(P_QKNORM);
+      } else if (do_attn_f16_pf && use_fuse_fa) {
+        // Fused 7-in-1 prefill prep with 8-alignment padding (skips fp32 intermediates).
+        p_start();
+        err.check(coffin_full_attn_prep_prefill_f16_pad(
+                      fused_d, dl.q_norm->ptr(), dl.k_norm->ptr(), cos_p, sin_p,
+                      gt_d, qh_pf, kh_pf, vh_pf,
+                      pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(), pool.vs.ptr(),
+                      cur_slots, total, q_pad, nh, nkv, hd, rot, spec_.rms_eps, st,
+                      err.buf, CX_ERR_LEN),
+                  "full_attn_prep_prefill_f16_pad");
+        p_end(P_QKNORM);
+      } else {
+        void* qr_d = q_raw_.ptr(static_cast<size_t>(total) * q_n * sizeof(float));
+        void* kr_d = k_pro_.ptr(static_cast<size_t>(total) * kv_n * sizeof(float));
+        void* vr_d = v_pro_.ptr(static_cast<size_t>(total) * kv_n * sizeof(float));
+        p_start();
+        err.check(coffin_split_qg_f32(fused_d, qr_d, gt_d, kr_d, vr_d, total, nh, nkv, hd,
+                                      st, err.buf, CX_ERR_LEN),
+                  "split_qg_f32");
+        p_end(P_SPLITQG);
+        void* qn_d = qn_.ptr(static_cast<size_t>(total) * q_n * sizeof(float));
+        void* kn_d = kn_.ptr(static_cast<size_t>(total) * kv_n * sizeof(float));
+        p_start();
+        err.check(coffin_rms_norm(qr_d, dl.q_norm->ptr(), qn_d, total * nh, hd, hd,
+                                  spec_.rms_eps, CX_KF32, st, err.buf, CX_ERR_LEN),
+                  "rms_norm(q)");
+        err.check(coffin_rms_norm(kr_d, dl.k_norm->ptr(), kn_d, total * nkv, hd, hd,
+                                  spec_.rms_eps, CX_KF32, st, err.buf, CX_ERR_LEN),
+                  "rms_norm(k)");
+        p_end(P_QKNORM);
+        void* ko_d = k_out_.ptr(static_cast<size_t>(total) * kv_n * sizeof(float));
+        p_start();
+        err.check(coffin_rope_apply(qn_d, kn_d, cos_p, sin_p, qo_d, ko_d, total, nh, nkv,
+                                    hd, rot, st, err.buf, CX_ERR_LEN),
+                  "rope_apply");
+        p_end(P_ROPE);
+        void* ki8 = k_i8_.ptr(static_cast<size_t>(total) * kv_n);
+        void* vi8 = v_i8_.ptr(static_cast<size_t>(total) * kv_n);
+        void* ks = k_s_.ptr(static_cast<size_t>(total) * nkv * sizeof(float));
+        void* vs = v_s_.ptr(static_cast<size_t>(total) * nkv * sizeof(float));
+        p_start();
+        err.check(coffin_kv_quant(ko_d, ki8, ks, total * nkv, hd, hd, CX_KF32, st,
+                                  err.buf, CX_ERR_LEN),
+                  "kv_quant(k)");
+        err.check(coffin_kv_quant(vr_d, vi8, vs, total * nkv, hd, hd, CX_KF32, st,
+                                  err.buf, CX_ERR_LEN),
+                  "kv_quant(v)");
+        p_end(P_KVQ);
+        p_start();
+        err.check(coffin_kv_write_paged(pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(),
+                                        pool.vs.ptr(), ki8, ks, vi8, vs, cur_slots,
+                                        total, nkv, hd, st, err.buf, CX_ERR_LEN),
+                  "kv_write_paged");
+        p_end(P_KVW);
+      }
+
+      void* ao_d = attn_out_.ptr(static_cast<size_t>(total) * q_n * sizeof(float));
+      bool ao_is_bf16 = false;
+      void* ao_bf16 = bf16_act_.ptr(static_cast<size_t>(q_n) * sizeof(uint16_t));
+      p_start();
+      if (total == 1) {
+        if (ctx_len <= 256) {
+          if (use_bf16x && dl.o_proj->quantized) {
+            err.check(coffin_attn_decode_short_bf16(qo_d, gt_d, pool.k.ptr(), pool.v.ptr(),
+                                                    pool.ks.ptr(), pool.vs.ptr(), slots_d.ptr(),
+                                                    ao_bf16, ctx_len, nh, nkv, hd, rep,
+                                                    spec_.attn_scale, st, err.buf, CX_ERR_LEN),
+                      "attn_decode_short_bf16");
+            ao_is_bf16 = true;
+          } else {
+            err.check(coffin_attn_decode_short(qo_d, gt_d, pool.k.ptr(), pool.v.ptr(),
+                                               pool.ks.ptr(), pool.vs.ptr(), slots_d.ptr(),
+                                               ao_d, ctx_len, nh, nkv, hd, rep,
+                                               spec_.attn_scale, st, err.buf, CX_ERR_LEN),
+                      "attn_decode_short");
+          }
+        } else {
+          if (rep == 4 && hd <= 256) {
+            const int split = std::min(32, std::max(8, (ctx_len + 63) / 64));
+            void* pa = part_acc_.ptr(static_cast<size_t>(nh) * split * hd * sizeof(float));
+            void* pm = part_ml_.ptr(static_cast<size_t>(nh) * split * 2 * sizeof(float));
+            err.check(coffin_attn_decode_gqa4_split(qo_d, pool.k.ptr(), pool.v.ptr(),
+                                                    pool.ks.ptr(), pool.vs.ptr(), slots_d.ptr(),
+                                                    pa, pm, ctx_len, nh, nkv, hd, split,
+                                                    spec_.attn_scale, st, err.buf, CX_ERR_LEN),
+                      "attn_decode_gqa4_split");
+            err.check(coffin_attn_combine(pa, pm, gt_d, ao_d, nh, hd, split, st,
+                                          err.buf, CX_ERR_LEN),
+                      "attn_combine");
+          } else {
+            const int split = pick_attn_split(ctx_len, nh, be_.device().sm_count());
+            void* pa = part_acc_.ptr(static_cast<size_t>(nh) * split * hd * sizeof(float));
+            void* pm = part_ml_.ptr(static_cast<size_t>(nh) * split * 2 * sizeof(float));
+            err.check(coffin_attn_slice_split(qo_d, pool.k.ptr(), pool.v.ptr(),
+                                              pool.ks.ptr(), pool.vs.ptr(), slots_d.ptr(),
+                                              pa, pm, ctx_len, nh, nkv, hd, rep, split,
+                                              spec_.attn_scale, st, err.buf, CX_ERR_LEN),
+                      "attn_slice_split");
+            err.check(coffin_attn_combine(pa, pm, gt_d, ao_d, nh, hd, split, st,
+                                          err.buf, CX_ERR_LEN),
+                      "attn_combine");
+          }
+        }
+      } else if (start_pos == 0) {
+        if (use_attn_f16 && total >= 64 && total <= 8192 &&
+            be_.cublas().has_strided_batched()) {
+          // BI-V100 cx4b34 实测: T 对齐到 8 的倍数避开 libcublas FP16 2.4-4.1x 奇数回退!
+          void* qh = qh_pf;
+          void* kh_buf = kh_pf;
+          void* vh_buf = vh_pf;
+          void* sc_buf = attn_sc_.ptr(static_cast<size_t>(rep) * q_pad * q_pad * 2);
+          void* oh = attn_oh_.ptr(static_cast<size_t>(nh) * q_pad * hd * 2);
+          if (!use_fuse_fa) {
+            err.check(coffin_attn_prefill_pack_f16(
+                          qo_d, pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(),
+                          pool.vs.ptr(), cur_slots, qh, kh_buf, vh_buf,
+                          total, nh, nkv, hd, st, err.buf, CX_ERR_LEN),
+                      "attn_prefill_pack_f16");
+          }
+          const int m_dim = use_fuse_fa ? q_pad : total;
+          const size_t kv_stride_h = static_cast<size_t>(m_dim) * hd * 2;
+          const size_t q_stride_kh = static_cast<size_t>(rep) * m_dim * hd * 2;
+          for (int kh = 0; kh < nkv; ++kh) {
+            const void* kp = static_cast<const uint8_t*>(kh_buf) + kh * kv_stride_h;
+            const void* vp = static_cast<const uint8_t*>(vh_buf) + kh * kv_stride_h;
+            const void* qp = static_cast<const uint8_t*>(qh) + kh * q_stride_kh;
+            void* op = static_cast<uint8_t*>(oh) + kh * q_stride_kh;
+            if (be_.cublas().gemm_sb_ex_f16(
+                    CX_CUBLAS_OP_T, CX_CUBLAS_OP_N,
+                    m_dim, m_dim, hd, spec_.attn_scale,
+                    kp, hd, 0,
+                    qp, hd, static_cast<long long>(m_dim) * hd,
+                    0.f, sc_buf, m_dim, static_cast<long long>(m_dim) * m_dim,
+                    rep, be_.device().stream()) != 0) {
+              throw corex::CxError("CoreX attn_prefill cublas QK^T failed");
+            }
+            if (use_fuse_fa) {
+              err.check(coffin_softmax_causal_f16_rect_pad(sc_buf, rep, total, m_dim, total,
+                                                           m_dim, 0, st, err.buf, CX_ERR_LEN),
+                        "softmax_causal_f16_rect_pad");
+            } else {
+              err.check(coffin_softmax_causal_f16(sc_buf, rep, total, 0, st,
+                                                  err.buf, CX_ERR_LEN),
+                        "softmax_causal_f16");
+            }
+            if (be_.cublas().gemm_sb_ex_f16(
+                    CX_CUBLAS_OP_N, CX_CUBLAS_OP_N,
+                    hd, m_dim, m_dim, 1.f,
+                    vp, hd, 0,
+                    sc_buf, m_dim, static_cast<long long>(m_dim) * m_dim,
+                    0.f, op, hd, static_cast<long long>(m_dim) * hd,
+                    rep, be_.device().stream()) != 0) {
+              throw corex::CxError("CoreX attn_prefill cublas PV failed");
+            }
+          }
+          if (use_fuse_fa) {
+            err.check(coffin_attn_prefill_unpack_gate_f16_pad(oh, gt_d, ao_d, total, m_dim,
+                                                              nh, hd, st, err.buf, CX_ERR_LEN),
+                      "attn_prefill_unpack_gate_f16_pad");
+          } else {
+            err.check(coffin_attn_prefill_unpack_gate_f16(oh, gt_d, ao_d, total, nh, hd,
+                                                          st, err.buf, CX_ERR_LEN),
+                      "attn_prefill_unpack_gate_f16");
+          }
+        } else if (rep == 4 && hd <= 256) {
+          err.check(coffin_attn_prefill_gqa4(qo_d, gt_d, pool.k.ptr(), pool.v.ptr(),
+                                             pool.ks.ptr(), pool.vs.ptr(), ao_d, cur_slots,
+                                             total, nh, nkv, hd, spec_.attn_scale, st,
+                                             err.buf, CX_ERR_LEN),
+                    "attn_prefill_gqa4");
+        } else {
+          err.check(coffin_attn_prefill(qo_d, gt_d, pool.k.ptr(), pool.v.ptr(),
+                                        pool.ks.ptr(), pool.vs.ptr(), ao_d, cur_slots,
+                                        total, nh, nkv, hd, rep, spec_.attn_scale, st,
+                                        err.buf, CX_ERR_LEN),
+                    "attn_prefill");
+        }
+      } else if (do_attn_f16_pf) {
+        // Chunked prefill with non-zero prefix: 8-aligned libcublas FP16 StridedBatched
+        // over full [0..ctx_len-1] K/V!
+        void* qh = qh_pf;
+        const int mq_dim = use_fuse_fa ? q_pad : total;
+        const int mk_dim = use_fuse_fa ? k_pad : ctx_len;
+        void* kall = attn_kall_.ptr(static_cast<size_t>(nkv) * mk_dim * hd * 2);
+        void* vall = attn_vall_.ptr(static_cast<size_t>(nkv) * mk_dim * hd * 2);
+        void* sc_buf = attn_sc_.ptr(static_cast<size_t>(rep) * mq_dim * mk_dim * 2);
+        void* oh = attn_oh_.ptr(static_cast<size_t>(nh) * mq_dim * hd * 2);
+        if (!use_fuse_fa) {
+          err.check(coffin_attn_prefill_pack_f16(
+                        qo_d, pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(),
+                        pool.vs.ptr(), cur_slots, qh, kh_pf, vh_pf,
+                        total, nh, nkv, hd, st, err.buf, CX_ERR_LEN),
+                    "attn_prefill_pack_f16(chunk)");
+        }
+        if (use_fuse_fa) {
+          err.check(coffin_attn_prefill_pack_kv_f16_pad(
+                        pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(), pool.vs.ptr(),
+                        slots_d.ptr(), kall, vall, ctx_len, mk_dim, nkv, hd,
+                        st, err.buf, CX_ERR_LEN),
+                    "attn_prefill_pack_kv_f16_pad(chunk)");
+        } else {
+          err.check(coffin_attn_prefill_pack_kv_f16(
+                        pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(), pool.vs.ptr(),
+                        slots_d.ptr(), kall, vall, ctx_len, nkv, hd,
+                        st, err.buf, CX_ERR_LEN),
+                    "attn_prefill_pack_kv_f16(chunk)");
+        }
+        const size_t kv_stride_h = static_cast<size_t>(mk_dim) * hd * 2;
+        const size_t q_stride_kh = static_cast<size_t>(rep) * mq_dim * hd * 2;
+        for (int kh = 0; kh < nkv; ++kh) {
+          const void* kp = static_cast<const uint8_t*>(kall) + kh * kv_stride_h;
+          const void* vp = static_cast<const uint8_t*>(vall) + kh * kv_stride_h;
+          const void* qp = static_cast<const uint8_t*>(qh) + kh * q_stride_kh;
+          void* op = static_cast<uint8_t*>(oh) + kh * q_stride_kh;
+          if (be_.cublas().gemm_sb_ex_f16(
+                  CX_CUBLAS_OP_T, CX_CUBLAS_OP_N,
+                  mk_dim, mq_dim, hd, spec_.attn_scale,
+                  kp, hd, 0,
+                  qp, hd, static_cast<long long>(mq_dim) * hd,
+                  0.f, sc_buf, mk_dim, static_cast<long long>(mq_dim) * mk_dim,
+                  rep, be_.device().stream()) != 0) {
+            throw corex::CxError("CoreX attn_prefill(chunk) cublas QK^T failed");
+          }
+          err.check(coffin_softmax_causal_f16_rect_pad(sc_buf, rep, total, mq_dim, ctx_len,
+                                                       mk_dim, start_pos, st, err.buf, CX_ERR_LEN),
+                    "softmax_causal_f16_rect_pad(chunk)");
+          if (be_.cublas().gemm_sb_ex_f16(
+                  CX_CUBLAS_OP_N, CX_CUBLAS_OP_N,
+                  hd, mq_dim, mk_dim, 1.f,
+                  vp, hd, 0,
+                  sc_buf, mk_dim, static_cast<long long>(mq_dim) * mk_dim,
+                  0.f, op, hd, static_cast<long long>(mq_dim) * hd,
+                  rep, be_.device().stream()) != 0) {
+            throw corex::CxError("CoreX attn_prefill(chunk) cublas PV failed");
+          }
+        }
+        if (use_fuse_fa) {
+          err.check(coffin_attn_prefill_unpack_gate_f16_pad(oh, gt_d, ao_d, total, mq_dim,
+                                                            nh, hd, st, err.buf, CX_ERR_LEN),
+                    "attn_prefill_unpack_gate_f16_pad(chunk)");
+        } else {
+          err.check(coffin_attn_prefill_unpack_gate_f16(oh, gt_d, ao_d, total, nh, hd,
+                                                        st, err.buf, CX_ERR_LEN),
+                    "attn_prefill_unpack_gate_f16(chunk)");
+        }
+      } else {
+        // Chunked prefill with non-zero prefix: stream each query against [0..start_pos+ti].
+        for (int ti = 0; ti < total; ++ti) {
+          const float* qt = static_cast<const float*>(qo_d) + static_cast<size_t>(ti) * q_n;
+          const float* gt = static_cast<const float*>(gt_d) + static_cast<size_t>(ti) * q_n;
+          float* ot = static_cast<float*>(ao_d) + static_cast<size_t>(ti) * q_n;
+          const int cur_len = start_pos + ti + 1;
+          err.check(coffin_attn_slice(qt, gt, pool.k.ptr(), pool.v.ptr(),
+                                      pool.ks.ptr(), pool.vs.ptr(), ot, slots_d.ptr(),
+                                      cur_len, nh, nkv, hd, rep, spec_.attn_scale, st,
+                                      err.buf, CX_ERR_LEN),
+                    "attn_slice(chunk)");
+        }
+      }
+      p_end(P_ATTN);
+      p_start();
+      if (total == 1 && use_w4_decode && dl.o_proj->w4.ptr() != nullptr) {
+        if (ao_is_bf16) {
+          err.check(coffin_bf16_to_f16(ao_bf16, mid_bf16, q_n, st, err.buf, CX_ERR_LEN),
+                    "bf16_to_f16(o_proj)");
+        } else {
+          err.check(coffin_f32_to_f16(ao_d, mid_bf16, q_n, st, err.buf, CX_ERR_LEN),
+                    "f32_to_f16(o_proj)");
+        }
+        const bool fus_op = (use_w4_fuse_rms && dl.o_proj->n == H &&
+                             dl.gate_up->w4.ptr() != nullptr &&
+                             dl.down->w4.ptr() != nullptr);
+        if (fus_op) {
+          void* post_f16 = bf16_act_.ptr(static_cast<size_t>(std::max(H, static_cast<int>(sl.gate_up->n / 2))) * sizeof(uint16_t));
+          err.check(coffin_gemv_i4_g128_h2_add_rms_f16(
+                        dl.o_proj->w4.ptr(), dl.o_proj->w4_gs.ptr(),
+                        mid_bf16, dl.o_proj->n, dl.o_proj->k,
+                        hd_buf, xd, dl.post_ln->ptr(), post_f16,
+                        cta_ctr_.ptr(), spec_.rms_eps, st,
+                        err.buf, CX_ERR_LEN),
+                    "gemv_i4_add_rms_f16(o_proj)");
+          mid_bf16 = post_f16;
+          have_fused_post_ln = true;
+        } else {
+          err.check(coffin_gemv_i4_g128_h2(dl.o_proj->w4.ptr(), dl.o_proj->w4_gs.ptr(),
+                                           mid_bf16, dl.o_proj->n, dl.o_proj->k,
+                                           hd_buf, st, err.buf, CX_ERR_LEN),
+                    "gemv_i4(o_proj)");
+        }
+      } else if (total == 1 && use_bf16x && dl.o_proj->quantized) {
+        if (!ao_is_bf16) {
+          err.check(coffin_f32_to_bf16(ao_d, ao_bf16, q_n, st, err.buf, CX_ERR_LEN),
+                    "f32_to_bf16(o_proj)");
+        }
+        if (use_fuse_gemv_rms && dl.o_proj->n == H &&
+            (dl.o_proj->k & 3) == 0 && (H & 3) == 0) {
+          err.check(coffin_gemv_nk_i8_bf16x_add_rms(
+                        dl.o_proj->w.ptr(), ao_bf16,
+                        dl.o_proj->s.ptr(), dl.o_proj->n,
+                        dl.o_proj->k, hd_buf, xd, dl.post_ln->ptr(),
+                        mid_bf16, cta_ctr_.ptr(), spec_.rms_eps, st,
+                        err.buf, CX_ERR_LEN),
+                    "gemv_bf16x_add_rms(o_proj)");
+          have_fused_post_ln = true;
+        } else {
+          err.check(coffin_gemv_nk_i8_bf16x(dl.o_proj->w.ptr(), ao_bf16,
+                                            dl.o_proj->s.ptr(), dl.o_proj->n,
+                                            dl.o_proj->k, hd_buf, st,
+                                            err.buf, CX_ERR_LEN),
+                    "gemv_bf16x(o_proj)");
+        }
+      } else {
+        be_.linear_dev(*dl.o_proj, ao_d, total, hd_buf, err);
+      }
+      p_end(P_OPROJ);
+    }
+
+    // Fused residual add + post_attention_layernorm -> bf16 (decode) or int8 (prefill W8A8).
+    const int I = static_cast<int>(sl.gate_up->n / 2);
+    if (!(total == 1 && use_bf16x && have_fused_post_ln)) {
+      mid_bf16 = bf16_act_.ptr(static_cast<size_t>(std::max(H, I)) * sizeof(uint16_t));
+    }
+    const bool post_lnq_ok =
+        (total > 8 && use_fuse_lnq && use_fuse_gu_pf &&
+         dl.gate_up->quantized && dl.down->quantized &&
+         be_.cublas().available() && (H % 128) == 0 && (I % 128) == 0 &&
+         dl.gate_up->n <= CX_LIB_MAX_N && dl.down->n <= CX_LIB_MAX_N &&
+         dl.down->k == I &&
+         static_cast<size_t>(std::max(H + 32, I)) * sizeof(float) <= 48 * 1024);
+    const bool mlp_gu_w4_ok = (total == 1 && use_w4_decode &&
+                               dl.gate_up->w4.ptr() != nullptr);
+    const bool mlp_dn_w4_ok = (total == 1 && use_w4_decode &&
+                               dl.down->w4.ptr() != nullptr);
+    if (!(total == 1 && use_bf16x && have_fused_post_ln)) {
+      p_start();
+      if (mlp_gu_w4_ok) {
+        err.check(coffin_add_rms_norm_to_f16(hd_buf, xd, dl.post_ln->ptr(), mid_bf16, 1, H,
+                                             H, spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                  "add_rms_norm_to_f16(post_ln)");
+      } else if (total == 1 && use_bf16x) {
+        err.check(coffin_add_rms_norm_to_bf16(hd_buf, xd, dl.post_ln->ptr(), mid_bf16, 1, H,
+                                              H, spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                  "add_rms_norm_to_bf16(post_ln)");
+      } else if (post_lnq_ok) {
+        pf_q = pf_act_q_.ptr(static_cast<size_t>(total) * H);
+        pf_s = pf_act_s_.ptr(static_cast<size_t>(total) * sizeof(float));
+        err.check(coffin_add_rms_norm_quant_i8(hd_buf, xd, dl.post_ln->ptr(), pf_q, pf_s,
+                                               total, H, H, spec_.rms_eps, st,
+                                               err.buf, CX_ERR_LEN),
+                  "add_rms_norm_quant_i8(post_ln)");
+      } else {
+        err.check(coffin_add_rms_norm(hd_buf, xd, dl.post_ln->ptr(), mid, total, H, H,
+                                      spec_.rms_eps, CX_KF32, st, err.buf, CX_ERR_LEN),
+                  "add_rms_norm(post_ln)");
+      }
+      p_end(P_POSTLN);
+    }
+
+    // Prefill MLP 融合：gate_up W8A8 -> w8a8_gu_silu_quant_i8 -> down W8A8。
+    if (post_lnq_ok) {
+      p_start();
+      const bool ok_pf = be_.linear_dev_gu_down_prefill_prequant(
+          *dl.gate_up, *dl.down, pf_q, pf_s, total, mod, pf_down_q_, pf_down_s_, err);
+      p_end(P_GU);
+      if (ok_pf) continue;
+      throw corex::CxError("CoreX linear_dev_gu_down_prefill_prequant failed");
+    }
+    if (total > 8 && use_fuse_gu_pf) {
+      p_start();
+      const bool ok_pf = be_.linear_dev_gu_down_prefill(
+          *dl.gate_up, *dl.down, mid, total, mod, pf_down_q_, pf_down_s_, err);
+      p_end(P_GU);
+      if (ok_pf) continue;
+    }
+
+    // ATG 4-bit dyadic fused MLP: gate_up+silu->fp16/bf16 + down (W4 or INT8 decoupled).
+    if (mlp_gu_w4_ok && mlp_dn_w4_ok) {
+      void* act_f16 = qkv_s_.ptr(static_cast<size_t>(I) * sizeof(uint16_t));
+      p_start();
+      if (use_w4_gu_tpr128) {
+        err.check(coffin_gemv_gu_silu_i4_h2_tpr128(dl.gate_up->w4.ptr(), dl.gate_up->w4_gs.ptr(),
+                                                   mid_bf16, I, dl.gate_up->k, act_f16, st,
+                                                   err.buf, CX_ERR_LEN),
+                  "gemv_gu_silu_i4_h2_tpr128");
+      } else {
+        err.check(coffin_gemv_gu_silu_i4_h2(dl.gate_up->w4.ptr(), dl.gate_up->w4_gs.ptr(),
+                                            mid_bf16, I, dl.gate_up->k, act_f16, st,
+                                            err.buf, CX_ERR_LEN),
+                  "gemv_gu_silu_i4_h2");
+      }
+      p_end(P_GU);
+      p_start();
+      const bool next_w4_ok =
+          (li + 1 < n_layers)
+              ? ((layers_[li + 1].is_linear ? layers_[li + 1].qkvzb_a : layers_[li + 1].qkv)->w4.ptr() != nullptr)
+              : (lm_head_w_->w4.ptr() != nullptr);
+      const bool fus_dn = (use_w4_fuse_rms && dl.down->n == H && next_w4_ok);
+      if (fus_dn) {
+        const void* next_norm = (li + 1 < n_layers) ? layers_[li + 1].in_ln->ptr()
+                                                    : final_norm_->ptr();
+        void* next_f16 = bf16_act_.ptr(static_cast<size_t>(H) * sizeof(uint16_t));
+        err.check(coffin_gemv_i4_g128_h2_add_rms_f16(
+                      dl.down->w4.ptr(), dl.down->w4_gs.ptr(),
+                      act_f16, dl.down->n, dl.down->k, mod, xd, next_norm,
+                      next_f16, cta_ctr_.ptr(), spec_.rms_eps, st,
+                      err.buf, CX_ERR_LEN),
+                  "gemv_i4_add_rms_f16(down)");
+        have_fused_in_ln = true;
+      } else {
+        err.check(coffin_gemv_i4_g128_h2(dl.down->w4.ptr(), dl.down->w4_gs.ptr(),
+                                         act_f16, dl.down->n, dl.down->k, mod, st,
+                                         err.buf, CX_ERR_LEN),
+                  "gemv_i4(down)");
+      }
+      p_end(P_DOWN);
+    } else if (mlp_gu_w4_ok && dl.down->quantized) {
+      // Decoupled mixed-precision: W4 gate_up+silu->bf16 -> INT8 down (zero extra kernel!).
+      void* act_bf16 = qkv_s_.ptr(static_cast<size_t>(I) * sizeof(uint16_t));
+      p_start();
+      err.check(coffin_gemv_gu_silu_i4_h2_bf16(dl.gate_up->w4.ptr(), dl.gate_up->w4_gs.ptr(),
+                                               mid_bf16, I, dl.gate_up->k, act_bf16, st,
+                                               err.buf, CX_ERR_LEN),
+                "gemv_gu_silu_i4_h2_bf16");
+      p_end(P_GU);
+      p_start();
+      err.check(coffin_gemv_nk_i8_bf16x(dl.down->w.ptr(), act_bf16, dl.down->s.ptr(),
+                                        dl.down->n, dl.down->k, mod, st,
+                                        err.buf, CX_ERR_LEN),
+                "gemv_bf16x(down_i8)");
+      p_end(P_DOWN);
+    } else if (total == 1 && use_bf16x && use_fuse_gu_tpr &&
+        dl.gate_up->quantized && dl.down->quantized &&
+        (dl.gate_up->k & 3) == 0 && (dl.down->k & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(mid_bf16) & 7u) == 0) {
+      void* act_bf16 = qkv_s_.ptr(static_cast<size_t>(I) * sizeof(uint16_t));
+      p_start();
+      err.check(coffin_gemv_gu_silu_tpr_bf16x(dl.gate_up->w.ptr(), mid_bf16,
+                                              dl.gate_up->s.ptr(), I, dl.gate_up->k,
+                                              act_bf16, st, err.buf, CX_ERR_LEN),
+                "gemv_gu_silu_tpr_bf16x");
+      p_end(P_GU);
+      p_start();
+      if (use_fuse_gemv_rms && dl.down->n == H &&
+          (li + 1 < n_layers || lm_head_w_->quantized)) {
+        const void* next_norm = (li + 1 < n_layers) ? layers_[li + 1].in_ln->ptr()
+                                                    : final_norm_->ptr();
+        void* next_bf16 = bf16_act_.ptr(static_cast<size_t>(H) * sizeof(uint16_t));
+        err.check(coffin_gemv_nk_i8_bf16x_add_rms(
+                      dl.down->w.ptr(), act_bf16, dl.down->s.ptr(),
+                      dl.down->n, dl.down->k, mod, xd, next_norm,
+                      next_bf16, cta_ctr_.ptr(), spec_.rms_eps, st,
+                      err.buf, CX_ERR_LEN),
+                  "gemv_bf16x_add_rms(down)");
+        have_fused_in_ln = true;
+      } else {
+        err.check(coffin_gemv_nk_i8_bf16x(dl.down->w.ptr(), act_bf16, dl.down->s.ptr(),
+                                          dl.down->n, dl.down->k, mod, st,
+                                          err.buf, CX_ERR_LEN),
+                  "gemv_bf16x(down)");
+      }
+      p_end(P_DOWN);
+    } else if (total == 1 && use_bf16x && use_intlv_gu && dl.gu_intlv_w.ptr() != nullptr &&
+               dl.down->quantized) {
+      void* act_bf16 = qkv_s_.ptr(static_cast<size_t>(I) * sizeof(uint16_t));
+      p_start();
+      err.check(coffin_gemv_gu_silu_intlv_bf16x(dl.gu_intlv_w.ptr(), mid_bf16,
+                                                dl.gu_intlv_s.ptr(), I, dl.gate_up->k,
+                                                act_bf16, st, err.buf, CX_ERR_LEN),
+                "gemv_gu_silu_intlv_bf16x");
+      p_end(P_GU);
+      p_start();
+      err.check(coffin_gemv_nk_i8_bf16x(dl.down->w.ptr(), act_bf16, dl.down->s.ptr(),
+                                        dl.down->n, dl.down->k, mod, st,
+                                        err.buf, CX_ERR_LEN),
+                "gemv_bf16x(down)");
+      p_end(P_DOWN);
+    } else if (total == 1 && use_bf16x && use_fuse_gu &&
+               dl.gate_up->quantized && dl.down->quantized) {
+      void* act_bf16 = qkv_s_.ptr(static_cast<size_t>(I) * sizeof(uint16_t));
+      p_start();
+      err.check(coffin_gemv_gu_silu_bf16x(dl.gate_up->w.ptr(), mid_bf16,
+                                          dl.gate_up->s.ptr(), I, dl.gate_up->k,
+                                          act_bf16, st, err.buf, CX_ERR_LEN),
+                "gemv_gu_silu_bf16x");
+      p_end(P_GU);
+      p_start();
+      err.check(coffin_gemv_nk_i8_bf16x(dl.down->w.ptr(), act_bf16, dl.down->s.ptr(),
+                                        dl.down->n, dl.down->k, mod, st,
+                                        err.buf, CX_ERR_LEN),
+                "gemv_bf16x(down)");
+      p_end(P_DOWN);
+    } else {
+      void* gu_d = gu_buf_.ptr(static_cast<size_t>(total) * 2 * I * sizeof(float));
+      p_start();
+      if (total == 1 && use_bf16x && dl.gate_up->quantized) {
+        err.check(coffin_gemv_nk_i8_bf16x(dl.gate_up->w.ptr(), mid_bf16,
+                                          dl.gate_up->s.ptr(), dl.gate_up->n,
+                                          dl.gate_up->k, gu_d, st,
+                                          err.buf, CX_ERR_LEN),
+                  "gemv_bf16x(gate_up)");
+      } else {
+        be_.linear_dev(*dl.gate_up, mid, total, gu_d, err);
+      }
+      p_end(P_GU);
+      if (total == 1) {
+        float* gate_p = static_cast<float*>(gu_d);
+        float* up_p = gate_p + I;
+        if (use_bf16x && dl.down->quantized) {
+          void* act_bf16 = qkv_s_.ptr(static_cast<size_t>(I) * sizeof(uint16_t));
+          p_start();
+          err.check(coffin_silu_mul_to_bf16(gate_p, up_p, act_bf16, I, st,
+                                            err.buf, CX_ERR_LEN),
+                    "silu_mul_to_bf16");
+          p_end(P_SILU);
+          p_start();
+          err.check(coffin_gemv_nk_i8_bf16x(dl.down->w.ptr(), act_bf16,
+                                            dl.down->s.ptr(), dl.down->n,
+                                            dl.down->k, mod, st,
+                                            err.buf, CX_ERR_LEN),
+                    "gemv_bf16x(down)");
+          p_end(P_DOWN);
+        } else {
+          p_start();
+          err.check(coffin_silu_mul(gate_p, up_p, up_p, 1, I, I, I, I, CX_KF32, st,
+                                    err.buf, CX_ERR_LEN),
+                    "silu_mul");
+          p_end(P_SILU);
+          p_start();
+          be_.linear_dev(*dl.down, up_p, 1, mod, err);
+          p_end(P_DOWN);
+        }
+      } else {
+        // Strided silu_mul across all `total` rows -> compact [total, I] in qkv_s_!
+        void* act_d = qkv_s_.ptr(static_cast<size_t>(total) * I * sizeof(float));
+        float* gate_p = static_cast<float*>(gu_d);
+        float* up_p = gate_p + I;
+        err.check(coffin_silu_mul(gate_p, up_p, act_d, total, I, 2 * I, 2 * I, I, CX_KF32,
+                                  st, err.buf, CX_ERR_LEN),
+                  "silu_mul(prefill)");
+        be_.linear_dev(*dl.down, act_d, total, mod, err);
+      }
+    }
+  }
+
+  // Final residual add + final RMSNorm (skipped if last layer's down already fused it!).
+  const bool lm_w4_ok = (keep == 1 && total == 1 && use_w4_decode &&
+                         lm_head_w_->w4.ptr() != nullptr);
+  void* fn_bf16 = bf16_act_.ptr(static_cast<size_t>(H) * sizeof(uint16_t));
+  if (!(total == 1 && use_bf16x && lm_head_w_->quantized && have_fused_in_ln)) {
+    p_start();
+    if (lm_w4_ok) {
+      err.check(coffin_add_rms_norm_to_f16(mod, xd, final_norm_->ptr(), fn_bf16, 1, H, H,
+                                           spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                "add_rms_norm_to_f16(final)");
+    } else if (total == 1 && use_bf16x && lm_head_w_->quantized) {
+      err.check(coffin_add_rms_norm_to_bf16(mod, xd, final_norm_->ptr(), fn_bf16, 1, H, H,
+                                            spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                "add_rms_norm_to_bf16(final)");
+    } else {
+      err.check(coffin_add_rms_norm(mod, xd, final_norm_->ptr(), nxd, total, H, H,
+                                    spec_.rms_eps, CX_KF32, st, err.buf, CX_ERR_LEN),
+                "add_rms_norm(final)");
+    }
+    p_end(P_FINLN);
+  }
+
+  // Mark newly written KV slots as resident on device.
+  for (int i = 0; i < total; ++i) {
+    const int s = req.slot_row[start_pos + i];
+    if (s >= 0 && s < static_cast<int>(slot_resident_.size())) slot_resident_[s] = 1;
+  }
+
+  // lm_head ONLY on the last `keep` rows (huge savings on prefill!).
+  const int off_rows = total - keep;
+  const float* h_last = static_cast<const float*>(nxd) + static_cast<size_t>(off_rows) * H;
+  const size_t logits_bytes = static_cast<size_t>(keep) * V * sizeof(float);
+  void* ld = logits_dev_.ptr(logits_bytes);
+  p_start();
+  if (lm_w4_ok) {
+    err.check(coffin_gemv_i4_g128_h2(lm_head_w_->w4.ptr(), lm_head_w_->w4_gs.ptr(),
+                                     fn_bf16, lm_head_w_->n, lm_head_w_->k, ld, st,
+                                     err.buf, CX_ERR_LEN),
+              "gemv_i4(lm_head)");
+  } else if (keep == 1 && total == 1 && use_bf16x && lm_head_w_->quantized) {
+    err.check(coffin_gemv_nk_i8_bf16x(lm_head_w_->w.ptr(), fn_bf16, lm_head_w_->s.ptr(),
+                                      lm_head_w_->n, lm_head_w_->k, ld, st,
+                                      err.buf, CX_ERR_LEN),
+              "gemv_bf16x(lm_head)");
+  } else {
+    be_.linear_dev(*lm_head_w_, h_last, keep, ld, err);
+  }
+  p_end(P_LMHEAD);
+
+  VerifyResult res;
+  res.logits.resize(static_cast<size_t>(keep));
+  float* ldst = (keep == 1) ? static_cast<float*>(logits_pin_.ptr()) : nullptr;
+  std::vector<float> logits_flat;
+  if (ldst == nullptr) {
+    logits_flat.resize(static_cast<size_t>(keep) * V);
+    ldst = logits_flat.data();
+  }
+  p_start();
+  detail::cudaMemcpyAsync(ldst, ld, logits_bytes,
+                          CX_MEMCPY_DEVICE_TO_HOST, be_.device().stream());
+  std::vector<float> hidden_flat;
+  if (want_hidden) {
+    hidden_flat.resize(static_cast<size_t>(total) * H);
+    detail::cudaMemcpyAsync(hidden_flat.data(), xd, x_bytes,
+                            CX_MEMCPY_DEVICE_TO_HOST, be_.device().stream());
+  }
+  // SINGLE synchronization per forward step!
+  be_.device().synchronize();
+  p_end(P_D2H);
+
+  if (do_prof) {
+    ++p_steps;
+    const bool print_now = (total > 8) || (p_steps == 16 || p_steps == 31);
+    if (print_now) {
+      double tot = 0.0;
+      for (int i = 0; i < P_COUNT; ++i) tot += p_acc[i];
+      std::fprintf(stderr, "\n[prof%s] T=%d steps=%d avg: total=%.3f ms (%.2f tok/s)\n",
+                   (total > 8 ? "_pf" : ""), total, p_steps,
+                   tot / p_steps,
+                   (total > 8 ? total : 1) * p_steps * 1000.0 / tot);
+      for (int i = 0; i < P_COUNT; ++i) {
+        if (p_acc[i] <= 0.0) continue;
+        std::fprintf(stderr, "  %-10s %7.3f ms (%5.1f%%)\n",
+                     kProfNames[i], p_acc[i] / p_steps, 100.0 * p_acc[i] / tot);
+      }
+      if (total > 8) {
+        CorexBackend::dump_gemm_prof(total);
+        CorexBackend::reset_gemm_prof();
+      }
+      std::fflush(stderr);
+    }
+    if (total > 8) {
+      for (int i = 0; i < P_COUNT; ++i) p_acc[i] = 0.0;
+      p_steps = 0;
+    }
+    detail::cudaEventDestroy(ev_a);
+    detail::cudaEventDestroy(ev_b);
+  }
+
+  for (int i = 0; i < keep; ++i) {
+    res.logits[static_cast<size_t>(i)].assign(
+        ldst + static_cast<size_t>(i) * V,
+        ldst + static_cast<size_t>(i + 1) * V);
+  }
+  if (want_hidden) {
+    res.hidden.resize(static_cast<size_t>(total));
+    for (int i = 0; i < total; ++i) {
+      res.hidden[static_cast<size_t>(i)].assign(
+          hidden_flat.begin() + static_cast<size_t>(i) * H,
+          hidden_flat.begin() + static_cast<size_t>(i + 1) * H);
+    }
+  }
+  return res;
 }
 
 }  // namespace
@@ -560,6 +2988,18 @@ std::unique_ptr<Backend> create_corex_backend(std::string* err) {
     return std::unique_ptr<Backend>(new CorexBackend());
   } catch (const std::exception& e) {
     if (err != nullptr) *err = std::string("CoreX backend open failed: ") + e.what();
+    return nullptr;
+  }
+}
+
+std::unique_ptr<Qwen35DeviceRunner> create_corex_qwen35_runner(
+    Backend& b, const Qwen35DeviceSpec& spec, std::string* err) {
+  auto* cx = dynamic_cast<CorexBackend*>(&b);
+  if (cx == nullptr) return nullptr;
+  try {
+    return std::unique_ptr<Qwen35DeviceRunner>(new CorexQwen35Runner(*cx, spec));
+  } catch (const std::exception& e) {
+    if (err != nullptr) *err = std::string("CoreX Qwen35 runner init failed: ") + e.what();
     return nullptr;
   }
 }
@@ -575,6 +3015,14 @@ std::unique_ptr<Backend> create_corex_backend(std::string* err) {
     *err = "CoreX backend not compiled in (configure with -DCOFFIN_ENABLE_COREX=ON "
            "and the CoreX SDK)";
   }
+  return nullptr;
+}
+
+std::unique_ptr<Qwen35DeviceRunner> create_corex_qwen35_runner(
+    Backend& b, const Qwen35DeviceSpec& spec, std::string* err) {
+  (void)b;
+  (void)spec;
+  if (err != nullptr) *err = "CoreX backend not compiled in";
   return nullptr;
 }
 

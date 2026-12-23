@@ -354,6 +354,7 @@ int main(int argc, char** argv) {
   }
 
   std::unique_ptr<coffin::Model> model;
+  const auto load_t0 = std::chrono::steady_clock::now();
   try {
     model = coffin::create_model(args.model, args.max_seq, args.quant, 1, args.architecture, pc);
   } catch (const std::exception& e) {
@@ -363,6 +364,9 @@ int main(int argc, char** argv) {
 
   coffin::LLMEngine engine(sc.to_engine_config(), std::move(model));
   engine.build();
+  const auto load_t1 = std::chrono::steady_clock::now();
+  const double load_s = std::chrono::duration<double>(load_t1 - load_t0).count();
+  std::cerr << "[timing] load_s=" << load_s << "\n";
 
   const coffin::SamplingParams sp = make_sampling(tok, args);
 
@@ -424,21 +428,31 @@ int main(int argc, char** argv) {
   if (args.stream) {
     coffin::Sequence* seq = engine.add_request(ids, sp);
     size_t generated = 0;
-    auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point t_first{};
     while (!seq->finished()) {
       std::vector<coffin::EngineEvent> events = engine.step();
       for (const coffin::EngineEvent& ev : events) {
         if (ev.has_token) {
+          if (generated == 0) t_first = std::chrono::steady_clock::now();
           std::cout << tok.decode({ev.token}, true);
           std::cout.flush();
           ++generated;
         }
       }
     }
-    auto t1 = std::chrono::steady_clock::now();
-    double secs = std::chrono::duration<double>(t1 - t0).count();
-    double tok_s = secs > 0.0 ? static_cast<double>(generated) / secs : 0.0;
+    const auto t1 = std::chrono::steady_clock::now();
+    const double total_s = std::chrono::duration<double>(t1 - t0).count();
+    const double ttft_ms = generated > 0
+                               ? std::chrono::duration<double, std::milli>(t_first - t0).count()
+                               : total_s * 1000.0;
+    const double dec_s = generated > 1 ? std::chrono::duration<double>(t1 - t_first).count() : 0.0;
+    const double dec_tok_s = (generated > 1 && dec_s > 0.0)
+                                 ? static_cast<double>(generated - 1) / dec_s
+                                 : 0.0;
+    const double tok_s = total_s > 0.0 ? static_cast<double>(generated) / total_s : 0.0;
     std::cout << "\n[" << ids.size() << " prompt tok, " << generated << " new, "
+              << "ttft=" << ttft_ms << "ms, decode=" << dec_tok_s << " tok/s, avg="
               << tok_s << " tok/s]\n";
     return 0;
   }
