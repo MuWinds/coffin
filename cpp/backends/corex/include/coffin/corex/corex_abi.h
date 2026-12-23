@@ -530,6 +530,323 @@ int coffin_add_rms_norm_to_f16(const void* addp, void* xp, const void* wp,
                                void* y_f16, int m, int n, long long pitch,
                                float eps, void* stream, char* errbuf, int errlen);
 
+// ---- Qwen4-Exp / Qwen4-35B-A3B kernels (sigmoid GDN, HC, MoE, GQA8, PLE) --
+
+int coffin_delta_rms_gated_sig_bf16(const void* q, const void* k, const void* v,
+                                    const void* beta, const void* g, void* st,
+                                    const void* norm_w, const void* z,
+                                    void* out_bf16, int heads, int dk, int dv,
+                                    float eps, void* stream, char* err, int errlen);
+
+int coffin_delta_rms_gated_sig_f16(const void* q, const void* k, const void* v,
+                                   const void* beta, const void* g, void* st,
+                                   const void* norm_w, const void* z,
+                                   void* out_f16, int heads, int dk, int dv,
+                                   float eps, void* stream, char* err, int errlen);
+
+int coffin_rms_norm_gated_oh_f16_sig_quant_i8(
+    const void* Oh, const void* wp, const void* gate_strided,
+    void* out_q, void* out_s,
+    int T, int H, int NC, int C, int D, long long gate_stride, float eps,
+    void* stream, char* err, int errlen);
+
+int coffin_rms_norm_gated_sig_strided(const void* xp, const void* wp,
+                                      const void* gatep, void* yp,
+                                      int tokens, int num_v, int dv,
+                                      long long gate_stride, float eps,
+                                      void* stream, char* errbuf, int errlen);
+
+// Embedding lookup (BF16 table -> F32 repeated across hc streams)
+int coffin_embed_lookup_bf16_repeat(const void* table_bf16, const void* token_ids_i32,
+                                    void* out_f32, int T, int H, int hc,
+                                    void* stream, char* err, int errlen);
+
+// Hyper-connections (grouped zero-centered RMSNorm with pre-folded gain 1+w)
+int coffin_grouped_rms_zero_multi(const void* x_f32, const void* gain_f32,
+                                  void* xn_f32, void* xn_f16, void* xn_bf16,
+                                  void* xn_q, void* xn_s,
+                                  int T, int hc, int H, float eps,
+                                  void* stream, char* err, int errlen);
+
+int coffin_hc_inject_grouped_rms_multi(const void* h_f32, const void* prev_xn_f32,
+                                       const void* inject_f32, const void* gain_f32,
+                                       void* x_out_f32, void* xn_f32,
+                                       void* xn_f16, void* xn_bf16,
+                                       void* xn_q, void* xn_s,
+                                       int T, int hc, int H, float eps,
+                                       void* stream, char* err, int errlen);
+
+// Fused decode HC read step 1: down(xn_f16) -> silu(v/hc) -> low_f16 + write(xn_f32) -> inject
+int coffin_hc_down_write_i4_decode(const void* down_w4, const void* down_gs,
+                                   const void* write_f32, const void* xn_f16,
+                                   const void* xn_f32,
+                                   void* low_f16, void* inject_f32,
+                                   int R, int hc, int hcH,
+                                   void* stream, char* err, int errlen);
+
+// Fused decode HC read step 2: up(low_f16) -> sigmoid * xn_f32 -> mean/hc -> mixed (f16/bf16/f32)
+int coffin_hc_up_mix_i4_decode(const void* up_w4, const void* up_gs,
+                               const void* low_f16, const void* xn_f32,
+                               void* mixed_f16, void* mixed_bf16, void* mixed_f32,
+                               int hc, int H, int R,
+                               void* stream, char* err, int errlen);
+
+// Prefill HC helpers
+int coffin_silu_scale_quant_i8(const void* in_f32, float scale,
+                               void* out_q, void* out_s,
+                               int T, int R,
+                               void* stream, char* err, int errlen);
+
+int coffin_silu_scale_f32_inplace(void* buf_f32, float scale, long long n,
+                                  void* stream, char* err, int errlen);
+
+int coffin_hc_write_gate_f32(const void* write_w_f32, const void* xn_f32,
+                             void* inject_f32, int T, int hc, int hcH,
+                             void* stream, char* err, int errlen);
+
+int coffin_hc_up_mix_prefill(const void* up_f32, const void* xn_f32,
+                             void* mixed_f32, void* mixed_f16,
+                             void* mixed_q, void* mixed_s,
+                             int T, int hc, int H,
+                             void* stream, char* err, int errlen);
+
+int coffin_hc_inject_f32(const void* h_f32, const void* prev_xn_f32,
+                         const void* inject_f32, void* x_out_f32,
+                         int T, int hc, int H,
+                         void* stream, char* err, int errlen);
+
+// MoE router + shared expert
+int coffin_moe_router_topk_f32(const void* router_w_f32, const void* x_f32,
+                               void* logits_f32, void* sel_i32, void* wgt_f32,
+                               int T, int E, int H, int top_k, int norm_topk,
+                               void* stream, char* err, int errlen);
+
+int coffin_quant_f32_to_i8_per_row(const void* in_f32, void* out_i8, void* out_scale,
+                                   long long rows, long long K,
+                                   void* stream, char* err, int errlen);
+
+int coffin_moe_router_topk_i8(const void* router_w_i8, const void* router_s_f32,
+                              const void* x_f32, void* logits_f32,
+                              void* sel_i32, void* wgt_f32,
+                              int T, int E, int H, int top_k, int norm_topk,
+                              void* stream, char* err, int errlen);
+
+int coffin_gemv_i4_g128_h2_tpr64(const void* w4, const void* gs_f16,
+                                 const void* x_f16, long long N, long long K,
+                                 void* y_f32, void* stream,
+                                 char* err, int errlen);
+
+int coffin_moe_shared_gate_silu_f16(const void* gu_f32, void* inter_f16,
+                                    int T, int S,
+                                    void* stream, char* err, int errlen);
+
+int coffin_moe_shared_gate_add_f32(const void* x_f32, const void* gate_w_f32,
+                                   const void* shared_out_f32, void* routed_f32,
+                                   int T, int H,
+                                   void* stream, char* err, int errlen);
+
+// MoE W4G128 routed experts -- DECODE (M=1, zero host sync)
+int coffin_moe_w4g128_gu_silu_decode(const void* gu_w4, const void* gu_gs,
+                                     const void* x_f16, const void* sel_i32,
+                                     void* inter_f16, int top_k, int I, int H,
+                                     void* stream, char* err, int errlen);
+
+int coffin_moe_w4g128_down_decode(const void* dn_w4, const void* dn_gs,
+                                  const void* inter_f16, const void* sel_i32,
+                                  const void* wgt_f32, void* part_f32, void* out_f32,
+                                  int top_k, int H, int I, int mode,
+                                  void* stream, char* err, int errlen);
+
+// Fused MoE routed + shared expert decode (eliminates shared_gu + shared_dn + shared_gate_add launches!)
+int coffin_moe_w4g128_gu_silu_fused_decode(const void* gu_w4, const void* gu_gs,
+                                           const void* sh_gu_w4, const void* sh_gu_gs,
+                                           const void* x_f16, const void* sel_i32,
+                                           void* inter_f16, void* sh_inter_f16,
+                                           int top_k, int I, int H,
+                                           void* stream, char* err, int errlen);
+
+int coffin_moe_w4g128_down_fused_decode(const void* dn_w4, const void* dn_gs,
+                                        const void* sh_dn_w4, const void* sh_dn_gs,
+                                        const void* inter_f16, const void* sh_inter_f16,
+                                        const void* sel_i32, const void* wgt_f32,
+                                        const void* x_f32, const void* sh_gate_w_f32,
+                                        void* out_f32, int top_k, int H, int I,
+                                        void* stream, char* err, int errlen);
+
+// Single-expert W4G128 -> F32/F16 for tiny cnt experts in prefill
+int coffin_moe_w4g128_gu_silu_one_range(const void* gu_w4, const void* gu_gs,
+                                        const void* x_sorted_f16, void* inter_sorted_f16,
+                                        int e, int p0, int cnt, int I, int H,
+                                        void* stream, char* err, int errlen);
+
+int coffin_moe_w4g128_down_one_range(const void* dn_w4, const void* dn_gs,
+                                     const void* inter_sorted_f16, void* out_sorted_f32,
+                                     int e, int p0, int cnt, int H, int I,
+                                     void* stream, char* err, int errlen);
+
+// Batched multi-expert W4G128 -> F16 dequant (for L2-hot cublas prefill)
+int coffin_hc_write_gate_f32_tiled(const void* write_w_f32, const void* xn_f32,
+                                   void* inject_f32, int T, int hc, int hcH,
+                                   void* stream, char* err, int errlen);
+
+int coffin_hc_write_sigmoid_inplace(void* inject_f32, int n, float inv_hc,
+                                    void* stream, char* err, int errlen);
+
+int coffin_moe_shared_gate_silu_f16_from_f16(const void* gu_f16, void* inter_f16,
+                                             int T, int S,
+                                             void* stream, char* err, int errlen);
+
+int coffin_moe_w4g128_gu_silu_fused_decode_tpr32(const void* gu_w4, const void* gu_gs,
+                                                 const void* sh_gu_w4, const void* sh_gu_gs,
+                                                 const void* x_f16, const void* sel_i32,
+                                                 void* inter_f16, void* sh_inter_f16,
+                                                 int top_k, int I, int H,
+                                                 void* stream, char* err, int errlen);
+
+// ATG Pillar 1: Persistent 16-SM convex-hull fused HC inject+RMS+down+write+up_mix (+optional INT8 router+top8).
+// Requires exact 16-SM BI-V100 co-residency (grid=16, block=256, 1 block/SM).
+// `bar_ctrs` points to 4 uint32 device counters zero-initialized ONCE at startup;
+// `bar_target` increments by 16 on EVERY launch (wrap-safe modular comparison, zero resets!).
+int coffin_hc_inj_read_16sm_decode(
+    int do_inject, int do_rms, int do_router, int has_write,
+    const void* h_f32, float* x_f32, const float* inj_in_f32,
+    const float* gain_f32, float* xn_f32, void* xn_f16,
+    const void* down_w4, const void* down_gs, const float* write_f32,
+    void* low_f16, float* inj_out_f32,
+    const void* up_w4, const void* up_gs,
+    void* mix_f16, float* mix_f32,
+    const void* router_w_i8, const float* router_s_f32,
+    float* logits_f32, int32_t* sel_i32, float* wgt_f32,
+    uint32_t* bar_ctrs, uint32_t bar_target,
+    int hc, int H, int R, int E, int top_k, int norm_topk, float eps,
+    void* stream, char* err, int errlen);
+
+// High-occupancy 64-block (4 blocks/SM = 32 warps/SM) persistent HC+router decode fusion.
+int coffin_hc_inj_read_64blk_decode(
+    int do_inject, int do_rms, int do_router, int has_write,
+    const void* h_f32, float* x_f32, const float* inj_in_f32,
+    const float* gain_f32, float* xn_f32, void* xn_f16,
+    const void* down_w4, const void* down_gs, const float* write_f32,
+    void* low_f16, float* inj_out_f32,
+    const void* up_w4, const void* up_gs,
+    void* mix_f16, float* mix_f32,
+    const void* router_w_i8, const float* router_s_f32,
+    float* logits_f32, int32_t* sel_i32, float* wgt_f32,
+    uint32_t* bar_ctrs, uint32_t bar_target,
+    int hc, int H, int R, int E, int top_k, int norm_topk, float eps,
+    void* stream, char* err, int errlen);
+
+// Single-launch 64-block fused INT8 router logits + parallel top-8 softmax (saves 40 launches/tok!).
+int coffin_moe_router_i8_fused_64blk(
+    const void* router_w_i8, const float* router_s_f32, const float* x_f32,
+    float* logits_f32, int32_t* sel_i32, float* wgt_f32,
+    uint32_t* bar_ctr, uint32_t bar_target,
+    int E, int H, int top_k, int norm_topk,
+    void* stream, char* err, int errlen);
+
+// ATG chord-routing prefill helpers: batched W4G128 -> INT8 [K, N] transposed + per-row scale,
+// and chord-strided (ldc) w8a8 gu_silu -> INT8 epilogue.
+int coffin_dequant_w4g128_batch_to_i8_kn(
+    const void* w4_base, const void* gs_base, const int32_t* exp_ids, int B,
+    void* out_w_kn, void* out_scale, int N, int K,
+    void* stream, char* err, int errlen);
+
+int coffin_w8a8_gu_silu_quant_i8_range_ldc(
+    const void* c_i32, const float* x_s, const float* w_s,
+    int8_t* out_q, float* out_s, int p0, int cnt, int I, int ldc,
+    void* stream, char* err, int errlen);
+
+// Fused Qwen4 GDN decode: conv1d+silu + L2 norm + beta/g + delta + sigmoid RMSNorm -> f16!
+// Eliminates conv_delta_prologue_decode launch (30 launches/tok) and keeps q/k/v in shared mem.
+int coffin_conv_delta_rms_gated_sig_f16_decode(
+    const void* conv_w, const void* qkv, const void* b, const void* a,
+    const void* neg_expA, const void* dt_bias,
+    const void* conv_state_in, void* conv_state_out,
+    void* rec_state, const void* norm_w, const void* z,
+    void* out_f16, float qscale, int rep, int nv, int dk, int dv,
+    int kdim, float eps, void* stream, char* err, int errlen);
+
+int coffin_dequant_w4g128_batch_to_f16(const void* w4_base, const void* gs_base,
+                                       const int32_t* exp_ids, int B,
+                                       void* out_f16, int rows, int K,
+                                       void* stream, char* err, int errlen);
+
+// MoE W4G128 routed experts -- PREFILL (M>1, GPU-only counting sort + grouped W4 GEMM)
+int coffin_moe_build_groups(const void* sel_i32, const void* wgt_f32,
+                            const void* x_f16, const void* x_f32,
+                            void* counts_i32, void* offsets_i32, void* cursor_i32,
+                            void* pos_of_i32, void* x_sorted_f16, void* wgt_sorted_f32,
+                            int T, int E, int top_k, int H,
+                            void* stream, char* err, int errlen);
+
+int coffin_moe_w4g128_gu_silu_prefill(const void* gu_w4, const void* gu_gs,
+                                      const void* x_sorted_f16, const void* offsets_i32,
+                                      void* inter_sorted_f16,
+                                      int E, int I, int H,
+                                      void* stream, char* err, int errlen);
+
+int coffin_moe_w4g128_down_prefill(const void* dn_w4, const void* dn_gs,
+                                   const void* inter_sorted_f16, const void* offsets_i32,
+                                   void* out_sorted_f32,
+                                   int E, int H, int I,
+                                   void* stream, char* err, int errlen);
+
+int coffin_moe_scatter_reduce_f32(const void* out_sorted_f32, const void* pos_of_i32,
+                                  const void* wgt_f32, const void* x_f32,
+                                  const void* shared_gate_w, const void* shared_out_f32,
+                                  void* out_f32, int T, int top_k, int H,
+                                  void* stream, char* err, int errlen);
+
+// Fast W4G128 -> FP16 / INT8 per-row dequant for Tensor Core prefill fallback
+int coffin_dequant_w4g128_to_f16(const void* w4, const void* gs_f16,
+                                 void* out_f16, long long rows, long long K,
+                                 void* stream, char* err, int errlen);
+
+int coffin_dequant_w4g128_to_i8_per_row(const void* w4, const void* gs_f16,
+                                        void* out_i8, void* out_scale,
+                                        long long rows, long long K,
+                                        void* stream, char* err, int errlen);
+
+// Generalized GQA-8 decode (for Qwen4 nh=16, nkv=2, hd=256, rep=8)
+int coffin_attn_decode_gqa8_split(const void* q, const void* kc, const void* vc,
+                                  const void* ks, const void* vs,
+                                  const void* slots, void* part_acc, void* part_ml,
+                                  int n, int nh, int nkv, int hd, int split,
+                                  float scale, void* stream, char* err, int errlen);
+
+int coffin_attn_decode_short_gqa8_f16(const void* q, const void* gate,
+                                      const void* kc, const void* vc,
+                                      const void* ks, const void* vs,
+                                      const void* slots, void* out_f16,
+                                      int n, int nh, int nkv, int hd,
+                                      float scale, void* stream, char* err, int errlen);
+
+// PLE layer (layer 1): signed-sqrt gate + grouped norm + dilation=3 conv1d+SiLU + residual add
+int coffin_ple_gate_conv_add(const void* key_f32, const void* val_f32,
+                             const void* norm_key_f32, const void* norm_query_f32,
+                             const void* norm_conv_f32, const void* conv_w_f32,
+                             const void* conv_state_in, void* conv_state_out,
+                             void* gated_tmp, void* gnorm_tmp,
+                             void* x_f32, int T, int hc, int H,
+                             int conv_kernel, int conv_dilation, float eps,
+                             void* stream, char* err, int errlen);
+
+// Convert BF16 tensor [n] to F32 [n] on device
+int coffin_bf16_to_f32(const void* in_bf16, void* out_f32, long long n,
+                       void* stream, char* err, int errlen);
+
+// Fast half/f32 conversions
+int coffin_f16_to_f32(const void* in_f16, void* out_f32, long long n,
+                      void* stream, char* err, int errlen);
+
+int coffin_silu_mul_f16_to_bf16(const void* gate_f32, const void* up_f32,
+                                void* out_bf16, long long n,
+                                void* stream, char* err, int errlen);
+
+int coffin_quant_act_i8_from_f16(const void* x_f16, void* out_q, void* out_s,
+                                 int T, int K,
+                                 void* stream, char* err, int errlen);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

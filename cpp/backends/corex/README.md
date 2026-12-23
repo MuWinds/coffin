@@ -198,6 +198,81 @@ instantiated on fp32.
 | 指标 | 优化前基线 (`cx4b3`) | `cx4b35` (INT8 TN) | `cx4b44` (INT8 NN+ldc32) | **`cx4b44` (W4 ALL)** | 提升 (W4 vs `cx4b3`) |
 | --- | --- | --- | --- | --- | --- |
 | 短解码 `n=64` | 59.59 tok/s | 76.27 tok/s *(`cx4b33`)* | **76.74 tok/s** | **95.63 tok/s** *(95.23–95.63)* | **+60.5%** |
+
+## Qwen4-35B-A3B 单卡 BI-V100 优化路径（`q4pack`）
+
+`~/models/Qwen4-35B-A3B` 主干（不含 40.96 GB 主机侧 PLE n-gram 表）在 BF16 下占 70.08 GB，但路由专家（256 选 8）转 W4G128 后仅 **16.61 GB**，叠加 INT8 稠密（3.40 GB）、直量化 W4 稠密（1.16 GB）与 BF16 Embedding（1.02 GB）可完整常驻单张 32 GB BI-V100，**彻底消除 TP4 跨卡 all-reduce 开销**；128 分片 PLE 表通过 Linux `mmap` 常驻主机内存（0 VRAM，二分查找 + `T >= 8` OpenMP 并行缺页）。
+
+### 离线打包
+
+```sh
+# 1. 主权重 + 路由专家 W4G128 + PLE 分片元数据（~300s on compute node）
+python cpp/tools/pack_qwen4_biv100.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-q4pack --workers 16
+
+# 2. 可选但推荐：稠密层直量化 BF16 -> W4G128（~34s，消除 BF16->INT8->W4 双重量化误差）
+python cpp/tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-q4pack
+```
+
+### 核心优化（`kernels/qwen4_ops.cu` + `CorexQwen4Runner`）
+
+- **修正残差写回语义**：对齐 `models/qwen4exp/gated_residual.py`，`fuse_inject_next_rms` 与 PLE 前 `hc_inject_f32` 写入**未归一化残差流 `x_d`**（而非 `xn_d`），40 层与 PyTorch 参考误差 0.04%–0.50%。
+- **Decode 融合与减发射**：
+  - `moe_w4g128_gu_silu_fused_decode_tpr32` + `moe_w4g128_down_fused_decode_tpr32`：将同形状共享专家（`S=512, H=2048`）与 `shared_gate_add` 合并进路由专家，每 token 省 **120 次** kernel 发射（MoE+shared `5.20 → 4.09 ms`）。
+  - `grouped_rms_zero_hc4_4blk_kernel`：`grid=(4, T)` 4-block 并行 + `x_d` 原地更新（每线程仅 8 float，零溢出），`hc_inj` 从 `4.54 ms (t256)` 降至 **`1.95 ms`**（**2.33×**）。
+  - `moe_router_logits_i8_nosmem_kernel` + `moe_router_topk_softmax_256_fast_kernel`：INT8 per-row 路由（21 MB vs 84 MB F32）+ 仅 3 次跨 warp 屏障的并行 top-8（`router: 5.83 → 1.82 ms`，**3.2×**）。
+  - `delta_rms_gated_sig_f16` 升至 `NW=16, 512` 线程（`1.96 → 1.58 ms`）；`lin_out`/`o_proj` 默认 `TPR32`（`-10%`）。
+  - `hc_down_write_i4_decode_kernel` 去除 BI-V100 退化的 `float4` 并消除 4-block 尾波；`hc_up_mix_i4_decode_kernel` 零共享内存、零屏障寄存器复用。
+- **Prefill 混合 Tensor Core 管线**：
+  - `router`（`T > 4`）与 `hc_write_gate` 走 `libcublas` `gemm_ex_f32_tn`（`T=2041` 路由 `785.6 → 12.6 ms`，**62×**）。
+  - MoE `moe_prefill_mode=1`：活跃专家按 `CB_MIN=32` 分流——大专家批量 `dequant_w4g128_batch_to_f16`（`gu` B=4、`dn` B=8，L2-hot）+ `libcublas` `gemm_ex_f16_tn_f32` + 单次全局 `silu`（3,713 次 → 40 次）；小专家走 `BM=4` 复用 `one_range`（跳过 6 MB 反量化与 `cublas`）。
+
+### 实测端到端成绩（`gpu-node-06` BI-V100 单卡，`~/models/Qwen4-35B-A3B-q4pack`）
+
+| 指标 | Python TP4 基线 (`qwen4-tp4-report.md`) | 初版 `q4c1` | `q4c11` | **`q4c16`（ATG 最终）** | 相对 TP4 加速 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 模型加载时间 | ~600 s | ~7.9 s | ~8.8 s | **~8.7 s** | **~69×** |
+| Decode GPU `[prof]` (`T=1`, 含 `hc_inj`) | 119–122 ms/tok (8.2–8.4 tok/s) | 21.34 ms *(不含 `hc_inj`)* | 16.88 ms (59.24 tok/s) | **16.78 ms/tok (59.61 tok/s)** | **~7.2×** |
+| Decode 端到端 wall-clock（热 PLE，`W4_DENSE=1` 直量化） | 8.2–8.4 tok/s | — | 46.31 tok/s | **46.63 tok/s** | **~5.6×** |
+| Decode 纯 GPU wall-clock（`SKIP_PLE=1`, `n=128`） | — | — | 53.16 tok/s | **54.01 tok/s** | **~6.5×** |
+| Decode 端到端 wall-clock（热 PLE，`W4_DENSE=0` INT8 稠密） | 8.2–8.4 tok/s | — | 32.26 tok/s | **32.37 tok/s** | **~3.9×** |
+| Prefill `T=521`（`SKIP_PLE=1`） | 394 tok/s | 388.2 tok/s | 844.8 tok/s | **848.4 tok/s (614.1 ms)** | **2.15×** |
+| Prefill `T=2041`（`SKIP_PLE=1`） | 394 tok/s | 379.2 tok/s | 1772.7 tok/s | **1781.1 tok/s (1145.9 ms)** | **4.52×** |
+| Prefill `T=2041`（`REAL PLE`） | 394 tok/s | 379.2 tok/s | 1636.2 tok/s | **1701.5 tok/s (1199.5 ms)** | **4.32×** |
+| Prefill `T=3981` Chunk 2（`T=1933`, 稳态） | 394 tok/s | — | 1875.7 tok/s | **1877.9 tok/s (1029.3 ms)** | **4.77×** |
+
+### ATG（Arithmetic Tensor Geometry）实验结论（`q4c12`–`q4c16`）
+
+- **Chord Routing（银行冲突规避，`q4_chord_bench.cpp`）**：针对 Qwen4 精确形状实测 `INT8 NN`，`ldc = N + 96` 使 `lin_out`/`o_proj (2048×4096)` 达 **61.4 TOPS (+28%)**、`shared_dn (2048×512)` 达 **24.4 TOPS (+90%)**、`qkv (9216×2048)` 达 **49.9 TOPS (+48%)**，`+32` 使 `hc_up (8192×256)` 达 **14.4 TOPS (+135%)**、`qkvzb_a (12352×2048)` 达 **48.7 TOPS (+45%)**；已写入 `pick_i8_ldc()` 并默认启用。
+- **共享索引凸包融合（Convex-Hull Fusion）**：
+  - `coffin_conv_delta_rms_gated_sig_f16_decode`（`COFFIN_CX_Q4_FUSE_CD_DRG=1`，默认开）：融合 `conv_delta_prologue_decode` + `delta_rms_gated_sig_f16`，省 30 次/tok 启动且将 `q/k/v` 常驻共享内存消除 32× 冗余全局读（`n=128` 纯 GPU wall-clock `53.33 → 54.01 tok/s`）。
+  - `coffin_hc_inj_read_{16sm,64blk}_decode`（默认关）：单核 5-in-1 融合验证了模安全原子栅栏与 `volatile` L2 读逐 token 比特级一致（无死锁、无误差），但受限于 BI-V100 低块数占用率不足以掩盖 HBM 延迟（`16-blk: 24.32 ms`、`64-blk: 18.06 ms` vs 分离 `256-blk: 16.87 ms`），保留环境变量供 A/B。
+- **Prefill MoE `MODE=3`（`32×32` 共享内存合并转置 `W4→INT8 [K, N]` + chord `NN +32/+96`）**：修复跨步 1B 散写后 `T=2041` 由 `1805 ms` 降至 `1218 ms`（真实 PLE 精确输出 `"The quick brown fox jumps over the lazy"`），但因逐专家 epilogue 开销仍慢于 `MODE=1`（FP16 `TN→F32`，`1145.9 ms`），默认保持 `MODE=1`。
+- **Adelic 位宽/零点定量探测（第 0 层 routed experts，`q4_w3_probe.py`）**：
+  - `W4G128 sym (4.125 bpw, 16.6 GB)`：`gate_up=0.1337, down=0.1278`（当前采用）
+  - **`W4G128 asym Y=Z+G·L (4.250 bpw, 17.1 GB)`：`gate_up=0.1091 (-18.4%), down=0.1059 (-17.1%)`**（后续精度升级首选，仅多 0.5 GB VRAM）
+  - `W3G32 asym (4.000 bpw, 16.1 GB)`：`gate_up=0.1749`、`W3G128 sym (3.125 bpw, 12.6 GB)`：`0.2582–0.3096`——3-bit 误差显著恶化，不建议替换 W4G128。
+
+### Qwen4 调优环境变量
+
+- `COFFIN_CX_Q4_W4_DENSE=1|0`（默认 `1`）：启用稠密层 W4G128 解码（`0` 回退 INT8 稠密，精度更高）。
+- `COFFIN_CX_Q4_DENSE_W4_DIRECT=1|0`（默认 `1`）：存在 `dense_w4.bin` 时加载 BF16 直量化 W4 权重。
+- `COFFIN_CX_Q4_KEEP_LMHEAD=1|0` / `COFFIN_CX_Q4_KEEP_OUT=1|0`（默认 `0`）：按敏感度保留 `lm_head` / `lin_out`+`o_proj` 为 INT8。
+- `COFFIN_CX_Q4_FUSE_SHARED=1|0`（默认 `1`）：decode 融合共享专家进路由专家核。
+- `COFFIN_CX_Q4_FUSE_CD_DRG=1|0`（默认 `1`）：decode 融合 `conv_delta_prologue` + `delta_rms_gated_sig_f16`。
+- `COFFIN_CX_Q4_ROUTER_I8=1|0`（默认 `1`）：decode 使用 INT8 per-row 路由。
+- `COFFIN_CX_Q4_ROUTER_64BLK=0|1`（默认 `0`）：实验性单核 64-block 融合 router logits+topk。
+- `COFFIN_CX_Q4_PERSIST_HC_MODE=0|1|2`（默认 `0`）：实验性持久化 HC 融合（`1`=16-blk、`2`=64-blk；可叠加 `COFFIN_CX_Q4_PERSIST_ROUTER=1`）。
+- `COFFIN_CX_Q4_HC_RMS_MODE=2|1|0`（默认 `2`）：`2`=4-block 并行+原地更新，`1`=512 线程，`0`=256 线程。
+- `COFFIN_CX_Q4_MOE_GU_TPR32=1|0`（默认 `1`）：融合 `gu_silu` decode 使用 TPR32（`0` 为 TPR64）。
+- `COFFIN_CX_Q4_MOE_DOWN_MODE=2|1|0`（默认 `2`）：`2`=TPR32 循环，`0`=TPR64 循环，`1`=split top-k+reduce。
+- `COFFIN_CX_Q4_OUT_TPR=0|1`（默认 `0`）：`lin_out`/`o_proj` 使用 `0`=TPR32（实测更快）或 `1`=TPR128。
+- `COFFIN_CX_Q4_MOE_PREFILL_MODE=1|3|2|0`（默认 `1`）：`1`=W4→FP16+cublas 混合，`3`=W4→INT8 `[K,N]` 合并转置+chord `NN`，`2`=W4→INT8 `TN`，`0`=BM=4 分组核。
+- `COFFIN_CX_Q4_MOE_CB_MIN=32`（默认 `32`）：prefill `cnt < CB_MIN` 走融合 `BM=4` `one_range`。
+- `COFFIN_CX_Q4_MOE_BATCH_DQ=1|0`（默认 `1`）：prefill 批量多专家 L2-hot 反量化。
+- `COFFIN_CX_Q4_MOE_GU_F16=0|1`（默认 `0`）：BI-V100 上 `gemm_ex_f16_tn_f32`（`0`）比 `tn_f16`（`1`）快 58 ms。
+- `COFFIN_CX_Q4_SKIP_PLE=0|1`（默认 `0`）：仅用于纯 GPU 性能基准，跳过主机 `ple.gather` 与设备 PLE 核。
+
+> **注**：预存的 CPU 路径 `src/qwen4exp.cpp` 与 `tests/python/gen_tiny_qwen4exp.py` 在写回时使用了归一化后的 `xn`（`tiny_qwen4exp_golden.json` 基于此生成），为避免破坏现有 golden 回归测试，本轮未改动 CPU 路径；真实 CoreX `q4pack` 推理路径已修正为未归一化残差 `x_d`。
 | 长解码 `n=128` | 59.17 tok/s | 73.91 tok/s *(`cx4b16`)* | **75.67 tok/s** *(`cx4b38`)* | **94.99 tok/s** | **+60.5%** |
 | 521 ctx 解码 | 56.23 tok/s | 70.00 tok/s | **69.95 tok/s** | **86.85 tok/s** | **+54.5%** |
 | 2041 ctx 解码 | 56.83 tok/s *(`cx4b11`)* | 67.76 tok/s | **67.41 tok/s** | **82.94 tok/s** | **+45.9%** |

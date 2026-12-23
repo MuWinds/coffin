@@ -11,6 +11,7 @@
 #include "coffin/qwen4exp.hpp"
 
 #include "coffin/backend.hpp"
+#include "coffin/backend_accel.hpp"
 #include "coffin/kv_cache.hpp"
 #include "coffin/model.hpp"
 #include "coffin/ops.hpp"
@@ -20,13 +21,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace coffin {
 
@@ -293,6 +304,345 @@ struct Qwen4Exp::Impl {
 
   std::vector<float> cos_table, sin_table;  // [max_seq, rotary_dim]
   bool paging_enabled = false;
+
+  // ---- Fast q4pack mode (single-card BI-V100 CoreX) ----
+  bool is_q4pack = false;
+  std::vector<uint8_t> dense_blob;     // holds dense.bin (~3.3 GB)
+  std::vector<uint8_t> dense_w4_blob;  // optional direct BF16->W4G128 dense_w4.bin (~1.15 GB)
+  Qwen4DeviceSpec dev_spec;
+  std::unique_ptr<Qwen4DeviceRunner> dev_runner;
+  bool dev_runner_tried = false;
+
+  // Host-mmap'd PLE n-gram table (0 VRAM, exact splitmix64/eos-segmented gather).
+  struct PleShard {
+    std::string file;
+    int64_t offset = 0;
+    int64_t bytes = 0;
+    int64_t rows = 0;
+    int64_t dim = 0;
+    int64_t row_start = 0;
+#if defined(__linux__) || defined(__APPLE__)
+    int fd = -1;
+    void* map_base = nullptr;
+    size_t map_len = 0;
+    const uint16_t* data = nullptr;
+#endif
+  };
+  struct PleState {
+    bool enabled = false;
+    int layer_idx = -1;
+    int64_t eos_token_id = 0;
+    int ngram_size = 3;
+    int heads_per_ngram = 8;
+    int ngram_heads = 16;
+    int context_len = 2;
+    int ple_dim = 0;
+    int row_dim = 0;
+    std::vector<int64_t> multipliers;
+    std::vector<int64_t> head_offsets;
+    std::vector<int64_t> head_vocab_sizes;
+    std::vector<PleShard> shards;
+    std::vector<std::vector<int64_t>> contexts;  // [rows][context_len]
+    std::vector<uint16_t> gather_buf;
+
+    ~PleState() {
+#if defined(__linux__) || defined(__APPLE__)
+      for (auto& s : shards) {
+        if (s.map_base && s.map_base != MAP_FAILED) munmap(s.map_base, s.map_len);
+        if (s.fd >= 0) close(s.fd);
+      }
+#endif
+    }
+
+    const uint16_t* lookup_row(int64_t global_row) const {
+      if (shards.empty()) return nullptr;
+      auto it = std::upper_bound(
+          shards.begin(), shards.end(), global_row,
+          [](int64_t r, const PleShard& s) { return r < s.row_start; });
+      if (it == shards.begin()) return nullptr;
+      --it;
+      if (global_row >= it->row_start && global_row < it->row_start + it->rows) {
+#if defined(__linux__) || defined(__APPLE__)
+        if (it->data) return it->data + (global_row - it->row_start) * it->dim;
+#endif
+      }
+      return nullptr;
+    }
+
+    // Gather [T, ple_dim] BF16 for a token chunk, updating per-row context.
+    const uint16_t* gather(int row, const std::vector<int>& tokens) {
+      if (!enabled) return nullptr;
+      const int T = static_cast<int>(tokens.size());
+      auto& ctx = contexts[row];
+      if (static_cast<int>(ctx.size()) != context_len) ctx.assign(context_len, eos_token_id);
+
+      std::vector<int64_t> hist;
+      hist.reserve(context_len + T);
+      for (int64_t v : ctx) hist.push_back(v);
+      for (int t : tokens) hist.push_back(static_cast<int64_t>(t));
+
+      const int L = static_cast<int>(hist.size());
+      // Exact shift_right_ignore_eos matching models/qwen4exp/ngram.py
+      std::vector<int64_t> seg_start(L, 0);
+      int64_t last_eos = -1;
+      for (int i = 0; i < L; ++i) {
+        seg_start[i] = last_eos + 1;
+        if (hist[i] == eos_token_id) last_eos = i;
+      }
+
+      gather_buf.assign(static_cast<size_t>(T) * ple_dim, 0);
+      // Parallelize random NFS shard page faults for prefill (T >= 8).
+      #pragma omp parallel for if (T >= 8) schedule(static)
+      for (int t = 0; t < T; ++t) {
+        const int i = context_len + t;
+        const int64_t pos_in_seg = i - seg_start[i];
+        int64_t shifted[8] = {0};
+        for (int sh = 0; sh < ngram_size; ++sh) {
+          shifted[sh] = (pos_in_seg >= sh && i - sh >= 0) ? hist[i - sh] : eos_token_id;
+        }
+        uint16_t* dst = gather_buf.data() + static_cast<size_t>(t) * ple_dim;
+        for (int ng = 2; ng <= ngram_size; ++ng) {
+          int64_t mixed = shifted[0] * multipliers[0];
+          for (int p = 1; p < ng; ++p) mixed ^= (shifted[p] * multipliers[p]);
+          const int h0 = (ng - 2) * heads_per_ngram;
+          for (int k = 0; k < heads_per_ngram; ++k) {
+            const int h = h0 + k;
+            const int64_t vsize = head_vocab_sizes[h];
+            int64_t rem = mixed % vsize;
+            if (rem < 0) rem += vsize;
+            const int64_t grow = rem + head_offsets[h];
+            const uint16_t* src = lookup_row(grow);
+            if (src) {
+              std::memcpy(dst + static_cast<size_t>(h) * row_dim, src,
+                          static_cast<size_t>(row_dim) * sizeof(uint16_t));
+            }
+          }
+        }
+      }
+      // Update context to last context_len tokens.
+      for (int k = 0; k < context_len; ++k) {
+        ctx[k] = hist[L - context_len + k];
+      }
+      return gather_buf.data();
+    }
+
+    void reset_row(int row) {
+      if (row >= 0 && row < static_cast<int>(contexts.size())) {
+        contexts[row].assign(context_len, eos_token_id);
+      }
+    }
+  };
+  PleState ple;
+
+  void load_q4pack(const std::string& dir, const Qwen4ExpConfig& c) {
+    is_q4pack = true;
+    cfg = c;
+    model_dir = dir;
+    Json m = Json::parse_file(dir + "/manifest.json");
+    if (m.get_string("format", "") != "coffin-qwen4-q4pack-v1") {
+      throw std::runtime_error("Qwen4Exp: unsupported q4pack format in " + dir);
+    }
+    const Json& tensors = m["tensors"];
+
+    // Load dense.bin in one sequential read (~3.3 GB).
+    const std::string dense_path = dir + "/dense.bin";
+    std::ifstream in(dense_path, std::ios::binary | std::ios::ate);
+    if (!in) throw std::runtime_error("Qwen4Exp: cannot open " + dense_path);
+    const size_t dsz = static_cast<size_t>(in.tellg());
+    in.seekg(0, std::ios::beg);
+    dense_blob.resize(dsz);
+    if (!in.read(reinterpret_cast<char*>(dense_blob.data()), static_cast<std::streamsize>(dsz))) {
+      throw std::runtime_error("Qwen4Exp: short read on " + dense_path);
+    }
+
+    // Optional direct BF16->W4G128 dense weights (eliminates BF16->INT8->W4 double quantization!)
+    bool has_direct_w4 = false;
+    Json dw4_tensors;
+    const std::string dw4_manifest_path = dir + "/dense_w4_manifest.json";
+    const std::string dw4_bin_path = dir + "/dense_w4.bin";
+    const char* dw4_env = std::getenv("COFFIN_CX_Q4_DENSE_W4_DIRECT");
+    const bool want_direct_w4 = !(dw4_env && (*dw4_env == '0' || *dw4_env == 'f' || *dw4_env == 'F'));
+    if (want_direct_w4 && std::filesystem::exists(dw4_manifest_path) &&
+        std::filesystem::exists(dw4_bin_path)) {
+      Json dm = Json::parse_file(dw4_manifest_path);
+      if (dm.get_string("format", "") == "coffin-qwen4-dense-w4-v1") {
+        std::ifstream win(dw4_bin_path, std::ios::binary | std::ios::ate);
+        if (win) {
+          const size_t wsz = static_cast<size_t>(win.tellg());
+          win.seekg(0, std::ios::beg);
+          dense_w4_blob.resize(wsz);
+          if (win.read(reinterpret_cast<char*>(dense_w4_blob.data()), static_cast<std::streamsize>(wsz))) {
+            dw4_tensors = dm["tensors"];
+            has_direct_w4 = true;
+          }
+        }
+      }
+    }
+
+    auto ptr_of = [&](const std::string& name) -> const void* {
+      const Json& e = tensors[name];
+      const size_t off = static_cast<size_t>(e["offset"].as_int64());
+      return dense_blob.data() + off;
+    };
+    auto f32_of = [&](const std::string& name) -> const float* {
+      return static_cast<const float*>(ptr_of(name));
+    };
+    auto lin_of = [&](const std::string& name) -> Qwen4LinearRef {
+      Qwen4LinearRef r;
+      const Json& qe = tensors[name + ".q"];
+      r.q = static_cast<const int8_t*>(ptr_of(name + ".q"));
+      r.s = f32_of(name + ".s");
+      r.n = qe["shape"][0].as_int64();
+      r.k = qe["shape"][1].as_int64();
+      if (has_direct_w4 && dw4_tensors.contains(name + ".w4") && dw4_tensors.contains(name + ".gs")) {
+        r.w4 = reinterpret_cast<const uint32_t*>(
+            dense_w4_blob.data() + static_cast<size_t>(dw4_tensors[name + ".w4"]["offset"].as_int64()));
+        r.w4_gs = reinterpret_cast<const uint16_t*>(
+            dense_w4_blob.data() + static_cast<size_t>(dw4_tensors[name + ".gs"]["offset"].as_int64()));
+      }
+      return r;
+    };
+    auto hc_of = [&](const std::string& prefix, bool has_write) -> Qwen4HyperRef {
+      Qwen4HyperRef h;
+      h.gain = f32_of(prefix + "gain");
+      h.down = lin_of(prefix + "down");
+      h.up = lin_of(prefix + "up");
+      h.has_write = has_write;
+      if (has_write) h.write = f32_of(prefix + "write");
+      return h;
+    };
+
+    dev_spec.hidden = c.hidden_size;
+    dev_spec.vocab = c.vocab_size;
+    dev_spec.num_layers = c.num_hidden_layers;
+    dev_spec.hc_count = c.hc_count;
+    dev_spec.hc_lowrank = c.hc_lowrank;
+    dev_spec.nh = c.num_attention_heads;
+    dev_spec.nkv = c.num_key_value_heads;
+    dev_spec.hd = c.head_dim;
+    dev_spec.rotary_dim = c.rotary_dim;
+    dev_spec.rms_eps = c.rms_norm_eps;
+    dev_spec.attn_scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
+    dev_spec.embed_bf16 = static_cast<const uint16_t*>(ptr_of("embed_tokens"));
+    dev_spec.lm_head = lin_of("lm_head");
+    dev_spec.terminal = hc_of("terminal.", false);
+    dev_spec.experts_w4_path = dir + "/experts_w4.bin";
+    dev_spec.experts_gu_w4_off.resize(c.num_hidden_layers);
+    dev_spec.experts_gu_gs_off.resize(c.num_hidden_layers);
+    dev_spec.experts_dn_w4_off.resize(c.num_hidden_layers);
+    dev_spec.experts_dn_gs_off.resize(c.num_hidden_layers);
+
+    int full_idx = 0, lin_idx = 0;
+    full_pool_of_layer.clear();
+    dev_spec.layers.resize(c.num_hidden_layers);
+    for (int li = 0; li < c.num_hidden_layers; ++li) {
+      const std::string p = "l" + std::to_string(li) + ".";
+      Qwen4DeviceLayer& dl = dev_spec.layers[li];
+      dl.is_linear = (c.layer_types[li] == "linear_attention");
+      dl.attn_hc = hc_of(p + "ahc.", true);
+      dl.mlp_hc = hc_of(p + "mhc.", true);
+      if (dl.is_linear) {
+        dl.qkvzb_a = lin_of(p + "qkvzb_a");
+        dl.lin_out = lin_of(p + "lin_out");
+        dl.lin_norm = f32_of(p + "lin_norm");
+        dl.conv_w = f32_of(p + "conv_w");
+        dl.neg_expA = f32_of(p + "neg_expA");
+        dl.dt_bias = f32_of(p + "dt_bias");
+        dl.num_k = c.linear_num_key_heads;
+        dl.num_v = c.linear_num_value_heads;
+        dl.dk = c.linear_key_head_dim;
+        dl.dv = c.linear_value_head_dim;
+        dl.kernel = c.linear_conv_kernel_dim;
+        dl.kdim = c.key_dim;
+        dl.vdim = c.value_dim;
+        dl.conv_dim = c.conv_dim;
+        dl.qscale = 1.0f / std::sqrt(static_cast<float>(dl.dk));
+        dl.sigmoid_gate = ((c.output_gate_type.empty() ? c.hidden_act : c.output_gate_type) == "sigmoid");
+        dl.state_idx = lin_idx++;
+        dl.pool_idx = -1;
+        full_pool_of_layer.push_back(-1);
+      } else {
+        dl.qkv = lin_of(p + "qkv");
+        dl.o_proj = lin_of(p + "o_proj");
+        dl.q_norm = f32_of(p + "q_norm");
+        dl.k_norm = f32_of(p + "k_norm");
+        dl.pool_idx = full_idx++;
+        dl.state_idx = -1;
+        full_pool_of_layer.push_back(dl.pool_idx);
+      }
+      dl.router = f32_of(p + "router");
+      dl.shared_gu = lin_of(p + "shared_gu");
+      dl.shared_down = lin_of(p + "shared_down");
+      dl.shared_gate = f32_of(p + "shared_gate");
+      dl.E = c.num_experts;
+      dl.top_k = c.num_experts_per_tok;
+      dl.I = c.moe_intermediate_size;
+      dl.S = c.shared_expert_intermediate_size;
+      dl.norm_topk_prob = c.norm_topk_prob;
+      dev_spec.experts_gu_w4_off[li] = tensors[p + "exp.gu_w4"]["offset"].as_int64();
+      dev_spec.experts_gu_gs_off[li] = tensors[p + "exp.gu_gs"]["offset"].as_int64();
+      dev_spec.experts_dn_w4_off[li] = tensors[p + "exp.dn_w4"]["offset"].as_int64();
+      dev_spec.experts_dn_gs_off[li] = tensors[p + "exp.dn_gs"]["offset"].as_int64();
+    }
+    n_linear = lin_idx;
+    dev_spec.n_linear = lin_idx;
+    dev_spec.n_full = full_idx;
+
+    // PLE metadata + mmap'd host shards
+    if (m.contains("ple") && m["ple"].is_object() && m["ple"].contains("layer_idx")) {
+      const Json& pj = m["ple"];
+      const int pli = pj["layer_idx"].as_int();
+      const std::string pp = "l" + std::to_string(pli) + ".ple.";
+      ple.enabled = true;
+      ple.layer_idx = pli;
+      ple.eos_token_id = pj["eos_token_id"].as_int64();
+      ple.ngram_size = pj["ngram_size"].as_int();
+      ple.heads_per_ngram = pj["heads_per_ngram"].as_int();
+      ple.ngram_heads = (ple.ngram_size - 1) * ple.heads_per_ngram;
+      ple.context_len = ple.ngram_size - 1;
+      ple.ple_dim = pj["ple_embed_dim"].as_int();
+      ple.row_dim = pj["dim"].as_int();
+      for (const Json& v : pj["layer_multipliers"].items()) ple.multipliers.push_back(v.as_int64());
+      for (const Json& v : pj["head_offsets"].items()) ple.head_offsets.push_back(v.as_int64());
+      for (const Json& v : pj["head_vocab_sizes"].items()) ple.head_vocab_sizes.push_back(v.as_int64());
+      for (const Json& sj : pj["shards"].items()) {
+        PleShard s;
+        s.file = sj["file"].as_string();
+        s.offset = sj["offset"].as_int64();
+        s.bytes = sj["bytes"].as_int64();
+        s.rows = sj["rows"].as_int64();
+        s.dim = sj["dim"].as_int64();
+        s.row_start = sj["row_start"].as_int64();
+#if defined(__linux__) || defined(__APPLE__)
+        s.fd = open(s.file.c_str(), O_RDONLY);
+        if (s.fd < 0) throw std::runtime_error("Qwen4Exp PLE: cannot open shard " + s.file);
+        const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        const size_t map_off = (static_cast<size_t>(s.offset) / page) * page;
+        const size_t delta = static_cast<size_t>(s.offset) - map_off;
+        s.map_len = delta + static_cast<size_t>(s.bytes);
+        s.map_base = mmap(nullptr, s.map_len, PROT_READ, MAP_SHARED, s.fd, static_cast<off_t>(map_off));
+        if (s.map_base == MAP_FAILED) {
+          close(s.fd);
+          s.fd = -1;
+          throw std::runtime_error("Qwen4Exp PLE: mmap failed for " + s.file);
+        }
+        s.data = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(s.map_base) + delta);
+#endif
+        ple.shards.push_back(std::move(s));
+      }
+      dev_spec.ple.enabled = true;
+      dev_spec.ple.layer_idx = pli;
+      dev_spec.ple.key_proj = lin_of(pp + "key_proj");
+      dev_spec.ple.value_proj = lin_of(pp + "value_proj");
+      dev_spec.ple.norm_key = f32_of(pp + "norm_key");
+      dev_spec.ple.norm_query = f32_of(pp + "norm_query");
+      dev_spec.ple.norm_conv = f32_of(pp + "norm_conv");
+      dev_spec.ple.conv_w = f32_of(pp + "conv_w");
+      dev_spec.ple.ple_dim = ple.ple_dim;
+      dev_spec.ple.conv_kernel = pj["conv_kernel_size"].as_int();
+      dev_spec.ple.conv_dilation = pj["conv_dilation"].as_int();
+    }
+  }
 };
 
 namespace {
@@ -464,13 +814,17 @@ void Qwen4Exp::build(Impl& im, const Qwen4ExpConfig& cfg, WeightStore weights,
     layer.shared_down = lw(weights, p + "mlp.shared_expert.down_proj.weight");
     layer.shared_gate_w = wt(weights, p + "mlp.shared_expert_gate.weight").to_f32_vec();
 
-    // Routed expert stacks. Prefer fused 3-D checkpoint tensors; fall back to
-    // per-expert entries if present.
+    // Routed expert stacks. Prefer fused 3-D checkpoint tensors (with or without .weight suffix).
     const std::string gu3 = p + "mlp.experts.gate_up_proj.weight";
     const std::string dn3 = p + "mlp.experts.down_proj.weight";
+    const std::string gu3_nw = p + "mlp.experts.gate_up_proj";
+    const std::string dn3_nw = p + "mlp.experts.down_proj";
     if (weights.has(gu3) || weights.has("model.language_model." + gu3.substr(6))) {
       layer.gu_stack = wt(weights, gu3).to_f32_vec();
       layer.down_stack = wt(weights, dn3).to_f32_vec();
+    } else if (weights.has(gu3_nw) || weights.has("model.language_model." + gu3_nw.substr(6))) {
+      layer.gu_stack = wt(weights, gu3_nw).to_f32_vec();
+      layer.down_stack = wt(weights, dn3_nw).to_f32_vec();
     } else {
       layer.gu_stack.assign(static_cast<size_t>(layer.E) * 2 * layer.I * H, 0.0f);
       layer.down_stack.assign(static_cast<size_t>(layer.E) * H * layer.I, 0.0f);
@@ -634,6 +988,11 @@ Qwen4Exp::Qwen4Exp(const std::string& model_dir, int max_seq, bool quant, int ro
                        : root;
   Qwen4ExpConfig cfg = Qwen4ExpConfig::from_json(tc);
 
+  if (std::filesystem::exists(model_dir + "/manifest.json")) {
+    impl_->load_q4pack(model_dir, cfg);
+    return;
+  }
+
   WeightStore ws = load_weights(model_dir, quant, {"model.", "model.language_model."});
   build(*impl_, cfg, std::move(ws), model_dir, max_seq, rows);
 }
@@ -677,15 +1036,17 @@ void Qwen4Exp::enable_paging(int num_blocks, int block_size, int rows) {
     im.mtp->seq_len = 0;
   }
 
-  im.linear_states.assign(static_cast<size_t>(im.rows) * static_cast<size_t>(im.n_linear),
-                          Impl::LinearState{});
-  for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
-    const Q4Gdn& g = im.layers[li].gdn;
-    if (im.layers[li].type != "linear_attention") continue;
-    for (int r = 0; r < im.rows; ++r) {
-      Impl::LinearState& st = im.linear_states[r * im.n_linear + g.state_idx];
-      st.conv.assign(static_cast<size_t>(g.conv_dim) * (g.kernel - 1), 0.0f);
-      st.recurrent.assign(static_cast<size_t>(g.num_v) * g.dk * g.dv, 0.0f);
+  if (!im.is_q4pack) {
+    im.linear_states.assign(static_cast<size_t>(im.rows) * static_cast<size_t>(im.n_linear),
+                            Impl::LinearState{});
+    for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
+      const Q4Gdn& g = im.layers[li].gdn;
+      if (im.layers[li].type != "linear_attention") continue;
+      for (int r = 0; r < im.rows; ++r) {
+        Impl::LinearState& st = im.linear_states[r * im.n_linear + g.state_idx];
+        st.conv.assign(static_cast<size_t>(g.conv_dim) * (g.kernel - 1), 0.0f);
+        st.recurrent.assign(static_cast<size_t>(g.num_v) * g.dk * g.dv, 0.0f);
+      }
     }
   }
 
@@ -712,6 +1073,22 @@ void Qwen4Exp::enable_paging(int num_blocks, int block_size, int rows) {
   }
 
   im.paging_enabled = true;
+
+  if (im.is_q4pack) {
+    im.ple.contexts.assign(im.rows, std::vector<int64_t>(im.ple.context_len, im.ple.eos_token_id));
+    im.dev_spec.max_seq = im.max_seq;
+    im.dev_spec.rows = im.rows;
+    im.dev_spec.cos_table = im.cos_table.data();
+    im.dev_spec.sin_table = im.sin_table.data();
+    im.dev_spec.kv = im.kv.get();
+    im.dev_runner.reset();
+    im.dev_runner_tried = true;
+    std::string err;
+    im.dev_runner = create_corex_qwen4_runner(backend(), im.dev_spec, &err);
+    if (!im.dev_runner) {
+      throw std::runtime_error("Qwen4Exp q4pack requires CoreX backend: " + err);
+    }
+  }
 }
 
 PagedKVCache* Qwen4Exp::paged_kv() { return impl_->kv.get(); }
@@ -721,12 +1098,16 @@ void Qwen4Exp::reset() {
   for (int r = 0; r < im.rows; ++r) {
     if (im.kv) im.kv->reset_row_table(r);
     if (im.mtp && im.mtp->kv) im.mtp->kv->reset_row_table(r);
-    for (int j = 0; j < im.n_linear; ++j) {
-      Impl::LinearState& st = im.linear_states[r * im.n_linear + j];
-      std::fill(st.conv.begin(), st.conv.end(), 0.0f);
-      std::fill(st.recurrent.begin(), st.recurrent.end(), 0.0f);
+    im.ple.reset_row(r);
+    if (!im.is_q4pack) {
+      for (int j = 0; j < im.n_linear; ++j) {
+        Impl::LinearState& st = im.linear_states[r * im.n_linear + j];
+        std::fill(st.conv.begin(), st.conv.end(), 0.0f);
+        std::fill(st.recurrent.begin(), st.recurrent.end(), 0.0f);
+      }
     }
   }
+  if (im.dev_runner) im.dev_runner->reset_all();
   if (im.mtp) im.mtp->seq_len = 0;
 }
 
@@ -735,11 +1116,15 @@ void Qwen4Exp::reset_row(int row) {
   if (row < 0 || row >= im.rows) throw std::out_of_range("Qwen4Exp::reset_row: row out of range");
   if (im.kv) im.kv->reset_row_table(row);
   if (im.mtp && im.mtp->kv) im.mtp->kv->reset_row_table(row);
-  for (int j = 0; j < im.n_linear; ++j) {
-    Impl::LinearState& st = im.linear_states[row * im.n_linear + j];
-    std::fill(st.conv.begin(), st.conv.end(), 0.0f);
-    std::fill(st.recurrent.begin(), st.recurrent.end(), 0.0f);
+  im.ple.reset_row(row);
+  if (!im.is_q4pack) {
+    for (int j = 0; j < im.n_linear; ++j) {
+      Impl::LinearState& st = im.linear_states[row * im.n_linear + j];
+      std::fill(st.conv.begin(), st.conv.end(), 0.0f);
+      std::fill(st.recurrent.begin(), st.recurrent.end(), 0.0f);
+    }
   }
+  if (im.dev_runner) im.dev_runner->reset_row(row);
   if (im.mtp) im.mtp->seq_len = 0;
 }
 
@@ -905,6 +1290,15 @@ VerifyResult Qwen4Exp::run_forward(const ForwardRequest& req, int keep, bool wan
   if (req.slot_row == nullptr) throw std::runtime_error("Qwen4Exp::forward: slot_row is null");
   if (req.mm && req.mm->has_image()) {
     throw std::runtime_error("Qwen4Exp::forward: 多模态输入尚未移植，当前仅支持纯文本");
+  }
+
+  if (im.is_q4pack && im.dev_runner) {
+    static const bool skip_ple = []() {
+      const char* v = std::getenv("COFFIN_CX_Q4_SKIP_PLE");
+      return v && (*v == '1' || *v == 't' || *v == 'T' || *v == 'y' || *v == 'Y');
+    }();
+    const uint16_t* ple_emb = (im.ple.enabled && !skip_ple) ? im.ple.gather(req.row, req.tokens) : nullptr;
+    return im.dev_runner->run(req, keep, want_hidden, ple_emb);
   }
 
   const Qwen4ExpConfig& c = im.cfg;

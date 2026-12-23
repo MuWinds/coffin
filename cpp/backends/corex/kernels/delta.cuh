@@ -395,7 +395,7 @@ inline void launch_delta(const float* q, const float* k, const float* v,
 //   sep_warp4 + rms_gated = 27.87 us/layer (0.669 ms/tok)
 //   fused_WAY4_nc8_nw16_t512 = 21.10 us/layer (0.506 ms/tok)
 // 1 block/head（512 线程 = 16 warps）覆盖整个 dv=128，零 d_out 落盘、省 24 次启动。
-template <int WAY, int NCOL, int IPER, int NW>
+template <int WAY, int NCOL, int IPER, int NW, bool SIGMOID_GATE = false>
 __global__ void delta_rms_gated_bf16_kernel(const float* __restrict__ q,
                                             const float* __restrict__ k,
                                             const float* __restrict__ v,
@@ -467,8 +467,9 @@ __global__ void delta_rms_gated_bf16_kernel(const float* __restrict__ q,
   const float inv = red[0];
   for (int d = static_cast<int>(threadIdx.x); d < dv; d += static_cast<int>(blockDim.x)) {
     const float gv = z[static_cast<size_t>(head) * dv + d];
-    const float silu = gv / (1.f + __expf(-gv));
-    const float yv = out_sh[d] * inv * norm_w[d] * silu;
+    const float sig = 1.f / (1.f + __expf(-gv));
+    const float gate_v = SIGMOID_GATE ? sig : (gv * sig);
+    const float yv = out_sh[d] * inv * norm_w[d] * gate_v;
     const uint32_t u = __float_as_uint(yv);
     out_bf16[static_cast<size_t>(head) * dv + d] =
         static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
@@ -477,7 +478,7 @@ __global__ void delta_rms_gated_bf16_kernel(const float* __restrict__ q,
 
 // Direct FP16 (with subnormal FTZ) variant for ATG INT4-g128 __hfma2 lin_out:
 // eliminates all 24 bf16_to_f16 kernel launches (~0.29 ms/tok saved!).
-template <int WAY, int NCOL, int IPER, int NW>
+template <int WAY, int NCOL, int IPER, int NW, bool SIGMOID_GATE = false>
 __global__ void delta_rms_gated_f16_kernel(const float* __restrict__ q,
                                            const float* __restrict__ k,
                                            const float* __restrict__ v,
@@ -549,8 +550,9 @@ __global__ void delta_rms_gated_f16_kernel(const float* __restrict__ q,
   const float inv = red[0];
   for (int d = static_cast<int>(threadIdx.x); d < dv; d += static_cast<int>(blockDim.x)) {
     const float gv = z[static_cast<size_t>(head) * dv + d];
-    const float silu = gv / (1.f + __expf(-gv));
-    const float yv = out_sh[d] * inv * norm_w[d] * silu;
+    const float sig = 1.f / (1.f + __expf(-gv));
+    const float gate_v = SIGMOID_GATE ? sig : (gv * sig);
+    const float yv = out_sh[d] * inv * norm_w[d] * gate_v;
     out_f16[static_cast<size_t>(head) * dv + d] =
         __float2half(fabsf(yv) < 6.103515625e-5f ? 0.f : yv);
   }
