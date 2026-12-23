@@ -182,6 +182,7 @@ struct Qwen4DeviceSpec {
   int rotary_dim = 0;
   int max_seq = 0;
   int rows = 1;
+  int tp_world = 1;  // 1=single-card; 2 or 4=single-process multi-GPU TP
   int n_linear = 0;
   int n_full = 0;
   float rms_eps = 1e-6f;

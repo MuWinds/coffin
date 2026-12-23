@@ -1093,6 +1093,67 @@ __global__ void moe_w4g128_down_fused_decode_tpr32_kernel(
   if (d < H && lane == 0) out_f32[d] = total;
 }
 
+// Fast TPR=16 specialization for I=128 (TP4: k8=16, ng=1 -> 100% lane utilization, 2x fewer warps!).
+template <int BLOCK_TH>
+__global__ void moe_w4g128_down_fused_decode_tpr16_kernel(
+    const uint32_t* __restrict__ dn_w4,
+    const __half* __restrict__ dn_gs,
+    const uint32_t* __restrict__ sh_dn_w4,
+    const __half* __restrict__ sh_dn_gs,
+    const __half* __restrict__ inter_f16,
+    const __half* __restrict__ sh_inter_f16,
+    const int32_t* __restrict__ sel,
+    const float* __restrict__ wgt,
+    const float* __restrict__ x_f32,
+    const float* __restrict__ sh_gate_w_f32,
+    float* __restrict__ out_f32,
+    int top_k, int H) {
+  constexpr int RPB = BLOCK_TH / 16;
+  constexpr int k8 = 16;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int k = lane & 15;
+  const int d = static_cast<int>(blockIdx.x) * RPB + (tid >> 4);
+  const __half2 h_bias = __floats2half2_rn(-1032.f, -1032.f);
+
+  __shared__ float s_red[32];
+  __shared__ float s_gs;
+  float gdot = 0.f;
+  for (int kk = tid; kk < H; kk += BLOCK_TH) {
+    gdot = fmaf(x_f32[kk], sh_gate_w_f32[kk], gdot);
+  }
+  gdot = q4_warp_sum(gdot);
+  if (lane == 0) s_red[wid] = gdot;
+  __syncthreads();
+  if (wid == 0) {
+    float tot = (lane < (BLOCK_TH >> 5)) ? s_red[lane] : 0.f;
+    tot = q4_warp_sum(tot);
+    if (lane == 0) s_gs = q4_sig(tot);
+  }
+  __syncthreads();
+
+  float total = 0.f;
+  if (d < H) {
+    const int off = k * 8;
+    const float sh_d = q4_dot8_h2(
+        sh_dn_w4[static_cast<size_t>(d) * k8 + k],
+        reinterpret_cast<const __half2*>(sh_inter_f16 + off), h_bias);
+    total = fmaf(s_gs * __half2float(sh_dn_gs[d]), sh_d, total);
+    for (int j = 0; j < top_k; ++j) {
+      const int e = sel[j];
+      const size_t row = static_cast<size_t>(e) * H + d;
+      const float rd = q4_dot8_h2(
+          dn_w4[row * k8 + k],
+          reinterpret_cast<const __half2*>(inter_f16 + static_cast<size_t>(j) * 128 + off), h_bias);
+      total = fmaf(wgt[j] * __half2float(dn_gs[row]), rd, total);
+    }
+  }
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1) total += __shfl_xor_sync(0xffffffffu, total, o);
+  if (d < H && (lane & 15) == 0) out_f32[d] = total;
+}
+
 __global__ void hc_write_sigmoid_inplace_kernel(float* __restrict__ inj, int n, float inv_hc) {
   const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   if (i < n) inj[i] = 2.0f * q4_sig(inj[i] * inv_hc);
@@ -2381,7 +2442,8 @@ __global__ void attn_decode_gqa8_split_kernel(
   }
 }
 
-__global__ void attn_decode_short_gqa8_f16_kernel(
+template <int REP>
+__global__ void attn_decode_short_gqa_f16_kernel(
     const float* __restrict__ q,
     const float* __restrict__ gate,
     const int8_t* __restrict__ kc,
@@ -2393,11 +2455,10 @@ __global__ void attn_decode_short_gqa8_f16_kernel(
     int n, int nh, int nkv, int hd, float scale) {
   const int kvh = static_cast<int>(blockIdx.x);
   if (kvh >= nkv || hd != 256) return;
-  const int rep = 8;
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  if (wid >= rep) return;
-  const int h = kvh * rep + wid;
+  if (wid >= REP) return;
+  const int h = kvh * REP + wid;
   float qv[8], acc[8];
   const float* qh = q + static_cast<size_t>(h) * 256;
 #pragma unroll
@@ -2449,9 +2510,7 @@ __global__ void attn_decode_short_gqa8_f16_kernel(
   }
 }
 
-// ===========================================================================
 // 8. Exact PLE Layer (dilation = 3, kernel = 4, signed-sqrt gate + residual)
-// ===========================================================================
 
 // Step A: compute gated_value & norm_conv(gated_value) per token (in-place / temp buffer).
 __global__ void ple_gate_norm_kernel(const float* __restrict__ key_in,
@@ -2546,9 +2605,7 @@ __global__ void ple_dilated_conv_add_kernel(const float* __restrict__ gated,
   for (int j = 0; j < state_len; ++j) so[j] = ring[j];
 }
 
-// ===========================================================================
 // 9. ATG Pillar 1: Persistent 16-SM Convex-Hull Fused HC (+ Optional Router)
-// ===========================================================================
 // On BI-V100 (16 SMs, 32 MB L2, 1 HW queue, cc 7.0 non-coherent L1):
 //   - grid=16, block=256 (__launch_bounds__(256, 1)) -> guaranteed 1 block/SM co-residency!
 //   - Modular wrap-safe atomic barrier across 4 distinct global counters (no reset ever needed).
@@ -2558,9 +2615,7 @@ __global__ void ple_dilated_conv_add_kernel(const float* __restrict__ gated,
 //   - attn_hc: hc_inj + down_write + up_mix (3 kernels -> 1!)
 //   - mlp_hc:  hc_inj + down_write + up_mix + router_logits + router_topk (5 kernels -> 1!)
 
-// ===========================================================================
 // 10. Fused Qwen4 GDN Decode: conv1d+silu + L2norm + beta/g + delta + rms_gated_sig -> f16
-// ===========================================================================
 // Eliminates conv_delta_prologue_decode launch (30 launches/tok), caches q/k/v in shared memory
 // (eliminates 32x redundant global reads of q/k inside the delta loop!).
 // Race-free for rep>=1 via double-buffered conv_state_in/out (owner vh%rep==0 writes q/k rows).
@@ -4017,6 +4072,18 @@ extern "C" int coffin_moe_w4g128_down_fused_decode(
       !sel_i32 || !wgt_f32 || !x_f32 || !sh_gate_w_f32 || !out_f32) {
     return cx::fail(e, "moe_w4g128_down_fused_decode bad args");
   }
+  if (I == 128) {
+    const int blocks16 = (H + 15) / 16;
+    moe_w4g128_down_fused_decode_tpr16_kernel<256><<<dim3(static_cast<unsigned>(blocks16)), 256, 0,
+        reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint32_t*>(dn_w4), static_cast<const __half*>(dn_gs),
+        static_cast<const uint32_t*>(sh_dn_w4), static_cast<const __half*>(sh_dn_gs),
+        static_cast<const __half*>(inter_f16), static_cast<const __half*>(sh_inter_f16),
+        static_cast<const int32_t*>(sel_i32), static_cast<const float*>(wgt_f32),
+        static_cast<const float*>(x_f32), static_cast<const float*>(sh_gate_w_f32),
+        static_cast<float*>(out_f32), top_k, H);
+    return cx::finish(e);
+  }
   const int blocks = (H + 7) / 8;
   moe_w4g128_down_fused_decode_tpr32_kernel<256><<<dim3(static_cast<unsigned>(blocks)), 256, 0,
       reinterpret_cast<cudaStream_t>(stream)>>>(
@@ -4261,14 +4328,159 @@ extern "C" int coffin_attn_decode_short_gqa8_f16(
     void* stream, char* err, int errlen) {
   cx::Err e{err, errlen};
   if (err && errlen > 0) err[0] = 0;
-  if (hd != 256 || nh != nkv * 8) return cx::fail(e, "attn_decode_short_gqa8_f16 requires hd=256 rep=8");
-  attn_decode_short_gqa8_f16_kernel<<<dim3(static_cast<unsigned>(nkv)), 256, 0,
-      reinterpret_cast<cudaStream_t>(stream)>>>(
-      static_cast<const float*>(q), static_cast<const float*>(gate),
-      static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
-      static_cast<const float*>(ks), static_cast<const float*>(vs),
-      static_cast<const int64_t*>(slots), static_cast<__half*>(out_f16),
-      n, nh, nkv, hd, scale);
+  auto cs = reinterpret_cast<cudaStream_t>(stream);
+  if (hd == 256 && nh == nkv * 8) {
+    attn_decode_short_gqa_f16_kernel<8><<<dim3(static_cast<unsigned>(nkv)), 256, 0, cs>>>(
+        static_cast<const float*>(q), static_cast<const float*>(gate),
+        static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
+        static_cast<const float*>(ks), static_cast<const float*>(vs),
+        static_cast<const int64_t*>(slots), static_cast<__half*>(out_f16),
+        n, nh, nkv, hd, scale);
+    return cx::finish(e);
+  }
+  if (hd == 256 && nh == nkv * 4) {
+    attn_decode_short_gqa_f16_kernel<4><<<dim3(static_cast<unsigned>(nkv)), 128, 0, cs>>>(
+        static_cast<const float*>(q), static_cast<const float*>(gate),
+        static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
+        static_cast<const float*>(ks), static_cast<const float*>(vs),
+        static_cast<const int64_t*>(slots), static_cast<__half*>(out_f16),
+        n, nh, nkv, hd, scale);
+    return cx::finish(e);
+  }
+  return cx::fail(e, "attn_decode_short_gqa8_f16 requires hd=256 and rep in {4,8}");
+}
+
+template <int NSRC>
+__global__ void tp_add_f32_kernel(const float* __restrict__ s0,
+                                  const float* __restrict__ s1,
+                                  const float* __restrict__ s2,
+                                  const float* __restrict__ s3,
+                                  float* __restrict__ out, int n) {
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (i >= n) return;
+  if constexpr (NSRC == 2) {
+    out[i] = s0[i] + s1[i];
+  } else {
+    out[i] = (s0[i] + s1[i]) + (s2[i] + s3[i]);
+  }
+}
+
+extern "C" int coffin_tp_add_f32(const void* s0, const void* s1, const void* s2, const void* s3,
+                                 void* out, int n, int n_src,
+                                 void* stream, char* err, int errlen) {
+  cx::Err e{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (n <= 0 || !s0 || !s1 || !out) return cx::fail(e, "tp_add_f32 bad args");
+  const int blocks = (n + 255) / 256;
+  auto cs = reinterpret_cast<cudaStream_t>(stream);
+  if (n_src == 2) {
+    tp_add_f32_kernel<2><<<blocks, 256, 0, cs>>>(
+        static_cast<const float*>(s0), static_cast<const float*>(s1),
+        nullptr, nullptr, static_cast<float*>(out), n);
+    return cx::finish(e);
+  }
+  if (n_src == 4 && s2 && s3) {
+    tp_add_f32_kernel<4><<<blocks, 256, 0, cs>>>(
+        static_cast<const float*>(s0), static_cast<const float*>(s1),
+        static_cast<const float*>(s2), static_cast<const float*>(s3),
+        static_cast<float*>(out), n);
+    return cx::finish(e);
+  }
+  return cx::fail(e, "tp_add_f32 requires n_src in {2,4}");
+}
+
+__global__ void tp_f32_to_bf16_kernel(const float* __restrict__ in,
+                                      uint16_t* __restrict__ out, int n) {
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (i >= n) return;
+  uint32_t u = __float_as_uint(in[i]);
+  u += 0x7FFFu + ((u >> 16) & 1u);  // RNE rounding
+  out[i] = static_cast<uint16_t>(u >> 16);
+}
+
+template <int NSRC>
+__global__ void tp_add_bf16_to_f32_kernel(const uint16_t* __restrict__ s0,
+                                          const uint16_t* __restrict__ s1,
+                                          const uint16_t* __restrict__ s2,
+                                          const uint16_t* __restrict__ s3,
+                                          float* __restrict__ out, int n) {
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (i >= n) return;
+  float v = q4_bf16_to_f32(s0[i]) + q4_bf16_to_f32(s1[i]);
+  if constexpr (NSRC == 4) {
+    v += q4_bf16_to_f32(s2[i]) + q4_bf16_to_f32(s3[i]);
+  }
+  out[i] = v;
+}
+
+extern "C" int coffin_tp_f32_to_bf16(const void* in_f32, void* out_bf16, int n,
+                                     void* stream, char* err, int errlen) {
+  cx::Err e{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (n <= 0 || !in_f32 || !out_bf16) return cx::fail(e, "tp_f32_to_bf16 bad args");
+  tp_f32_to_bf16_kernel<<<(n + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(in_f32), static_cast<uint16_t*>(out_bf16), n);
+  return cx::finish(e);
+}
+
+extern "C" int coffin_tp_add_bf16_to_f32(const void* s0, const void* s1, const void* s2, const void* s3,
+                                         void* out_f32, int n, int n_src,
+                                         void* stream, char* err, int errlen) {
+  cx::Err e{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (n <= 0 || !s0 || !s1 || !out_f32) return cx::fail(e, "tp_add_bf16_to_f32 bad args");
+  const int blocks = (n + 255) / 256;
+  auto cs = reinterpret_cast<cudaStream_t>(stream);
+  if (n_src == 2) {
+    tp_add_bf16_to_f32_kernel<2><<<blocks, 256, 0, cs>>>(
+        static_cast<const uint16_t*>(s0), static_cast<const uint16_t*>(s1),
+        nullptr, nullptr, static_cast<float*>(out_f32), n);
+    return cx::finish(e);
+  }
+  if (n_src == 4 && s2 && s3) {
+    tp_add_bf16_to_f32_kernel<4><<<blocks, 256, 0, cs>>>(
+        static_cast<const uint16_t*>(s0), static_cast<const uint16_t*>(s1),
+        static_cast<const uint16_t*>(s2), static_cast<const uint16_t*>(s3),
+        static_cast<float*>(out_f32), n);
+    return cx::finish(e);
+  }
+  return cx::fail(e, "tp_add_bf16_to_f32 requires n_src in {2,4}");
+}
+
+__global__ void tp_add_bf16_inplace_kernel(uint16_t* __restrict__ dst,
+                                           const uint16_t* __restrict__ src, int n) {
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (i >= n) return;
+  const float sum = q4_bf16_to_f32(dst[i]) + q4_bf16_to_f32(src[i]);
+  uint32_t u = __float_as_uint(sum);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  dst[i] = static_cast<uint16_t>(u >> 16);
+}
+
+__global__ void tp_bf16_to_f32_kernel(const uint16_t* __restrict__ in,
+                                      float* __restrict__ out, int n) {
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (i >= n) return;
+  out[i] = q4_bf16_to_f32(in[i]);
+}
+
+extern "C" int coffin_tp_add_bf16_inplace(void* dst_bf16, const void* src_bf16, int n,
+                                          void* stream, char* err, int errlen) {
+  cx::Err e{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (n <= 0 || !dst_bf16 || !src_bf16) return cx::fail(e, "tp_add_bf16_inplace bad args");
+  tp_add_bf16_inplace_kernel<<<(n + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<uint16_t*>(dst_bf16), static_cast<const uint16_t*>(src_bf16), n);
+  return cx::finish(e);
+}
+
+extern "C" int coffin_tp_bf16_to_f32(const void* in_bf16, void* out_f32, int n,
+                                     void* stream, char* err, int errlen) {
+  cx::Err e{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (n <= 0 || !in_bf16 || !out_f32) return cx::fail(e, "tp_bf16_to_f32 bad args");
+  tp_bf16_to_f32_kernel<<<(n + 255) / 256, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const uint16_t*>(in_bf16), static_cast<float*>(out_f32), n);
   return cx::finish(e);
 }
 

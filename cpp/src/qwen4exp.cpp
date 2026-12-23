@@ -967,15 +967,20 @@ void Qwen4Exp::build(Impl& im, const Qwen4ExpConfig& cfg, WeightStore weights,
   }
 }
 
-// ---------------------------------------------------------------------------
 // Construction
-// ---------------------------------------------------------------------------
 
-Qwen4Exp::Qwen4Exp(const std::string& model_dir, int max_seq, bool quant, int rows) {
+Qwen4Exp::Qwen4Exp(const std::string& model_dir, int max_seq, bool quant, int rows,
+                   int tp_world) {
   impl_ = std::make_unique<Impl>();
   impl_->model_dir = model_dir;
   impl_->max_seq = max_seq;
   impl_->rows = std::max(1, rows);
+  if (tp_world <= 1) {
+    if (const char* env_tp = std::getenv("COFFIN_CX_Q4_TP"); env_tp && *env_tp) {
+      tp_world = std::atoi(env_tp);
+    }
+  }
+  if (tp_world < 1) tp_world = 1;
 
   Json root;
   try {
@@ -990,7 +995,12 @@ Qwen4Exp::Qwen4Exp(const std::string& model_dir, int max_seq, bool quant, int ro
 
   if (std::filesystem::exists(model_dir + "/manifest.json")) {
     impl_->load_q4pack(model_dir, cfg);
+    impl_->dev_spec.tp_world = tp_world;
     return;
+  }
+  if (tp_world > 1) {
+    throw std::runtime_error(
+        "Qwen4Exp: TP" + std::to_string(tp_world) + " currently requires q4pack + CoreX backend");
   }
 
   WeightStore ws = load_weights(model_dir, quant, {"model.", "model.language_model."});
@@ -1005,18 +1015,14 @@ Qwen4Exp::Qwen4Exp(const Qwen4ExpConfig& cfg, WeightStore weights,
 
 Qwen4Exp::~Qwen4Exp() = default;
 
-// ---------------------------------------------------------------------------
 // Metadata
-// ---------------------------------------------------------------------------
 
 int Qwen4Exp::vocab_size() const { return impl_->cfg.vocab_size; }
 int Qwen4Exp::max_seq() const { return impl_->max_seq; }
 int Qwen4Exp::num_layers() const { return impl_->cfg.num_hidden_layers; }
 std::string Qwen4Exp::model_dir() const { return impl_->model_dir; }
 
-// ---------------------------------------------------------------------------
 // Paging / state
-// ---------------------------------------------------------------------------
 
 void Qwen4Exp::enable_paging(int num_blocks, int block_size, int rows) {
   Impl& im = *impl_;
@@ -1157,9 +1163,7 @@ void Qwen4Exp::restore_linear_state(int row, const LinearStateSnapshot& snapshot
   }
 }
 
-// ---------------------------------------------------------------------------
-// MTP 草稿单步（对应 models/qwen4exp/mtp.py 的 run）
-// ---------------------------------------------------------------------------
+// MTP 草稿单步
 
 std::pair<std::vector<float>, std::vector<float>> Qwen4Exp::mtp_step(
     const std::vector<float>& h_prev, int tok, int pos) {

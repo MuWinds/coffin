@@ -19,13 +19,17 @@
 #include "coffin/weight_cache.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -350,7 +354,7 @@ inline int pick_attn_split(int64_t ctx_len, int64_t nh, int sm_count) {
 
 class CorexBackend : public Backend {
  public:
-  CorexBackend() = default;
+  explicit CorexBackend(int dev_id = -1) : device_(dev_id) {}
 
   const char* name() const override { return "corex"; }
 
@@ -3019,13 +3023,555 @@ VerifyResult CorexQwen35Runner::run(const ForwardRequest& req, int keep,
   return res;
 }
 
-// ---- CorexQwen4Runner: VRAM-resident single-card Qwen4-35B-A3B engine -----
+// ---- Multi-GPU TP All-Reduce Bus (single-process peer DMA / BF16 / host) ---
+
+enum class TpCommMode { Auto, PeerF32, PeerBF16, RingBF16, NcclBF16, HostPinned };
+
+struct TpSpinBarrier {
+  std::atomic<int> count{0};
+  std::atomic<int> gen{0};
+  void wait(int n) {
+    if (n <= 1) return;
+    int g = gen.load(std::memory_order_acquire);
+    if (count.fetch_add(1, std::memory_order_acq_rel) == n - 1) {
+      count.store(0, std::memory_order_relaxed);
+      gen.store(g + 1, std::memory_order_release);
+    } else {
+      while (gen.load(std::memory_order_acquire) == g) {
+#if defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+      }
+    }
+  }
+};
+
+struct TpAllReduceBus {
+  static constexpr int MAX_W = 4;
+  int world = 1;
+  int devs[MAX_W] = {0, 1, 2, 3};
+  TpCommMode mode = TpCommMode::PeerF32;
+  bool all_p2p = false;
+
+  // Per-rank staging buffers (allocated on each rank's device lazily, grow-only)
+  void* send_ptrs[MAX_W][2] = {{nullptr}};
+  corex::CxDeviceBuffer bf16_send[MAX_W][2];
+  corex::CxDeviceBuffer bf16_out[MAX_W];
+  corex::CxDeviceBuffer peer_recv[MAX_W][MAX_W];
+  corex::CxPinnedBuffer host_in[MAX_W];
+  std::vector<float> host_sum;
+  CXevent ev_ready[MAX_W][2] = {{nullptr}};
+  CXevent ev_done[MAX_W][2] = {{nullptr}};
+  uint64_t step_seq[MAX_W] = {0};
+  std::mutex alloc_mu;
+
+  // Dynamic NCCL loader (libnccl.so.2 on CoreX 3.2.1; zero hard link dependency!)
+  using NcclInitAllFn = int (*)(void**, int, const int*);
+  using NcclAllReduceFn = int (*)(const void*, void*, size_t, int, int, void*, void*);
+  using NcclDestroyFn = int (*)(void*);
+  void* nccl_lib = nullptr;
+  NcclInitAllFn nccl_init_all = nullptr;
+  NcclAllReduceFn nccl_all_reduce = nullptr;
+  NcclDestroyFn nccl_destroy = nullptr;
+  void* nccl_comms[MAX_W] = {nullptr};
+  bool nccl_ok = false;
+  static constexpr int CX_NCCL_BF16 = 9;
+  static constexpr int CX_NCCL_SUM = 0;
+
+  TpSpinBarrier b1, b2;
+
+  ~TpAllReduceBus() {
+    if (nccl_ok && nccl_destroy) {
+      for (int r = 0; r < world; ++r) {
+        corex::detail::cudaSetDevice(devs[r]);
+        corex::detail::cudaDeviceSynchronize();
+        if (nccl_comms[r]) { nccl_destroy(nccl_comms[r]); nccl_comms[r] = nullptr; }
+      }
+    }
+    // Intentionally do not dlclose libnccl.so: CoreX runtime/NCCL registers process-exit hooks.
+    nccl_lib = nullptr;
+    for (int r = 0; r < world; ++r) {
+      corex::detail::cudaSetDevice(devs[r]);
+      for (int p = 0; p < 2; ++p) {
+        if (ev_ready[r][p]) { corex::detail::cudaEventDestroy(ev_ready[r][p]); ev_ready[r][p] = nullptr; }
+        if (ev_done[r][p]) { corex::detail::cudaEventDestroy(ev_done[r][p]); ev_done[r][p] = nullptr; }
+      }
+    }
+  }
+
+  void try_init_nccl() {
+    const char* paths[] = {"/usr/local/corex/lib64/libnccl.so.2",
+                           "/usr/local/corex/lib64/libnccl.so",
+                           "libnccl.so.2", "libnccl.so", nullptr};
+    for (int i = 0; paths[i]; ++i) {
+      void* h = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
+      if (!h) continue;
+      auto f_init = reinterpret_cast<NcclInitAllFn>(dlsym(h, "ncclCommInitAll"));
+      auto f_ar = reinterpret_cast<NcclAllReduceFn>(dlsym(h, "ncclAllReduce"));
+      auto f_ds = reinterpret_cast<NcclDestroyFn>(dlsym(h, "ncclCommDestroy"));
+      if (f_init && f_ar && f_ds && f_init(nccl_comms, world, devs) == 0) {
+        nccl_lib = h;
+        nccl_init_all = f_init;
+        nccl_all_reduce = f_ar;
+        nccl_destroy = f_ds;
+        nccl_ok = true;
+        return;
+      }
+      dlclose(h);
+    }
+  }
+
+  static TpCommMode parse_mode(bool p2p_ok, bool has_nccl) {
+    const char* env = std::getenv("COFFIN_CX_Q4_TP_COMM");
+    if (env && *env) {
+      if (std::strcmp(env, "nccl_bf16") == 0 || std::strcmp(env, "nccl") == 0) {
+        return has_nccl ? TpCommMode::NcclBF16
+               : (p2p_ok ? TpCommMode::RingBF16 : TpCommMode::HostPinned);
+      }
+      if (std::strcmp(env, "ring_bf16") == 0 || std::strcmp(env, "ring") == 0) {
+        return p2p_ok ? TpCommMode::RingBF16 : TpCommMode::HostPinned;
+      }
+      if (std::strcmp(env, "peer_bf16") == 0 || std::strcmp(env, "bf16") == 0) {
+        return p2p_ok ? TpCommMode::PeerBF16 : TpCommMode::HostPinned;
+      }
+      if (std::strcmp(env, "host") == 0) return TpCommMode::HostPinned;
+      if (std::strcmp(env, "peer") == 0 || std::strcmp(env, "f32") == 0) {
+        return p2p_ok ? TpCommMode::PeerF32 : TpCommMode::HostPinned;
+      }
+    }
+    return (p2p_ok || has_nccl) ? TpCommMode::Auto : TpCommMode::HostPinned;
+  }
+
+  void init(int w, const int* dev_ids) {
+    world = w;
+    for (int r = 0; r < world; ++r) devs[r] = dev_ids[r];
+    all_p2p = true;
+    for (int i = 0; i < world; ++i) {
+      for (int j = 0; j < world; ++j) {
+        if (i == j) continue;
+        int can = 0;
+        if (corex::detail::cudaDeviceCanAccessPeer(&can, devs[i], devs[j]) != 0 || !can) {
+          all_p2p = false;
+        }
+      }
+    }
+    if (all_p2p) {
+      for (int i = 0; i < world; ++i) {
+        corex::detail::cudaSetDevice(devs[i]);
+        for (int j = 0; j < world; ++j) {
+          if (i == j) continue;
+          int pe = corex::detail::cudaDeviceEnablePeerAccess(devs[j], 0);
+          if (pe != 0 && pe != 704) all_p2p = false;
+        }
+      }
+    }
+    for (int r = 0; r < world; ++r) {
+      corex::detail::cudaSetDevice(devs[r]);
+      step_seq[r] = 0;
+      for (int p = 0; p < 2; ++p) {
+        corex::checkCx(corex::detail::cudaEventCreateWithFlags(&ev_ready[r][p], 2u), "tp ev_ready");
+        corex::checkCx(corex::detail::cudaEventCreateWithFlags(&ev_done[r][p], 2u), "tp ev_done");
+      }
+    }
+    // Load NCCL when world >= 4 (best for large T > 1024 on shared PCIe switch!) or explicitly requested.
+    const char* env_c = std::getenv("COFFIN_CX_Q4_TP_COMM");
+    const bool want_nccl = (world >= 4) || (env_c && std::strstr(env_c, "nccl") != nullptr);
+    if (want_nccl) try_init_nccl();
+    mode = parse_mode(all_p2p, nccl_ok);
+    std::fprintf(stderr, "[tp%d] init world=%d all_p2p=%d nccl=%d comm=%s\n",
+                 world, world, all_p2p ? 1 : 0, nccl_ok ? 1 : 0,
+                 mode == TpCommMode::Auto ? (world >= 4 ? "auto(host/ring_bf16/nccl_bf16)" : "auto(host/peer_bf16)")
+                 : mode == TpCommMode::NcclBF16 ? "nccl_bf16"
+                 : mode == TpCommMode::RingBF16 ? "ring_bf16"
+                 : mode == TpCommMode::PeerBF16 ? "peer_bf16"
+                 : mode == TpCommMode::PeerF32 ? "peer_f32" : "host");
+    std::fflush(stderr);
+  }
+
+  void ensure_rank_bufs(int rank, size_t n_elems, TpCommMode eff) {
+    corex::detail::cudaSetDevice(devs[rank]);
+    if (eff == TpCommMode::PeerF32) {
+      const size_t bytes = n_elems * sizeof(float);
+      for (int k = 0; k < world; ++k) {
+        if (k == rank) continue;
+        if (peer_recv[rank][k].bytes() < bytes) peer_recv[rank][k] = corex::CxDeviceBuffer(bytes);
+      }
+    } else if (eff == TpCommMode::PeerBF16) {
+      const size_t bytes = n_elems * sizeof(uint16_t);
+      if (bf16_send[rank][0].bytes() < bytes) bf16_send[rank][0] = corex::CxDeviceBuffer(bytes);
+      for (int k = 0; k < world; ++k) {
+        if (k == rank) continue;
+        if (peer_recv[rank][k].bytes() < bytes) peer_recv[rank][k] = corex::CxDeviceBuffer(bytes);
+      }
+    } else if (eff == TpCommMode::RingBF16) {
+      const size_t bytes = n_elems * sizeof(uint16_t);
+      if (bf16_send[rank][0].bytes() < bytes) bf16_send[rank][0] = corex::CxDeviceBuffer(bytes);
+      if (bf16_out[rank].bytes() < bytes) bf16_out[rank] = corex::CxDeviceBuffer(bytes);
+    } else if (eff == TpCommMode::NcclBF16) {
+      const size_t bytes = n_elems * sizeof(uint16_t);
+      if (bf16_send[rank][0].bytes() < bytes) bf16_send[rank][0] = corex::CxDeviceBuffer(bytes);
+      if (bf16_out[rank].bytes() < bytes) bf16_out[rank] = corex::CxDeviceBuffer(bytes);
+    } else {
+      const size_t bytes = n_elems * sizeof(float);
+      if (host_in[rank].bytes() < bytes) host_in[rank] = corex::CxPinnedBuffer(bytes);
+      if (rank == 0 && host_sum.size() < n_elems) host_sum.resize(n_elems);
+    }
+  }
+
+  void all_reduce_sum_f32(int rank, void* h_d, int n, corex::CXstream st, CxErrBuf& err) {
+    if (world <= 1 || n <= 0) return;
+    // Empirically optimal routing on BI-V100 (measured in q4tp0/q4tp2/q4tp4ar):
+    //   T <= 16 (n <= 32768)  -> HostPinned parallel CPU sum (51 us @ TP4, 43 us @ TP2, bit-exact!)
+    //   W == 2, T > 16        -> PeerBF16 A2A (only 2 unidirectional links, ~75 ms @ T=2041!)
+    //   W == 4, 16 < T <=1024 -> RingBF16 RS+AG (76 ms @ T=521 vs 155 ms A2A vs 94 ms NCCL!)
+    //   W == 4, T > 1024      -> NcclBF16 (185 ms @ T=2041 vs 213 ms Ring vs 442 ms A2A!)
+    TpCommMode eff = mode;
+    if (mode == TpCommMode::Auto) {
+      if (n <= 32768) eff = TpCommMode::HostPinned;
+      else if (world == 2) eff = TpCommMode::PeerBF16;
+      else if (n <= 1024 * 2048 || !nccl_ok) eff = TpCommMode::RingBF16;
+      else eff = TpCommMode::NcclBF16;
+    }
+    ensure_rank_bufs(rank, static_cast<size_t>(n), eff);
+    const uint64_t seq = step_seq[rank]++;
+    const int p = static_cast<int>(seq & 1u);
+
+    if (eff == TpCommMode::PeerF32) {
+      const size_t bytes = static_cast<size_t>(n) * sizeof(float);
+      send_ptrs[rank][p] = h_d;
+      corex::checkCx(corex::detail::cudaEventRecord(ev_ready[rank][p], st), "tp_f32 rec_ready");
+      b1.wait(world);
+      void* srcs[4] = {h_d, nullptr, nullptr, nullptr};
+      int si = 1;
+      for (int k = 0; k < world; ++k) {
+        if (k == rank) continue;
+        corex::checkCx(corex::detail::cudaStreamWaitEvent(st, ev_ready[k][p], 0), "tp_f32 wait_ready");
+        corex::checkCx(corex::detail::cudaMemcpyPeerAsync(
+                           peer_recv[rank][k].ptr(), devs[rank],
+                           send_ptrs[k][p], devs[k], bytes, st),
+                       "tp_f32 memcpyPeerAsync");
+        srcs[si++] = peer_recv[rank][k].ptr();
+      }
+      // GPU-side barrier before overwriting h_d (ZERO host sync!).
+      corex::checkCx(corex::detail::cudaEventRecord(ev_done[rank][p], st), "tp_f32 rec_done");
+      b2.wait(world);
+      for (int k = 0; k < world; ++k) {
+        if (k == rank) continue;
+        corex::checkCx(corex::detail::cudaStreamWaitEvent(st, ev_done[k][p], 0), "tp_f32 wait_done");
+      }
+      err.check(coffin_tp_add_f32(srcs[0], srcs[1], srcs[2], srcs[3],
+                                  h_d, n, world, st, err.buf, CX_ERR_LEN),
+                "tp_add_f32");
+    } else if (eff == TpCommMode::PeerBF16) {
+      const size_t bytes = static_cast<size_t>(n) * sizeof(uint16_t);
+      err.check(coffin_tp_f32_to_bf16(h_d, bf16_send[rank][0].ptr(), n, st, err.buf, CX_ERR_LEN),
+                "tp_f32_to_bf16");
+      send_ptrs[rank][0] = bf16_send[rank][0].ptr();
+      corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_bf16 sync_pre");
+      b1.wait(world);
+      void* srcs[4] = {bf16_send[rank][0].ptr(), nullptr, nullptr, nullptr};
+      int si = 1;
+      for (int k = 0; k < world; ++k) {
+        if (k == rank) continue;
+        corex::checkCx(corex::detail::cudaMemcpyPeerAsync(
+                           peer_recv[rank][k].ptr(), devs[rank],
+                           send_ptrs[k][0], devs[k], bytes, st),
+                       "tp_bf16 memcpyPeerAsync");
+        srcs[si++] = peer_recv[rank][k].ptr();
+      }
+      err.check(coffin_tp_add_bf16_to_f32(srcs[0], srcs[1], srcs[2], srcs[3],
+                                          h_d, n, world, st, err.buf, CX_ERR_LEN),
+                "tp_add_bf16_to_f32");
+      corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_bf16 sync_post");
+      b2.wait(world);
+    } else if (eff == TpCommMode::RingBF16) {
+      // Non-conflicting ring Reduce-Scatter + All-Gather (r -> (r+1)%world).
+      const int prev = (rank + world - 1) % world;
+      const int chunk = n / world;
+      const int rem = n - chunk * world;
+      auto chunk_off = [&](int c) { return c * chunk; };
+      auto chunk_len = [&](int c) { return (c == world - 1) ? (chunk + rem) : chunk; };
+      uint16_t* my_buf = static_cast<uint16_t*>(bf16_send[rank][0].ptr());
+      uint16_t* my_tmp = static_cast<uint16_t*>(bf16_out[rank].ptr());
+      err.check(coffin_tp_f32_to_bf16(h_d, my_buf, n, st, err.buf, CX_ERR_LEN), "tp_ring f32_to_bf16");
+      send_ptrs[rank][0] = my_buf;
+      corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_ring sync_init");
+      b1.wait(world);
+      // Reduce-Scatter: W-1 steps
+      for (int s = 0; s < world - 1; ++s) {
+        const int rc = (rank - s - 1 + world) % world;
+        const int off = chunk_off(rc), len = chunk_len(rc);
+        const uint16_t* prev_buf = static_cast<const uint16_t*>(send_ptrs[prev][0]);
+        corex::checkCx(corex::detail::cudaMemcpyPeerAsync(
+                           my_tmp + off, devs[rank], prev_buf + off, devs[prev],
+                           static_cast<size_t>(len) * sizeof(uint16_t), st),
+                       "tp_ring rs dma");
+        err.check(coffin_tp_add_bf16_inplace(my_buf + off, my_tmp + off, len, st, err.buf, CX_ERR_LEN),
+                  "tp_ring rs add");
+        corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_ring rs sync");
+        b2.wait(world);
+      }
+      // All-Gather: W-1 steps
+      for (int s = 0; s < world - 1; ++s) {
+        const int rc = (rank - s + world) % world;
+        const int off = chunk_off(rc), len = chunk_len(rc);
+        const uint16_t* prev_buf = static_cast<const uint16_t*>(send_ptrs[prev][0]);
+        corex::checkCx(corex::detail::cudaMemcpyPeerAsync(
+                           my_buf + off, devs[rank], prev_buf + off, devs[prev],
+                           static_cast<size_t>(len) * sizeof(uint16_t), st),
+                       "tp_ring ag dma");
+        corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_ring ag sync");
+        b1.wait(world);
+      }
+      err.check(coffin_tp_bf16_to_f32(my_buf, h_d, n, st, err.buf, CX_ERR_LEN), "tp_ring bf16_to_f32");
+      corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_ring sync_end");
+      b2.wait(world);
+    } else if (eff == TpCommMode::NcclBF16) {
+      err.check(coffin_tp_f32_to_bf16(h_d, bf16_send[rank][0].ptr(), n, st, err.buf, CX_ERR_LEN),
+                "tp_nccl f32_to_bf16");
+      const int nrc = nccl_all_reduce(bf16_send[rank][0].ptr(), bf16_out[rank].ptr(),
+                                      static_cast<size_t>(n), CX_NCCL_BF16, CX_NCCL_SUM,
+                                      nccl_comms[rank], st);
+      if (nrc != 0) throw corex::CxError("CoreX ncclAllReduce(BF16) failed rc=" + std::to_string(nrc));
+      err.check(coffin_tp_bf16_to_f32(bf16_out[rank].ptr(), h_d, n, st, err.buf, CX_ERR_LEN),
+                "tp_nccl bf16_to_f32");
+    } else {
+      const size_t bytes = static_cast<size_t>(n) * sizeof(float);
+      corex::checkCx(corex::detail::cudaMemcpyAsync(host_in[rank].ptr(), h_d, bytes,
+                                                    corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                     "tp_host D2H");
+      corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_host sync_d2h");
+      b1.wait(world);
+      const int chunk = (n + world - 1) / world;
+      const int i0 = rank * chunk;
+      const int i1 = std::min(n, i0 + chunk);
+      const float* p0 = static_cast<const float*>(host_in[0].ptr());
+      const float* p1 = static_cast<const float*>(host_in[1].ptr());
+      if (world == 2) {
+        for (int i = i0; i < i1; ++i) host_sum[i] = p0[i] + p1[i];
+      } else {
+        const float* p2 = static_cast<const float*>(host_in[2].ptr());
+        const float* p3 = static_cast<const float*>(host_in[3].ptr());
+        for (int i = i0; i < i1; ++i) host_sum[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]);
+      }
+      b2.wait(world);
+      corex::checkCx(corex::detail::cudaMemcpyAsync(h_d, host_sum.data(), bytes,
+                                                    corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                     "tp_host H2D");
+      corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_host sync_h2d");
+      b1.wait(world);
+    }
+  }
+};
+
+struct TpSlicedHost {
+  std::vector<std::vector<int8_t>> i8;
+  std::vector<std::vector<float>> f32;
+  std::vector<std::vector<uint32_t>> u32;
+  std::vector<std::vector<uint16_t>> u16;
+
+  const float* slice_f32(const float* src, int64_t r0, int64_t r1, int64_t K) {
+    f32.emplace_back(static_cast<size_t>(r1 - r0) * K);
+    auto& d = f32.back();
+    std::memcpy(d.data(), src + r0 * K, static_cast<size_t>(r1 - r0) * K * sizeof(float));
+    return d.data();
+  }
+
+  const float* concat_f32_rows(const float* src, int64_t K,
+                               const std::vector<std::pair<int64_t, int64_t>>& ranges) {
+    int64_t tot = 0;
+    for (auto& rg : ranges) tot += (rg.second - rg.first);
+    f32.emplace_back(static_cast<size_t>(tot) * K);
+    auto& d = f32.back();
+    int64_t dst_r = 0;
+    for (auto& rg : ranges) {
+      const int64_t cnt = rg.second - rg.first;
+      std::memcpy(d.data() + dst_r * K, src + rg.first * K,
+                  static_cast<size_t>(cnt) * K * sizeof(float));
+      dst_r += cnt;
+    }
+    return d.data();
+  }
+
+  Qwen4LinearRef slice_lin_rows(const Qwen4LinearRef& src,
+                                const std::vector<std::pair<int64_t, int64_t>>& ranges) {
+    Qwen4LinearRef out;
+    int64_t tot = 0;
+    for (auto& rg : ranges) tot += (rg.second - rg.first);
+    out.n = tot;
+    out.k = src.k;
+    if (src.q && src.s) {
+      i8.emplace_back(static_cast<size_t>(tot) * src.k);
+      f32.emplace_back(static_cast<size_t>(tot));
+      auto& qd = i8.back();
+      auto& sd = f32.back();
+      int64_t dr = 0;
+      for (auto& rg : ranges) {
+        const int64_t cnt = rg.second - rg.first;
+        std::memcpy(qd.data() + dr * src.k, src.q + rg.first * src.k,
+                    static_cast<size_t>(cnt) * src.k);
+        std::memcpy(sd.data() + dr, src.s + rg.first, static_cast<size_t>(cnt) * sizeof(float));
+        dr += cnt;
+      }
+      out.q = qd.data();
+      out.s = sd.data();
+    }
+    if (src.w4 && src.w4_gs && (src.k & 127) == 0) {
+      const int64_t k8 = src.k / 8, ng = src.k / 128;
+      u32.emplace_back(static_cast<size_t>(tot) * k8);
+      u16.emplace_back(static_cast<size_t>(tot) * ng);
+      auto& wd = u32.back();
+      auto& gd = u16.back();
+      int64_t dr = 0;
+      for (auto& rg : ranges) {
+        const int64_t cnt = rg.second - rg.first;
+        std::memcpy(wd.data() + dr * k8, src.w4 + rg.first * k8,
+                    static_cast<size_t>(cnt) * k8 * sizeof(uint32_t));
+        std::memcpy(gd.data() + dr * ng, src.w4_gs + rg.first * ng,
+                    static_cast<size_t>(cnt) * ng * sizeof(uint16_t));
+        dr += cnt;
+      }
+      out.w4 = wd.data();
+      out.w4_gs = gd.data();
+    }
+    return out;
+  }
+
+  Qwen4LinearRef slice_lin_cols(const Qwen4LinearRef& src, int64_t c0, int64_t c1) {
+    Qwen4LinearRef out;
+    const int64_t ks = c1 - c0;
+    out.n = src.n;
+    out.k = ks;
+    if (src.q && src.s) {
+      i8.emplace_back(static_cast<size_t>(src.n) * ks);
+      auto& qd = i8.back();
+      for (int64_t r = 0; r < src.n; ++r) {
+        std::memcpy(qd.data() + r * ks, src.q + r * src.k + c0, static_cast<size_t>(ks));
+      }
+      out.q = qd.data();
+      out.s = src.s;  // keep full-row scale intact (zero re-quant drift!)
+    }
+    if (src.w4 && src.w4_gs && (src.k & 127) == 0 && (c0 & 127) == 0 && (ks & 127) == 0) {
+      const int64_t k8 = src.k / 8, ks8 = ks / 8, c08 = c0 / 8;
+      const int64_t ng = src.k / 128, ngs = ks / 128, c0g = c0 / 128;
+      u32.emplace_back(static_cast<size_t>(src.n) * ks8);
+      u16.emplace_back(static_cast<size_t>(src.n) * ngs);
+      auto& wd = u32.back();
+      auto& gd = u16.back();
+      for (int64_t r = 0; r < src.n; ++r) {
+        std::memcpy(wd.data() + r * ks8, src.w4 + r * k8 + c08,
+                    static_cast<size_t>(ks8) * sizeof(uint32_t));
+        std::memcpy(gd.data() + r * ngs, src.w4_gs + r * ng + c0g,
+                    static_cast<size_t>(ngs) * sizeof(uint16_t));
+      }
+      out.w4 = wd.data();
+      out.w4_gs = gd.data();
+    }
+    return out;
+  }
+};
+
+Qwen4DeviceSpec slice_qwen4_spec_for_tp(const Qwen4DeviceSpec& full, int rank, int world,
+                                        TpSlicedHost& host, int* out_kh_start) {
+  if (world != 2 && world != 4) {
+    throw std::runtime_error("CorexQwen4TpRunner: tp_world must be 2 or 4");
+  }
+  Qwen4DeviceSpec sp = full;
+  sp.tp_world = world;
+  if (full.nh % world != 0) {
+    throw std::runtime_error("CorexQwen4TpRunner: nh not divisible by tp_world");
+  }
+  const int nh_s = full.nh / world;
+  const int nkv_s = (full.nkv >= world) ? (full.nkv / world) : 1;
+  const int kh_start = (full.nkv >= world) ? (rank * nkv_s) : (rank / (world / full.nkv));
+  if (out_kh_start) *out_kh_start = kh_start;
+  sp.nh = nh_s;
+  sp.nkv = nkv_s;
+  if (rank != 0) {
+    sp.lm_head = Qwen4LinearRef{};
+    sp.terminal = Qwen4HyperRef{};
+  }
+  for (int li = 0; li < full.num_layers; ++li) {
+    const Qwen4DeviceLayer& fl = full.layers[li];
+    Qwen4DeviceLayer& sl = sp.layers[li];
+    if (fl.I % world != 0 || fl.S % world != 0) {
+      throw std::runtime_error("CorexQwen4TpRunner: MoE I/S not divisible by tp_world");
+    }
+    const int I_s = fl.I / world;
+    const int S_s = fl.S / world;
+    if ((I_s & 127) != 0 || (S_s & 127) != 0) {
+      throw std::runtime_error("CorexQwen4TpRunner: sharded MoE I_s/S_s must be multiple of 128");
+    }
+    sl.I = I_s;
+    sl.S = S_s;
+    sl.shared_gu = host.slice_lin_rows(
+        fl.shared_gu, {{rank * S_s, (rank + 1) * S_s},
+                       {fl.S + rank * S_s, fl.S + (rank + 1) * S_s}});
+    sl.shared_down = host.slice_lin_cols(fl.shared_down, rank * S_s, (rank + 1) * S_s);
+    if (fl.is_linear) {
+      if (fl.num_k % world != 0 || fl.num_v % world != 0) {
+        throw std::runtime_error("CorexQwen4TpRunner: GDN heads not divisible by tp_world");
+      }
+      const int nk_s = fl.num_k / world;
+      const int nv_s = fl.num_v / world;
+      const int kdim_s = nk_s * fl.dk;
+      const int vdim_s = nv_s * fl.dv;
+      const int cdim_s = 2 * kdim_s + vdim_s;
+      sl.num_k = nk_s;
+      sl.num_v = nv_s;
+      sl.kdim = kdim_s;
+      sl.vdim = vdim_s;
+      sl.conv_dim = cdim_s;
+      sl.qkvzb_a = host.slice_lin_rows(
+          fl.qkvzb_a, {{rank * kdim_s, (rank + 1) * kdim_s},
+                       {fl.kdim + rank * kdim_s, fl.kdim + (rank + 1) * kdim_s},
+                       {2 * fl.kdim + rank * vdim_s, 2 * fl.kdim + (rank + 1) * vdim_s},
+                       {fl.conv_dim + rank * vdim_s, fl.conv_dim + (rank + 1) * vdim_s},
+                       {fl.conv_dim + fl.vdim + rank * nv_s, fl.conv_dim + fl.vdim + (rank + 1) * nv_s},
+                       {fl.conv_dim + fl.vdim + fl.num_v + rank * nv_s,
+                        fl.conv_dim + fl.vdim + fl.num_v + (rank + 1) * nv_s}});
+      sl.lin_out = host.slice_lin_cols(fl.lin_out, rank * vdim_s, (rank + 1) * vdim_s);
+      sl.conv_w = host.concat_f32_rows(
+          fl.conv_w, fl.kernel,
+          {{rank * kdim_s, (rank + 1) * kdim_s},
+           {fl.kdim + rank * kdim_s, fl.kdim + (rank + 1) * kdim_s},
+           {2 * fl.kdim + rank * vdim_s, 2 * fl.kdim + (rank + 1) * vdim_s}});
+      sl.neg_expA = host.slice_f32(fl.neg_expA, rank * nv_s, (rank + 1) * nv_s, 1);
+      sl.dt_bias = host.slice_f32(fl.dt_bias, rank * nv_s, (rank + 1) * nv_s, 1);
+    } else {
+      const int hd = full.hd;
+      const int qg_off = 0;
+      const int k_off = full.nh * 2 * hd;
+      const int v_off = k_off + full.nkv * hd;
+      sl.qkv = host.slice_lin_rows(
+          fl.qkv, {{qg_off + rank * nh_s * 2 * hd, qg_off + (rank + 1) * nh_s * 2 * hd},
+                   {k_off + kh_start * hd, k_off + (kh_start + nkv_s) * hd},
+                   {v_off + kh_start * hd, v_off + (kh_start + nkv_s) * hd}});
+      sl.o_proj = host.slice_lin_cols(fl.o_proj, rank * nh_s * hd, (rank + 1) * nh_s * hd);
+    }
+  }
+  return sp;
+}
+
+// ---- CorexQwen4Runner: VRAM-resident single/TP Qwen4-35B-A3B engine --------
 
 class CorexQwen4Runner : public Qwen4DeviceRunner {
  public:
-  CorexQwen4Runner(CorexBackend& backend, const Qwen4DeviceSpec& spec)
-      : be_(backend), spec_(spec) {
+  CorexQwen4Runner(CorexBackend& backend, const Qwen4DeviceSpec& spec,
+                   int tp_rank = 0, int tp_world = 1, int full_nkv = -1,
+                   int kh_start = 0, TpAllReduceBus* tp_bus = nullptr)
+      : be_(backend), spec_(spec), tp_rank_(tp_rank), tp_world_(tp_world),
+        full_nkv_(full_nkv > 0 ? full_nkv : spec.nkv), kh_start_(kh_start),
+        tp_bus_(tp_bus) {
     init_weights_and_state();
+  }
+
+  void set_layer_experts(int li, corex::CxDeviceBuffer&& gu_w4, corex::CxDeviceBuffer&& gu_gs,
+                         corex::CxDeviceBuffer&& dn_w4, corex::CxDeviceBuffer&& dn_gs) {
+    layers_[li].gu_w4 = std::move(gu_w4);
+    layers_[li].gu_gs = std::move(gu_gs);
+    layers_[li].dn_w4 = std::move(dn_w4);
+    layers_[li].dn_gs = std::move(dn_gs);
   }
 
   VerifyResult run(const ForwardRequest& req, int keep, bool want_hidden,
@@ -3096,6 +3642,11 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
 
   CorexBackend& be_;
   Qwen4DeviceSpec spec_;
+  int tp_rank_ = 0;
+  int tp_world_ = 1;
+  int full_nkv_ = 0;
+  int kh_start_ = 0;
+  TpAllReduceBus* tp_bus_ = nullptr;
   bool w4_dense_ = true;
   bool keep_lmhead_i8_ = false;
   bool keep_out_i8_ = false;
@@ -3324,7 +3875,8 @@ void CorexQwen4Runner::init_weights_and_state() {
   }
 
   // Stream pre-packed W4G128 routed experts directly from experts_w4.bin -> GPU VRAM!
-  if (!spec_.experts_w4_path.empty()) {
+  // For TP (tp_world_ > 1), CorexQwen4TpRunner loads experts_w4.bin once & slices across ranks.
+  if (tp_world_ == 1 && !spec_.experts_w4_path.empty()) {
     std::FILE* fp = std::fopen(spec_.experts_w4_path.c_str(), "rb");
     if (!fp) throw std::runtime_error("CorexQwen4Runner: cannot open " + spec_.experts_w4_path);
     constexpr size_t CHUNK = 64 * 1024 * 1024;
@@ -3438,19 +3990,21 @@ void CorexQwen4Runner::ensure_kv_prefix_resident(int /*row*/, const int32_t* slo
     const int s = slot_row[p];
     if (s < 0 || s >= static_cast<int>(slot_resident_.size()) || slot_resident_[s]) continue;
     for (int pool = 0; pool < spec_.n_full; ++pool) {
-      const size_t row_off = static_cast<size_t>(s) * spec_.nkv * spec_.hd;
-      const size_t sc_off = static_cast<size_t>(s) * spec_.nkv;
-      corex::detail::cudaMemcpy(static_cast<int8_t*>(kv_pools_[pool].k.ptr()) + row_off,
-                                spec_.kv->k_data(pool) + row_off, spec_.nkv * spec_.hd,
+      const size_t dst_off = static_cast<size_t>(s) * spec_.nkv * spec_.hd;
+      const size_t dst_sc_off = static_cast<size_t>(s) * spec_.nkv;
+      const size_t src_off = (static_cast<size_t>(s) * full_nkv_ + kh_start_) * spec_.hd;
+      const size_t src_sc_off = static_cast<size_t>(s) * full_nkv_ + kh_start_;
+      corex::detail::cudaMemcpy(static_cast<int8_t*>(kv_pools_[pool].k.ptr()) + dst_off,
+                                spec_.kv->k_data(pool) + src_off, spec_.nkv * spec_.hd,
                                 corex::CX_MEMCPY_HOST_TO_DEVICE);
-      corex::detail::cudaMemcpy(static_cast<int8_t*>(kv_pools_[pool].v.ptr()) + row_off,
-                                spec_.kv->v_data(pool) + row_off, spec_.nkv * spec_.hd,
+      corex::detail::cudaMemcpy(static_cast<int8_t*>(kv_pools_[pool].v.ptr()) + dst_off,
+                                spec_.kv->v_data(pool) + src_off, spec_.nkv * spec_.hd,
                                 corex::CX_MEMCPY_HOST_TO_DEVICE);
-      corex::detail::cudaMemcpy(static_cast<float*>(kv_pools_[pool].ks.ptr()) + sc_off,
-                                spec_.kv->k_scale(pool) + sc_off, spec_.nkv * sizeof(float),
+      corex::detail::cudaMemcpy(static_cast<float*>(kv_pools_[pool].ks.ptr()) + dst_sc_off,
+                                spec_.kv->k_scale(pool) + src_sc_off, spec_.nkv * sizeof(float),
                                 corex::CX_MEMCPY_HOST_TO_DEVICE);
-      corex::detail::cudaMemcpy(static_cast<float*>(kv_pools_[pool].vs.ptr()) + sc_off,
-                                spec_.kv->v_scale(pool) + sc_off, spec_.nkv * sizeof(float),
+      corex::detail::cudaMemcpy(static_cast<float*>(kv_pools_[pool].vs.ptr()) + dst_sc_off,
+                                spec_.kv->v_scale(pool) + src_sc_off, spec_.nkv * sizeof(float),
                                 corex::CX_MEMCPY_HOST_TO_DEVICE);
     }
     slot_resident_[s] = 1;
@@ -3560,9 +4114,9 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
 
   static const bool prof_d = env_flag_default("COFFIN_COREX_PROF", false);
   static const bool prof_pf = env_flag_default("COFFIN_COREX_PROF_PF", false);
-  const bool do_prof = (T == 1 && prof_d) || (T > 1 && prof_pf);
+  const bool do_prof = (tp_rank_ == 0) && ((T == 1 && prof_d) || (T > 1 && prof_pf));
   enum { P_EMB = 0, P_PLE, P_AHC, P_QKVZBA, P_DELTA, P_LOUT, P_QKV, P_ATTN, P_OPROJ,
-         P_MHC, P_ROUTER, P_MOE_GU, P_MOE_DN, P_SHARED, P_INJ, P_TERM, P_LM, P_N };
+         P_AR_A, P_MHC, P_ROUTER, P_MOE_GU, P_MOE_DN, P_SHARED, P_AR_M, P_INJ, P_TERM, P_LM, P_N };
   static double p_sum[P_N] = {0};
   static int p_steps = 0;
   static int p_last_T = 0;
@@ -3632,7 +4186,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
 
   auto dbg_dump = [&](const char* name, const void* ptr, int n) {
     static const bool dbg = env_flag_default("COFFIN_CX_Q4_DBG", false);
-    if (!dbg || !ptr || n <= 0) return;
+    if (!dbg || tp_rank_ != 0 || !ptr || n <= 0) return;
     if (start_pos != 0 || T != 1) return;
     be_.device().synchronize();
     std::vector<float> h(n);
@@ -4129,7 +4683,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
         void* ao_d = attn_out_.ptr(static_cast<size_t>(q_n) * sizeof(float));
         void* ao_f16 = attn_f16_.ptr(static_cast<size_t>(q_n) * 2);
         bool used_f16 = false;
-        if (ctx_len <= 256 && rep == 8 && hd == 256 && w4_dense_ && dl.o_proj.cw.w4.ptr()) {
+        if (ctx_len <= 256 && (rep == 8 || rep == 4) && hd == 256 && w4_dense_ && dl.o_proj.cw.w4.ptr()) {
           err.check(coffin_attn_decode_short_gqa8_f16(
                         qo_d, gt_d, pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(), pool.vs.ptr(),
                         slots_d, ao_f16, ctx_len, nh, nkv, hd, spec_.attn_scale,
@@ -4145,6 +4699,18 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
                         slots_d, pa, pm, ctx_len, nh, nkv, hd, split, spec_.attn_scale,
                         st, err.buf, CX_ERR_LEN),
                     "attn_decode_gqa8_split");
+          err.check(coffin_attn_combine(pa, pm, gt_d, ao_d, nh, hd, split,
+                                        st, err.buf, CX_ERR_LEN),
+                    "attn_combine");
+        } else if (rep == 4 && hd == 256) {
+          const int split = std::min(32, std::max(8, (ctx_len + 63) / 64));
+          void* pa = part_acc_.ptr(static_cast<size_t>(nh) * split * hd * sizeof(float));
+          void* pm = part_ml_.ptr(static_cast<size_t>(nh) * split * 2 * sizeof(float));
+          err.check(coffin_attn_decode_gqa4_split(
+                        qo_d, pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(), pool.vs.ptr(),
+                        slots_d, pa, pm, ctx_len, nh, nkv, hd, split, spec_.attn_scale,
+                        st, err.buf, CX_ERR_LEN),
+                    "attn_decode_gqa4_split");
           err.check(coffin_attn_combine(pa, pm, gt_d, ao_d, nh, hd, split,
                                         st, err.buf, CX_ERR_LEN),
                     "attn_combine");
@@ -4244,6 +4810,13 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
         lin_prefill(dl.o_proj.cw, ao_d, T, h_d, err);
         p_end(P_OPROJ);
       }
+    }
+
+    // ---- TP all-reduce after mixer (lin_out / o_proj) ----
+    if (tp_world_ > 1 && tp_bus_ != nullptr) {
+      p_start();
+      tp_bus_->all_reduce_sum_f32(tp_rank_, h_d, T * H, be_.device().stream(), err);
+      p_end(P_AR_A);
     }
 
     // ---- MLP hyper-connection read (+ fused router in persistent 16-SM mode!) ----
@@ -4482,8 +5055,8 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
           // Pass 2 (GU small): fused W4 one-range overwrites small expert slots directly into is_d!
           const int gu_stride_f16 = (2 * I) * H;
           const int dn_stride_f16 = H * I;
-          const int B_GU = (moe_batch_dq_ != 0) ? 4 : 1;
-          const int B_DN = (moe_batch_dq_ != 0) ? 8 : 1;
+          const int B_GU = (moe_batch_dq_ != 0) ? (4 * tp_world_) : 1;  // 16 MB L2-hot across TP1/2/4!
+          const int B_DN = (moe_batch_dq_ != 0) ? (8 * tp_world_) : 1;  // 8 MB L2-hot across TP1/2/4!
           const bool use_gu_f16 = (moe_gu_f16_ && H <= 2048);
           void* gu_out = moe_dq_y_f32_.ptr(static_cast<size_t>(Ntot) * 2 * I * (use_gu_f16 ? 2 : 4));
           void* dq_w = moe_dq_w_f16_.ptr(static_cast<size_t>(B_GU) * gu_stride_f16 * 2);
@@ -4597,8 +5170,8 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
             if (cnt >= moe_cb_min_) big_exps.push_back({e, p0, cnt});
             else small_exps.push_back({e, p0, cnt});
           }
-          const int B_GU = (moe_batch_dq_ != 0) ? 8 : 1;  // 8 * 2 MB = 16 MB L2-hot!
-          const int B_DN = (moe_batch_dq_ != 0) ? 8 : 1;  // 8 * 1 MB = 8 MB L2-hot!
+          const int B_GU = (moe_batch_dq_ != 0) ? (8 * tp_world_) : 1;  // 16 MB L2-hot across TP1/2/4!
+          const int B_DN = (moe_batch_dq_ != 0) ? (8 * tp_world_) : 1;  // 8 MB L2-hot across TP1/2/4!
           const int gu_N = 2 * I;
           const int ldc_gu = gu_N + 32;
           const int ldc_dn = H + 96;
@@ -4775,9 +5348,19 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       }
     }
 
+    // ---- TP all-reduce after MoE (shared + routed) ----
+    if (tp_world_ > 1 && tp_bus_ != nullptr) {
+      p_start();
+      tp_bus_->all_reduce_sum_f32(tp_rank_, h_d, T * H, be_.device().stream(), err);
+      p_end(P_AR_M);
+    }
+
     // Fused MLP write-back + NEXT layer's attn grouped RMSNorm (or terminal mixer!).
+    const bool skip_last_inj = (tp_world_ > 1 && tp_rank_ != 0 && li + 1 == spec_.num_layers);
     const OwnedHyper& next_hc = (li + 1 < spec_.num_layers) ? layers_[li + 1].attn_hc : terminal_;
-    if (li + 1 < spec_.num_layers && has_ple_ && !skip_ple && (li + 1) == ple_layer_idx_ && ple_emb_f32_d != nullptr) {
+    if (skip_last_inj) {
+      // Non-zero ranks skip terminal mixer + lm_head.
+    } else if (li + 1 < spec_.num_layers && has_ple_ && !skip_ple && (li + 1) == ple_layer_idx_ && ple_emb_f32_d != nullptr) {
       // PLE mutates x_d before layer 1's attn_hc, so inject into un-normalized x_d.
       err.check(coffin_hc_inject_f32(h_d, x_d, inj_d, x_next_d, T, hc, H,
                                      st, err.buf, CX_ERR_LEN),
@@ -4794,6 +5377,9 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   }
 
   VerifyResult res;
+  if (tp_world_ > 1 && tp_rank_ != 0) {
+    return res;
+  }
   if (want_hidden) {
     res.hidden.resize(T);
     std::vector<float> h_host(static_cast<size_t>(T) * hcH);
@@ -4870,7 +5456,8 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
     if ((T == 1 && (p_steps == 16 || p_steps == 32 || p_steps == 64)) || T > 1) {
       static const char* names[P_N] = {
           "embed", "ple", "attn_hc", "qkvzb_a", "delta", "lin_out", "qkv", "attn",
-          "o_proj", "mlp_hc", "router", "moe_gu", "moe_dn", "shared", "hc_inj", "term_hc", "lm_head"};
+          "o_proj", "ar_attn", "mlp_hc", "router", "moe_gu", "moe_dn", "shared",
+          "ar_mlp", "hc_inj", "term_hc", "lm_head"};
       double tot = 0;
       for (int i = 0; i < P_N; ++i) tot += p_sum[i] / p_steps;
       std::fprintf(stderr, "[prof%s] T=%d steps=%d avg: total=%.3f ms (%.2f tok/s)\n",
@@ -4887,6 +5474,262 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   }
   return res;
 }
+
+// ---- CorexQwen4TpRunner: single-process multi-GPU TP2/TP4 runner ----------
+
+class CorexQwen4TpRunner : public Qwen4DeviceRunner {
+ public:
+  explicit CorexQwen4TpRunner(const Qwen4DeviceSpec& full_spec) : world_(full_spec.tp_world) {
+    if (world_ != 2 && world_ != 4) {
+      throw std::runtime_error("CorexQwen4TpRunner: tp_world must be 2 or 4");
+    }
+    int avail = 0;
+    corex::checkCx(corex::detail::cudaGetDeviceCount(&avail), "cudaGetDeviceCount(TP)");
+    if (avail < world_) {
+      throw std::runtime_error("CorexQwen4TpRunner: need " + std::to_string(world_) +
+                               " visible CoreX GPUs, got " + std::to_string(avail));
+    }
+    int dev_ids[4] = {0, 1, 2, 3};
+    if (const char* env_d = std::getenv("COFFIN_CX_Q4_TP_DEVS"); env_d && *env_d) {
+      int parsed = 0;
+      const char* p = env_d;
+      while (*p && parsed < world_) {
+        dev_ids[parsed++] = std::atoi(p);
+        while (*p && *p != ',') ++p;
+        if (*p == ',') ++p;
+      }
+    }
+    bus_.init(world_, dev_ids);
+
+    // 1. Construct per-rank CorexBackend + sharded CorexQwen4Runner
+    backends_.resize(world_);
+    runners_.resize(world_);
+    std::vector<int> kh_starts(world_, 0);
+    for (int r = 0; r < world_; ++r) {
+      corex::checkCx(corex::detail::cudaSetDevice(dev_ids[r]), "cudaSetDevice(TP init)");
+      backends_[r] = std::make_unique<CorexBackend>(dev_ids[r]);
+      TpSlicedHost host;
+      int kh0 = 0;
+      Qwen4DeviceSpec sp = slice_qwen4_spec_for_tp(full_spec, r, world_, host, &kh0);
+      kh_starts[r] = kh0;
+      runners_[r] = std::make_unique<CorexQwen4Runner>(
+          *backends_[r], sp, r, world_, full_spec.nkv, kh0, &bus_);
+    }
+
+    // 2. Single-pass read of experts_w4.bin -> slice & upload to all ranks (zero 4x disk read!)
+    if (!full_spec.experts_w4_path.empty()) {
+      std::FILE* fp = std::fopen(full_spec.experts_w4_path.c_str(), "rb");
+      if (!fp) throw std::runtime_error("CorexQwen4TpRunner: cannot open " + full_spec.experts_w4_path);
+      const int H = full_spec.hidden;
+      auto read_exact = [&](int64_t off, void* dst, size_t bytes) {
+        if (std::fseek(fp, static_cast<long>(off), SEEK_SET) != 0) {
+          std::fclose(fp);
+          throw std::runtime_error("CorexQwen4TpRunner: fseek failed");
+        }
+        if (std::fread(dst, 1, bytes, fp) != bytes) {
+          std::fclose(fp);
+          throw std::runtime_error("CorexQwen4TpRunner: short read on experts_w4.bin");
+        }
+      };
+      std::vector<uint8_t> raw_gu_w4, raw_gu_gs, raw_dn_w4, raw_dn_gs;
+      std::vector<uint8_t> sh_gu_w4, sh_gu_gs, sh_dn_w4, sh_dn_gs;
+      for (int li = 0; li < full_spec.num_layers; ++li) {
+        const Qwen4DeviceLayer& fl = full_spec.layers[li];
+        const int E = fl.E, I = fl.I, I_s = I / world_;
+        const size_t gu_w4_b = static_cast<size_t>(E) * (2 * I) * (H / 8) * 4;
+        const size_t gu_gs_b = static_cast<size_t>(E) * (2 * I) * (H / 128) * 2;
+        const size_t dn_w4_b = static_cast<size_t>(E) * H * (I / 8) * 4;
+        const size_t dn_gs_b = static_cast<size_t>(E) * H * (I / 128) * 2;
+        raw_gu_w4.resize(gu_w4_b); raw_gu_gs.resize(gu_gs_b);
+        raw_dn_w4.resize(dn_w4_b); raw_dn_gs.resize(dn_gs_b);
+        read_exact(full_spec.experts_gu_w4_off[li], raw_gu_w4.data(), gu_w4_b);
+        read_exact(full_spec.experts_gu_gs_off[li], raw_gu_gs.data(), gu_gs_b);
+        read_exact(full_spec.experts_dn_w4_off[li], raw_dn_w4.data(), dn_w4_b);
+        read_exact(full_spec.experts_dn_gs_off[li], raw_dn_gs.data(), dn_gs_b);
+
+        const size_t s_gu_w4_b = gu_w4_b / world_;
+        const size_t s_gu_gs_b = gu_gs_b / world_;
+        const size_t s_dn_w4_b = dn_w4_b / world_;
+        const size_t s_dn_gs_b = dn_gs_b / world_;
+        sh_gu_w4.resize(s_gu_w4_b); sh_gu_gs.resize(s_gu_gs_b);
+        sh_dn_w4.resize(s_dn_w4_b); sh_dn_gs.resize(s_dn_gs_b);
+
+        const size_t gu_rb = static_cast<size_t>(H / 8) * 4;
+        const size_t gs_rb = static_cast<size_t>(H / 128) * 2;
+        const size_t dn_full_w = static_cast<size_t>(I / 8) * 4;
+        const size_t dn_sh_w = static_cast<size_t>(I_s / 8) * 4;
+        const size_t dn_full_s = static_cast<size_t>(I / 128) * 2;
+        const size_t dn_sh_s = static_cast<size_t>(I_s / 128) * 2;
+
+        for (int r = 0; r < world_; ++r) {
+          for (int e = 0; e < E; ++e) {
+            const uint8_t* sg = raw_gu_w4.data() + static_cast<size_t>(e) * 2 * I * gu_rb;
+            uint8_t* dg = sh_gu_w4.data() + static_cast<size_t>(e) * 2 * I_s * gu_rb;
+            std::memcpy(dg, sg + static_cast<size_t>(r * I_s) * gu_rb, I_s * gu_rb);
+            std::memcpy(dg + I_s * gu_rb, sg + static_cast<size_t>(I + r * I_s) * gu_rb, I_s * gu_rb);
+
+            const uint8_t* sgs = raw_gu_gs.data() + static_cast<size_t>(e) * 2 * I * gs_rb;
+            uint8_t* dgs = sh_gu_gs.data() + static_cast<size_t>(e) * 2 * I_s * gs_rb;
+            std::memcpy(dgs, sgs + static_cast<size_t>(r * I_s) * gs_rb, I_s * gs_rb);
+            std::memcpy(dgs + I_s * gs_rb, sgs + static_cast<size_t>(I + r * I_s) * gs_rb, I_s * gs_rb);
+
+            const uint8_t* sd = raw_dn_w4.data() + static_cast<size_t>(e) * H * dn_full_w;
+            uint8_t* dd = sh_dn_w4.data() + static_cast<size_t>(e) * H * dn_sh_w;
+            const uint8_t* sds = raw_dn_gs.data() + static_cast<size_t>(e) * H * dn_full_s;
+            uint8_t* dds = sh_dn_gs.data() + static_cast<size_t>(e) * H * dn_sh_s;
+            for (int d = 0; d < H; ++d) {
+              std::memcpy(dd + d * dn_sh_w, sd + d * dn_full_w + r * dn_sh_w, dn_sh_w);
+              std::memcpy(dds + d * dn_sh_s, sds + d * dn_full_s + r * dn_sh_s, dn_sh_s);
+            }
+          }
+          corex::checkCx(corex::detail::cudaSetDevice(dev_ids[r]), "cudaSetDevice(TP upload)");
+          corex::CxDeviceBuffer b_gw(s_gu_w4_b), b_gg(s_gu_gs_b), b_dw(s_dn_w4_b), b_dg(s_dn_gs_b);
+          b_gw.copy_host_to_device(sh_gu_w4.data(), s_gu_w4_b);
+          b_gg.copy_host_to_device(sh_gu_gs.data(), s_gu_gs_b);
+          b_dw.copy_host_to_device(sh_dn_w4.data(), s_dn_w4_b);
+          b_dg.copy_host_to_device(sh_dn_gs.data(), s_dn_gs_b);
+          runners_[r]->set_layer_experts(li, std::move(b_gw), std::move(b_gg),
+                                         std::move(b_dw), std::move(b_dg));
+        }
+      }
+      std::fclose(fp);
+    }
+
+    // 3. Log exact per-card VRAM usage via cudaMemGetInfo
+    for (int r = 0; r < world_; ++r) {
+      corex::detail::cudaSetDevice(dev_ids[r]);
+      size_t free_b = 0, total_b = 0;
+      if (corex::detail::cudaMemGetInfo(&free_b, &total_b) == 0) {
+        std::fprintf(stderr, "[tp%d] dev%d vram used=%.2f GiB / %.2f GiB (free=%.2f GiB)\n",
+                     world_, dev_ids[r],
+                     (total_b - free_b) / (1024.0 * 1024.0 * 1024.0),
+                     total_b / (1024.0 * 1024.0 * 1024.0),
+                     free_b / (1024.0 * 1024.0 * 1024.0));
+      }
+    }
+    std::fflush(stderr);
+
+    // 4. Start persistent worker threads for ranks 1..world_-1
+    for (int r = 1; r < world_; ++r) {
+      workers_.emplace_back([this, r]() { worker_loop(r); });
+    }
+    corex::detail::cudaSetDevice(dev_ids[0]);
+  }
+
+  ~CorexQwen4TpRunner() override {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+      ++cmd_gen_;
+    }
+    cv_cmd_.notify_all();
+    for (auto& th : workers_) {
+      if (th.joinable()) th.join();
+    }
+  }
+
+  VerifyResult run(const ForwardRequest& req, int keep, bool want_hidden,
+                   const uint16_t* ple_emb_bf16) override {
+    cur_req_ = &req;
+    cur_keep_ = keep;
+    cur_want_hidden_ = want_hidden;
+    cur_ple_ = ple_emb_bf16;
+    cur_op_ = Op::Run;
+    cur_err_.clear();
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      done_cnt_ = 0;
+      ++cmd_gen_;
+    }
+    cv_cmd_.notify_all();
+
+    corex::detail::cudaSetDevice(bus_.devs[0]);
+    VerifyResult res;
+    try {
+      res = runners_[0]->run(req, keep, want_hidden, ple_emb_bf16);
+    } catch (const std::exception& e) {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (cur_err_.empty()) cur_err_ = e.what();
+    }
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_done_.wait(lk, [&]() { return done_cnt_ == world_ - 1; });
+    }
+    if (!cur_err_.empty()) throw std::runtime_error(cur_err_);
+    return res;
+  }
+
+  void reset_all() override { dispatch_simple(Op::ResetAll, 0); }
+  void reset_row(int row) override { dispatch_simple(Op::ResetRow, row); }
+  void mark_kv_dirty() override { dispatch_simple(Op::MarkDirty, 0); }
+
+ private:
+  enum class Op { Run, ResetAll, ResetRow, MarkDirty };
+
+  void dispatch_simple(Op op, int arg) {
+    cur_op_ = op;
+    cur_arg_ = arg;
+    cur_err_.clear();
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      done_cnt_ = 0;
+      ++cmd_gen_;
+    }
+    cv_cmd_.notify_all();
+    corex::detail::cudaSetDevice(bus_.devs[0]);
+    if (op == Op::ResetAll) runners_[0]->reset_all();
+    else if (op == Op::ResetRow) runners_[0]->reset_row(arg);
+    else if (op == Op::MarkDirty) runners_[0]->mark_kv_dirty();
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_done_.wait(lk, [&]() { return done_cnt_ == world_ - 1; });
+    if (!cur_err_.empty()) throw std::runtime_error(cur_err_);
+  }
+
+  void worker_loop(int r) {
+    corex::detail::cudaSetDevice(bus_.devs[r]);
+    uint64_t seen = 0;
+    for (;;) {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_cmd_.wait(lk, [&]() { return cmd_gen_ != seen; });
+      seen = cmd_gen_;
+      if (stop_) return;
+      const Op op = cur_op_;
+      lk.unlock();
+      try {
+        if (op == Op::Run) runners_[r]->run(*cur_req_, cur_keep_, cur_want_hidden_, cur_ple_);
+        else if (op == Op::ResetAll) runners_[r]->reset_all();
+        else if (op == Op::ResetRow) runners_[r]->reset_row(cur_arg_);
+        else if (op == Op::MarkDirty) runners_[r]->mark_kv_dirty();
+      } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> elk(mu_);
+        if (cur_err_.empty()) cur_err_ = e.what();
+      }
+      {
+        std::lock_guard<std::mutex> dlk(mu_);
+        ++done_cnt_;
+      }
+      cv_done_.notify_one();
+    }
+  }
+
+  int world_ = 1;
+  TpAllReduceBus bus_;
+  std::vector<std::unique_ptr<CorexBackend>> backends_;
+  std::vector<std::unique_ptr<CorexQwen4Runner>> runners_;
+  std::vector<std::thread> workers_;
+  std::mutex mu_;
+  std::condition_variable cv_cmd_, cv_done_;
+  uint64_t cmd_gen_ = 0;
+  int done_cnt_ = 0;
+  bool stop_ = false;
+  Op cur_op_ = Op::Run;
+  int cur_arg_ = 0;
+  const ForwardRequest* cur_req_ = nullptr;
+  int cur_keep_ = 1;
+  bool cur_want_hidden_ = false;
+  const uint16_t* cur_ple_ = nullptr;
+  std::string cur_err_;
+};
 
 }  // namespace
 
@@ -4916,6 +5759,9 @@ std::unique_ptr<Qwen4DeviceRunner> create_corex_qwen4_runner(
   auto* cx = dynamic_cast<CorexBackend*>(&b);
   if (cx == nullptr) return nullptr;
   try {
+    if (spec.tp_world > 1) {
+      return std::unique_ptr<Qwen4DeviceRunner>(new CorexQwen4TpRunner(spec));
+    }
     return std::unique_ptr<Qwen4DeviceRunner>(new CorexQwen4Runner(*cx, spec));
   } catch (const std::exception& e) {
     if (err != nullptr) *err = std::string("CoreX Qwen4 runner init failed: ") + e.what();

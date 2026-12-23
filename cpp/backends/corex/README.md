@@ -273,6 +273,36 @@ python cpp/tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qw
 - `COFFIN_CX_Q4_SKIP_PLE=0|1`（默认 `0`）：仅用于纯 GPU 性能基准，跳过主机 `ple.gather` 与设备 PLE 核。
 
 > **注**：预存的 CPU 路径 `src/qwen4exp.cpp` 与 `tests/python/gen_tiny_qwen4exp.py` 在写回时使用了归一化后的 `xn`（`tiny_qwen4exp_golden.json` 基于此生成），为避免破坏现有 golden 回归测试，本轮未改动 CPU 路径；真实 CoreX `q4pack` 推理路径已修正为未归一化残差 `x_d`。
+
+### 单进程多卡 TP2 / TP4（`CorexQwen4TpRunner`）
+
+支持在单进程内以 `std::thread` 驱动 2 或 4 张 BI-V100（无需重新打包 `q4pack`，单次读盘 `experts_w4.bin` 后按 `I_s = 512/TP` 精确切片分发，保留全行 INT8 scale 与 group-128 W4 scale，零重定量误差）：
+
+- **启用方式**：`COFFIN_CX_Q4_TP=2|4` 或标准参数 `--tp 4 --world 4 --rank 0`（`ep=pp=1`）。
+- **切分几何**：
+  - `linear_attention`（30 层）：`num_k_s=16/TP`, `num_v_s=32/TP`, `lin_out` 按输入维 `K` 切分。
+  - `full_attention`（10 层）：`nh_s=16/TP`；`TP2` 为 `nkv_s=1`（`rep=8`），`TP4` 为 `nkv_s=1` 且 `kh=rank/2`（`rep=4`，`attn_decode_short_gqa8_f16` 已泛化支持 `rep={4,8}`）。
+  - `MoE`（40 层）：`I_s=S_s=512/TP`（`TP2=256`, `TP4=128`，均为 128 整数倍），`router` 与 `shared_gate` 复制，每层仅 **2 次** all-reduce（`ar_attn`、`ar_mlp`，总计 80 次）。
+  - `B_GU`/`B_DN` 批量反量化窗口按 `tp_world` 等比放大（保持 16 MB / 8 MB L2-hot 工作集）。
+- **CoreX 3.2.1 多卡互联避坑与传输选择（`COFFIN_CX_Q4_TP_COMM`）**：
+  - 裸跨卡 kernel 指针直读在 CoreX 3.2.1 下存在高位设备地址截断 bug（误读本卡内存），已禁用。
+  - `libnccl.so.2` 采用 `dlopen(..., RTLD_LOCAL)` 动态加载（零硬链接依赖）；析构时逐卡 `cudaSetDevice` + 同步后销毁 `comm` 且不 `dlclose`，避免 CoreX 退出阶段 segfault。
+  - 默认 `auto`（实测 `q4tp0/q4tp2/q4tp4ar` 最优路由）：**`T<=16` 走并行 `host` pinned**（`TP4`: `50.9 us`，逐位精确）、`W=2, T>16` 走同步安全版 **`peer_bf16`**、`W=4, 16<T<=1024` 走非冲突环 **`ring_bf16`**（RS+AG，无外部库依赖）、**`W=4, T>1024` 走 `nccl_bf16`**（`ncclBfloat16=9`，相比 A2A `442 ms → 185–214 ms`）。另可选 `peer`、`peer_bf16`、`ring_bf16`、`nccl_bf16`、`host`。
+  - TP4 专属 `moe_w4g128_down_fused_decode_tpr16_kernel`（`I_s=128, k8=16` -> 100% lane 利用率，`moe_dn`: `1.283 → 1.027 ms`，`-20%`）。
+  - 可用 `COFFIN_CX_Q4_TP_DEVS=0,2,3,4` 指定健康卡号。
+- **实测成绩（`gpu-node-06` BI-V100；5 卡申请自动剔除故障卡 `1`，TP4 实测健康卡 `0,2,3,4`，TP2 实测 `0,2`）**：
+
+| 指标 | Python TP4 (`qwen4-tp4-report.md`) | C++ 单卡 `TP1` (`q4c16`/`q4tp4`) | C++ `TP2` (`0,2`, `q4tp2/3`) | **C++ `TP4` (`0,2,3,4`, `q4tp4c`)** |
+| --- | ---: | ---: | ---: | ---: |
+| 每卡显存（`W4_DENSE=1`） | 10.30 GiB | ~22.5 GiB | 11.05 / 10.32 GiB | **`6.81 / 6.09 / 6.09 / 6.02 GiB`** |
+| 每卡显存（`W4_DENSE=0`, INT8 稠密） | 10.30 GiB | — | 10.30 / 9.82 GiB | **`6.23 / 5.75 / 5.75 / 5.69 GiB`**（留 **`26 GiB`** 空闲） |
+| 加载时间 | ~600 s | 6.9–8.7 s | 12.0–15.6 s | **14.9–17.3 s**（单次读盘分发，**~35–40×**） |
+| Decode `[prof]` (`SKIP_PLE=1`) | 119–122 ms (8.2–8.4 tok/s) | 16.78 ms (59.61 tok/s) | 20.72 ms (48.26 tok/s) | **19.76 ms (50.61 tok/s)**（纯计算 **`13.42 ms` / `74.5 tok/s`**） |
+| Decode 纯 GPU wall-clock (`n=128`) | 8.2–8.4 tok/s | 54.01–55.17 tok/s | 46.52–48.05 tok/s | **45.84 tok/s**（**~5.5×**） |
+| Prefill `T=521` (`SKIP_PLE=1`, 首轮冷启) | 394 tok/s | 848.4 tok/s (614.1 ms) | 846.8 tok/s (615.3 ms) | **753.0 tok/s (691.9 ms)** *(含首次懒转置 ~170 ms)* |
+| Prefill `T=2041` (`SKIP_PLE=1`, 首轮冷启) | 394 tok/s *(T=512)* | 1781.1 tok/s (1145.9 ms) | 1951.0 tok/s (1046.1 ms) | **1776.8 tok/s (1148.7 ms)** *(含首次懒转置 ~180 ms)* |
+| Prefill `T=2041` (`REAL PLE`, 精确输出) | 394 tok/s *(T=512)* | 1701.5 tok/s (1199.5 ms) | 1807.2–1835.1 tok/s | **1668.2 tok/s (`nccl_bf16`) / 1693.2 tok/s (`ring_bf16`)** |
+| Prefill `T=3981` Chunk 2 热态 | 394 tok/s | 1877.9 tok/s (1029.3 ms) | 1842.5 tok/s *(T=2048)* | **`2150.4 tok/s (898.9 ms, T=1933)`**（**5.46×** vs Python TP4） |
 | 长解码 `n=128` | 59.17 tok/s | 73.91 tok/s *(`cx4b16`)* | **75.67 tok/s** *(`cx4b38`)* | **94.99 tok/s** | **+60.5%** |
 | 521 ctx 解码 | 56.23 tok/s | 70.00 tok/s | **69.95 tok/s** | **86.85 tok/s** | **+54.5%** |
 | 2041 ctx 解码 | 56.83 tok/s *(`cx4b11`)* | 67.76 tok/s | **67.41 tok/s** | **82.94 tok/s** | **+45.9%** |

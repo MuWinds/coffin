@@ -847,6 +847,24 @@ int coffin_quant_act_i8_from_f16(const void* x_f16, void* out_q, void* out_s,
                                  int T, int K,
                                  void* stream, char* err, int errlen);
 
+// Multi-GPU TP all-reduce elementwise sum: out[i] = sum_r src_r[i] (n_src in {2, 4}).
+int coffin_tp_add_f32(const void* s0, const void* s1, const void* s2, const void* s3,
+                      void* out, int n, int n_src,
+                      void* stream, char* err, int errlen);
+
+int coffin_tp_f32_to_bf16(const void* in_f32, void* out_bf16, int n,
+                          void* stream, char* err, int errlen);
+
+int coffin_tp_add_bf16_to_f32(const void* s0, const void* s1, const void* s2, const void* s3,
+                              void* out_f32, int n, int n_src,
+                              void* stream, char* err, int errlen);
+
+int coffin_tp_add_bf16_inplace(void* dst_bf16, const void* src_bf16, int n,
+                               void* stream, char* err, int errlen);
+
+int coffin_tp_bf16_to_f32(const void* in_bf16, void* out_f32, int n,
+                          void* stream, char* err, int errlen);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

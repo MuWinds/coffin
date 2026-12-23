@@ -86,7 +86,8 @@ struct Qwen4ExpConfig {
 class Qwen4Exp : public Model {
  public:
   // Load from a checkpoint directory (raw or pre-quantised).
-  Qwen4Exp(const std::string& model_dir, int max_seq, bool quant = true, int rows = 1);
+  Qwen4Exp(const std::string& model_dir, int max_seq, bool quant = true, int rows = 1,
+           int tp_world = 1);
   // Build from an in-memory weight store (tests / custom loaders).
   Qwen4Exp(const Qwen4ExpConfig& cfg, WeightStore weights, const std::string& model_dir,
            int max_seq, int rows = 1);

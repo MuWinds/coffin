@@ -130,11 +130,11 @@ std::unique_ptr<Model> create_model(const std::string& model_dir, int max_seq,
     return std::unique_ptr<Model>(new Qwen35(model_dir, max_seq, quant, rows, pc));
   }
   if (arch == "qwen4exp") {
-    if (!pc.single()) {
+    if (!pc.single() && !(pc.tp > 1 && pc.ep == 1 && pc.pp == 1 && pc.rank == 0)) {
       throw std::runtime_error(
-          "qwen4exp: TP/EP/PP 尚未接入该模型族，请使用单卡配置（world=1）");
+          "qwen4exp: 仅支持单卡（world=1）或单进程 TP（tp>1, ep=1, pp=1, rank=0）");
     }
-    return std::unique_ptr<Model>(new Qwen4Exp(model_dir, max_seq, quant, rows));
+    return std::unique_ptr<Model>(new Qwen4Exp(model_dir, max_seq, quant, rows, pc.tp));
   }
 
   throw std::runtime_error("model family '" + arch + "' is not ported yet "
