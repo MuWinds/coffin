@@ -223,14 +223,17 @@ def dit_reference(latent, sigma, ctx, weights, cfg):
         return [0.0, float(n - hw), 0.0, 0.0]
 
     N = hw + S
+    half = hd // 2
     cos_t = torch.zeros(N, hd); sin_t = torch.zeros(N, hd)
     for n in range(N):
         coord = rope_coords(n)
-        phase = sum(torch.tensor(coord[d]) * freqs for d in range(4))
-        cos_t[n, :bands] = torch.cos(phase)
-        sin_t[n, :bands] = torch.sin(phase)
-        cos_t[n, bands:2 * bands] = cos_t[n, :bands]
-        sin_t[n, bands:2 * bands] = sin_t[n, :bands]
+        for d in range(4):
+            phase = torch.tensor(coord[d]) * freqs
+            s0 = d * bands
+            cos_t[n, s0:s0 + bands] = torch.cos(phase)
+            sin_t[n, s0:s0 + bands] = torch.sin(phase)
+        cos_t[n, half:] = cos_t[n, :half]
+        sin_t[n, half:] = sin_t[n, :half]
 
     def tblock(tb, text):
         n = rms(text, tb["norm1"])
@@ -319,7 +322,7 @@ def dit_reference(latent, sigma, ctx, weights, cfg):
     x_img = x[:hw]
     yh = rms(x_img, weights["fn"]) * (1.0 + all8[7]) + all8[6]
     vel = yh @ weights["fl"].T
-    return vel.reshape(ch, H, W)
+    return vel.T.reshape(ch, H, W)
 
 
 # ---- VAE reference ------------------------------------------------------------

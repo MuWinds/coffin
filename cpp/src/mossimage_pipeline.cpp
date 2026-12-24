@@ -3,6 +3,7 @@
 
 #include "mossimage_internal.hpp"
 
+#include "coffin/backend_accel.hpp"
 #include "coffin/mossimage_dit.hpp"
 #include "coffin/mossimage_imageio.hpp"
 #include "coffin/mossimage_scheduler.hpp"
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <stdexcept>
 #include <system_error>
 
@@ -41,6 +43,24 @@ struct MossImagePipeline::Impl {
   std::unique_ptr<MossImageTextTower> text;
   std::unique_ptr<MossImageDit> dit;
   std::unique_ptr<MossImageVae> vae;
+  std::unique_ptr<MossImageDeviceRunner> corex;
+  bool corex_tried = false;
+
+  MossImageDeviceRunner* try_corex(const std::string& mode) {
+    if (mode == "cpu") return nullptr;
+    if (!corex_tried) {
+      corex_tried = true;
+      std::string err;
+      corex = create_corex_mossimage_runner(root, &err);
+      if (!corex && mode == "corex") {
+        throw std::runtime_error("MossImagePipeline: " + err);
+      }
+      if (!corex && mode == "auto" && !err.empty()) {
+        std::cerr << "[mossimage] CoreX unavailable, falling back to CPU: " << err << "\n";
+      }
+    }
+    return corex.get();
+  }
 };
 
 MossImagePipeline::MossImagePipeline(const std::string& model_dir) : root_(model_dir) {
@@ -158,6 +178,19 @@ Tensor MossImagePipeline::run(const std::string& prompt, const std::string& nega
                               const MossImagePipelineOptions& opt) const {
   std::vector<int> pos = ids(prompt);
   std::vector<int> neg = ids(negative);
+  if (MossImageDeviceRunner* cx = impl_->try_corex(opt.backend)) {
+    MossImageRunTiming tm;
+    Tensor img = cx->run(pos, neg, opt.height, opt.width, opt.steps, opt.guidance,
+                         opt.skip_layer, opt.solver, opt.seed, nullptr,
+                         opt.cfg_reuse, opt.keep_all, &tm);
+    std::cout << "[moss-corex] timing text_load_s=" << tm.text_load_s
+              << " encode_s=" << tm.encode_s
+              << " dit_load_s=" << tm.dit_load_s
+              << " sample_s=" << tm.sample_s
+              << " vae_load_s=" << tm.vae_load_s
+              << " decode_s=" << tm.decode_s << "\n";
+    return img;
+  }
   auto [ctx, nctx] = encode(pos, neg);
   Tensor lat = sample(ctx, nctx, opt.height, opt.width, opt.steps, opt.guidance,
                        opt.skip_layer, opt.seed, nullptr, opt.solver);
@@ -165,6 +198,10 @@ Tensor MossImagePipeline::run(const std::string& prompt, const std::string& nega
 }
 
 void MossImagePipeline::close() const {
+  if (impl_->corex) {
+    impl_->corex->close();
+    impl_->corex.reset();
+  }
   impl_->text.reset();
   impl_->dit.reset();
   impl_->vae.reset();

@@ -25,6 +25,9 @@ struct MossImagePipelineOptions {
   std::string solver = "euler";  // "euler" | "multistep2"
   uint64_t seed = 7;
   bool use_cfg = true;
+  std::string backend = "auto";  // "auto" | "cpu" | "corex"
+  bool keep_all = true;          // CoreX: keep text+dit+vae resident in VRAM
+  bool cfg_reuse = false;        // CoreX: late-step CFG delta reuse
 };
 
 class MossImagePipeline {

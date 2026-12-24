@@ -10,11 +10,17 @@
 
 #include "coffin/mossimage.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
+#include "coffin/json.hpp"
 
 namespace {
 
@@ -29,7 +35,11 @@ struct Args {
   int skip_layer = 22;
   std::string solver = "euler";
   uint64_t seed = 7;
+  std::string backend = "auto";
+  bool keep_all = true;
+  bool cfg_reuse = false;
   std::string out = "out.png";
+  std::string serve_dir;
 };
 
 void print_usage() {
@@ -41,8 +51,128 @@ void print_usage() {
             << "  --guidance <f>     CFG strength (default 3.0; <=1 disables)\n"
             << "  --skip-layer <n>    uncond branch skipped layer (default 22; -1 off)\n"
             << "  --solver <name>     ODE solver: euler | multistep2 (default euler)\n"
+            << "  --backend <name>    backend: auto | cpu | corex (default auto)\n"
+            << "  --keep <mode>       CoreX residency: all | swap (default all)\n"
+            << "  --cfg-reuse         enable late-step CFG delta reuse on CoreX\n"
             << "  --seed <n>          initial noise seed (default 7)\n"
             << "  --out <path>       output .png or .ppm (default out.png)\n";
+}
+
+// 常驻目录队列模式：监听共享目录 queue/ 下的 JSON 请求，复用同一进程内的
+// MossImagePipeline（权重常驻显存），把图片与状态写回 out/，供本地 UI 经 SCOW
+// REST 文件接口拉取。无需端口转发或内网穿透。
+int serve_directory(const Args& base) {
+  namespace fs = std::filesystem;
+  fs::path root(base.serve_dir);
+  fs::path qdir = root / "queue";
+  fs::path odir = root / "out";
+  fs::path ddir = root / "done";
+  std::error_code ec;
+  fs::create_directories(qdir, ec);
+  fs::create_directories(odir, ec);
+  fs::create_directories(ddir, ec);
+  if (!fs::is_directory(qdir) || !fs::is_directory(odir)) {
+    std::cerr << "[mossimage] serve-dir cannot create queue/out under " << base.serve_dir << "\n";
+    return 1;
+  }
+  auto write_heartbeat = [&]() {
+    auto now = std::chrono::system_clock::now();
+    auto sec = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+    std::ofstream hb(root / "worker.heartbeat", std::ios::trunc);
+    hb << sec << "\n";
+  };
+  coffin::MossImagePipeline pipe(base.model);
+  std::cout << "[mossimage] serve-dir ready: " << base.serve_dir << "\n";
+  for (;;) {
+    write_heartbeat();
+    if (fs::exists(root / "shutdown")) break;
+    std::vector<fs::path> reqs;
+    for (const auto& entry : fs::directory_iterator(qdir, ec)) {
+      if (!entry.is_regular_file()) continue;
+      const std::string name = entry.path().filename().string();
+      if (name.size() < 5 || name.substr(name.size() - 5) != ".json") continue;
+      if (name[0] == '.') continue;
+      reqs.push_back(entry.path());
+    }
+    std::sort(reqs.begin(), reqs.end());
+    for (const fs::path& req_path : reqs) {
+      const std::string stem = req_path.stem().string();
+      const fs::path status_path = odir / (stem + ".json");
+      const fs::path out_png = odir / (stem + ".png");
+      coffin::Json status = coffin::Json::object();
+      status["state"] = "running";
+      status.write_file(status_path.string(), 2);
+      try {
+        coffin::Json req;
+        bool parsed = false;
+        for (int attempt = 0; attempt < 3 && !parsed; ++attempt) {
+          try {
+            req = coffin::Json::parse_file(req_path.string());
+            parsed = true;
+          } catch (...) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+          }
+        }
+        if (!parsed) throw std::runtime_error("invalid request JSON");
+        Args a = base;
+        a.prompt = req.get_string("prompt", base.prompt);
+        if (a.prompt.empty()) throw std::runtime_error("missing prompt");
+        a.negative = req.get_string("negative", base.negative);
+        a.height = req.get_int("height", base.height);
+        a.width = req.get_int("width", base.width);
+        a.steps = req.get_int("steps", base.steps);
+        a.guidance = static_cast<float>(req.get_number("guidance", base.guidance));
+        a.skip_layer = req.get_int("skip_layer", base.skip_layer);
+        a.solver = req.get_string("solver", base.solver);
+        a.seed = static_cast<uint64_t>(req.get_int64("seed", static_cast<int64_t>(base.seed)));
+        a.backend = req.get_string("backend", base.backend);
+        a.cfg_reuse = req.get_bool("cfg_reuse", base.cfg_reuse);
+        if (a.solver != "euler" && a.solver != "multistep2")
+          throw std::runtime_error("unsupported solver: " + a.solver);
+        if (a.height < 16 || a.width < 16 || (a.height % 16) != 0 || (a.width % 16) != 0)
+          throw std::runtime_error("height/width must be positive multiples of 16");
+        coffin::MossImagePipelineOptions opt;
+        opt.height = a.height;
+        opt.width = a.width;
+        opt.steps = a.steps;
+        opt.guidance = a.guidance;
+        opt.skip_layer = a.skip_layer;
+        opt.solver = a.solver;
+        opt.seed = a.seed;
+        opt.backend = a.backend;
+        opt.keep_all = a.keep_all;
+        opt.cfg_reuse = a.cfg_reuse;
+        using Clock = std::chrono::steady_clock;
+        auto t0 = Clock::now();
+        coffin::Tensor img = pipe.run(a.prompt, a.negative, opt);
+        auto t1 = Clock::now();
+        coffin::Tensor hwc = coffin::image_to_uint8_hwc(img);
+        if (!coffin::write_png(out_png.string(), hwc))
+          throw std::runtime_error("write_png failed");
+        status["state"] = "done";
+        status["ok"] = true;
+        status["total_s"] = std::chrono::duration<double>(t1 - t0).count();
+        status["width"] = hwc.shape()[1];
+        status["height"] = hwc.shape()[0];
+        status["png"] = stem + ".png";
+        status["prompt"] = a.prompt;
+        status.write_file(status_path.string(), 2);
+        std::cout << "[mossimage] served " << stem << " in "
+                  << status.get_number("total_s", 0.0) << "s\n";
+      } catch (const std::exception& e) {
+        status["state"] = "done";
+        status["ok"] = false;
+        status["error"] = e.what();
+        status.write_file(status_path.string(), 2);
+        std::cerr << "[mossimage] request " << stem << " failed: " << e.what() << "\n";
+      }
+      fs::rename(req_path, ddir / req_path.filename(), ec);
+      if (ec) fs::remove(req_path, ec);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  }
+  pipe.close();
+  return 0;
 }
 
 bool parse_int(const std::string& s, int& out) {
@@ -94,6 +224,16 @@ int main(int argc, char** argv) {
     } else if (a == "--solver") {
       args.solver = next("--solver");
       if (args.solver != "euler" && args.solver != "multistep2") return 2;
+    } else if (a == "--backend") {
+      args.backend = next("--backend");
+      if (args.backend != "auto" && args.backend != "cpu" && args.backend != "corex") return 2;
+    } else if (a == "--keep") {
+      std::string k = next("--keep");
+      if (k == "all") args.keep_all = true;
+      else if (k == "swap") args.keep_all = false;
+      else return 2;
+    } else if (a == "--cfg-reuse") {
+      args.cfg_reuse = true;
     } else if (a == "--seed") {
       try {
         args.seed = std::stoull(next("--seed"));
@@ -102,6 +242,8 @@ int main(int argc, char** argv) {
       }
     } else if (a == "--out") {
       args.out = next("--out");
+    } else if (a == "--serve-dir") {
+      args.serve_dir = next("--serve-dir");
     } else if (a == "-h" || a == "--help") {
       print_usage();
       return 0;
@@ -117,6 +259,14 @@ int main(int argc, char** argv) {
     print_usage();
     return 2;
   }
+  if (!args.serve_dir.empty()) {
+    try {
+      return serve_directory(args);
+    } catch (const std::exception& e) {
+      std::cerr << "[mossimage] error: " << e.what() << "\n";
+      return 1;
+    }
+  }
   if (args.prompt.empty()) {
     std::cerr << "error: --prompt is required\n";
     return 2;
@@ -131,6 +281,9 @@ int main(int argc, char** argv) {
     opt.skip_layer = args.skip_layer;
     opt.solver = args.solver;
     opt.seed = args.seed;
+    opt.backend = args.backend;
+    opt.keep_all = args.keep_all;
+    opt.cfg_reuse = args.cfg_reuse;
 
     using Clock = std::chrono::steady_clock;
     auto secs = [](Clock::time_point a, Clock::time_point b) {

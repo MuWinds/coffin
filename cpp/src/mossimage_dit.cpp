@@ -87,14 +87,22 @@ void rope_tables(int64_t H, int64_t W, int64_t S, int64_t hd, double base,
     return 0.0;
   };
 
+  // 对齐 models/mossimage/dit.py: phase = coord[:, :, None] * bands[None, None, :]，
+  // 展开成 [d=0..3, j=0..bands-1] 共 hd/2 维，后半段直接镜像复制以配合 rotate_half。
+  const int64_t half = hd / 2;
   for (int64_t n = 0; n < N; ++n) {
-    for (int64_t j = 0; j < bands; ++j) {
-      double phase = 0.0;
-      for (int d = 0; d < 4; ++d) phase += coord_at(n, d) * freqs[j];
-      cos_out[n * hd + j] = static_cast<float>(std::cos(phase));
-      sin_out[n * hd + j] = static_cast<float>(std::sin(phase));
-      cos_out[n * hd + bands + j] = cos_out[n * hd + j];
-      sin_out[n * hd + bands + j] = sin_out[n * hd + j];
+    for (int d = 0; d < 4; ++d) {
+      const double c = coord_at(n, d);
+      for (int64_t j = 0; j < bands; ++j) {
+        const double phase = c * freqs[j];
+        const int64_t idx = d * bands + j;
+        const float cv = static_cast<float>(std::cos(phase));
+        const float sv = static_cast<float>(std::sin(phase));
+        cos_out[n * hd + idx] = cv;
+        sin_out[n * hd + idx] = sv;
+        cos_out[n * hd + half + idx] = cv;
+        sin_out[n * hd + half + idx] = sv;
+      }
     }
   }
 }
@@ -409,9 +417,11 @@ Tensor MossImageDit::forward(const Tensor& latent, float sigma, const Tensor& ct
   std::vector<float> vel(hw * ch);
   proj(w.fl, {}, yh.data(), hw, vel.data());
 
+  // 速度场 vel 为 [hw, ch]，写回 NCHW latent [1, ch, H, W] 必须做转置。
   Tensor out({1, ch, H, W}, DType::F32);
   float* op = out.f32();
-  for (int64_t i = 0; i < hw * ch; ++i) op[i] = vel[i];
+  for (int64_t p = 0; p < hw; ++p)
+    for (int64_t c = 0; c < ch; ++c) op[c * hw + p] = vel[p * ch + c];
   return out;
 }
 

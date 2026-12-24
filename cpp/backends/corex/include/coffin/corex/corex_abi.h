@@ -865,6 +865,58 @@ int coffin_tp_add_bf16_inplace(void* dst_bf16, const void* src_bf16, int n,
 int coffin_tp_bf16_to_f32(const void* in_bf16, void* out_f32, int n,
                           void* stream, char* err, int errlen);
 
+// MOSS-Image CoreX dense ops + BF16 FlashAttention (moss_ops.cu + fa_bf16.cu)
+int coffin_flash_attn_bf16(const void* qp, const void* kp, const void* vp, void* outp,
+                           long long B, long long S, long long H,
+                           long long qpitch, long long kpitch, long long vpitch,
+                           long long opitch, double scale, int causal,
+                           void* stream, char* errbuf, int errlen);
+
+int coffin_moss_add_bias(void* out, const void* bias, int cols, long long total, int code, void* stream, char* err, int errlen);
+int coffin_moss_res(void* inout, const void* add, const void* gate, int cols, long long total, int code, int grows, void* stream, char* err, int errlen);
+int coffin_moss_modulate(const void* in, const void* scale, const void* shift, void* out, int cols, long long total, int code, int srows, void* stream, char* err, int errlen);
+int coffin_moss_situ(const void* hid, const void* gate, void* out, long long total, int code, void* stream, char* err, int errlen);
+int coffin_moss_silu(const void* in, void* out, long long total, int code, void* stream, char* err, int errlen);
+int coffin_moss_sigmoid_mul(const void* x, const void* gate, void* out, long long total, int code, void* stream, char* err, int errlen);
+int coffin_moss_cast(const void* src, void* dst, long long total, int in_code, int out_code, void* stream, char* err, int errlen);
+int coffin_moss_transpose(const void* in, void* out, int rows, int cols, int code, void* stream, char* err, int errlen);
+int coffin_moss_softmax(void* x, int rows, int cols, int code, void* stream, char* err, int errlen);
+int coffin_moss_embed(const void* ids, const void* w, void* out, int s, int h, int code, void* stream, char* err, int errlen);
+int coffin_moss_conv1d4_silu(const void* x, const void* w, void* out, int s, int C, int code, void* stream, char* err, int errlen);
+int coffin_moss_gdn_split(const void* act, const void* b, const void* a, const void* A_log, const void* dt_bias, void* q, void* k, void* v, void* g, void* beta, int s, int nk, int nv, int dk, int dv, int code, void* stream, char* err, int errlen);
+int coffin_moss_attn(const void* q, const void* k, const void* v, void* out, int s, int nh, int nkv, int hd, double scale, int causal, int code, void* stream, char* err, int errlen);
+int coffin_moss_conv2d(const void* x, const void* w, const void* bias, void* out, int Cin, int Cout, int H, int W, int ks, int pad, int code, void* stream, char* err, int errlen);
+int coffin_moss_im2col(const void* x, void* col, int Cin, int H, int W, int row0, int rows, int ks, int pad, void* stream, char* err, int errlen);
+int coffin_moss_groupnorm(const void* x, const void* gamma, const void* beta, void* out, int C, int H, int W, int groups, double eps, int silu, int code, void* stream, char* err, int errlen);
+int coffin_moss_upsample2x(const void* in, void* out, int C, int H, int W, int code, void* stream, char* err, int errlen);
+int coffin_moss_im2col9(const void* x, void* a, int Cin, int H, int W, int off, int rows, int ld, int out_code, void* stream, char* err, int errlen);
+int coffin_moss_w9(const void* w, void* w9, int Cin, int Cout, int ld, int out_code, void* stream, char* err, int errlen);
+int coffin_moss_blit_cols(const void* src, const void* bias, void* dst, int Cout, int ld, int rows, int off, int HW, int src_code, void* stream, char* err, int errlen);
+int coffin_moss_add_bias_ch(void* out, const void* bias, int Cout, int HW, void* stream, char* err, int errlen);
+int coffin_moss_groupnorm_fast(const void* x, const void* gamma, const void* beta, void* out, void* stats, int C, int H, int W, int groups, double eps, int silu, void* stream, char* err, int errlen);
+int coffin_moss_rms_modulate(const void* x, const void* w, const void* scale, const void* shift, void* out, int rows, int cols, int out_ld, double eps, void* stream, char* err, int errlen);
+int coffin_moss_res_rms_modulate(void* x, const void* add, const void* gate, const void* w, const void* scale, const void* shift, void* out, int rows, int cols, int out_ld, double eps, void* stream, char* err, int errlen);
+int coffin_moss_qkv_norm_rope(void* qkv, const void* qw, const void* kw, const void* cos_t, const void* sin_t, int rows, int nh, int qkv_ld, double eps, void* stream, char* err, int errlen);
+int coffin_moss_situ_fused(const void* ug, void* out, int rows, int ffn, int out_ld, void* stream, char* err, int errlen);
+int coffin_moss_cfg_combine(const void* cond, const void* uncond, void* v_out, void* lat_inout, double guidance, double ds, long long total, void* stream, char* err, int errlen);
+int coffin_moss_lat_step2(void* lat, const void* v1, const void* v2, double c1, double c2, long long total, void* stream, char* err, int errlen);
+int coffin_moss_copy_pad2d(const void* src, void* dst, int rows, int cols, int dst_ld, void* stream, char* err, int errlen);
+int coffin_moss_quant_weight_i8_pad(const void* w, void* wq, void* ws, int N, int K, int dst_ld, void* stream, char* err, int errlen);
+int coffin_moss_situ_quant_i8(const void* ug, void* out_q, void* out_s, int rows, int ffn, int out_ld, void* stream, char* err, int errlen);
+int coffin_moss_i32_res_rms_modulate(void* x, const void* acc, const void* xs, const void* ws, const void* gate, const void* w, const void* scale, const void* shift, void* out, int rows, int cols, int out_ld, double eps, void* stream, char* err, int errlen);
+int coffin_moss_i32_res(void* x, const void* acc, const void* xs, const void* ws, const void* gate, int rows, int cols, void* stream, char* err, int errlen);
+int coffin_moss_pack_lat(const void* src, void* dst, int ch, int hw, void* stream, char* err, int errlen);
+int coffin_moss_unpack_lat(const void* src, void* dst, int ch, int hw, void* stream, char* err, int errlen);
+int coffin_moss_denorm_unpatch(const void* z, const void* mean, const void* var, void* out, int C4, int H, int W, int bn_len, void* stream, char* err, int errlen);
+int coffin_moss_zero_rows_bf16(void* buf, int row0, int row1, int ld, void* stream, char* err, int errlen);
+int coffin_moss_qkv_norm_rope_fast(void* qkv, const void* qw, const void* kw, const void* cos_t, const void* sin_t, int rows, int nh, int qkv_ld, double eps, void* stream, char* err, int errlen);
+int coffin_moss_quant_weight_i8_kn(const void* w_nk, void* w_kn, void* ws, int N, int K, void* stream, char* err, int errlen);
+int coffin_moss_i32_strided_res_rms_mod(void* x, const void* acc, const void* xs, const void* ws, const void* gate, const void* nw, const void* scale, const void* shift, void* out, int rows, int cols, int acc_ld, int out_ld, double eps, void* stream, char* err, int errlen);
+int coffin_moss_rms_norm_bf16(const void* x, const void* w, void* y, int rows, int cols, double eps, void* stream, char* err, int errlen);
+int coffin_moss_rms_norm_gated_bf16(const void* x, const void* w, const void* gate, void* y, int rows, int cols, double eps, void* stream, char* err, int errlen);
+int coffin_moss_silu_mul_bf16(const void* gate, const void* up, void* out, long long total, void* stream, char* err, int errlen);
+int coffin_moss_rope_apply_bf16(const void* q, const void* k, const void* cos_t, const void* sin_t, void* q_out, void* k_out, int rows, int nh, int nkv, int hd, int rot, void* stream, char* err, int errlen);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

@@ -75,7 +75,9 @@ if(COFFIN_ENABLE_COREX)
     "${COREX_KERNEL_DIR}/delta.cu"
     "${COREX_KERNEL_DIR}/delta_prologue.cu"
     "${COREX_KERNEL_DIR}/qwen35_ops.cu"
-    "${COREX_KERNEL_DIR}/qwen4_ops.cu")
+    "${COREX_KERNEL_DIR}/qwen4_ops.cu"
+    "${COREX_KERNEL_DIR}/moss_ops.cu"
+    "${COREX_KERNEL_DIR}/fa_bf16.cu")
 
   set(COREX_OBJ_DIR "${CMAKE_CURRENT_BINARY_DIR}/corex_kernels")
   file(MAKE_DIRECTORY "${COREX_OBJ_DIR}")

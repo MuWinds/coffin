@@ -215,4 +215,32 @@ class Qwen4DeviceRunner {
 std::unique_ptr<Qwen4DeviceRunner> create_corex_qwen4_runner(
     Backend& b, const Qwen4DeviceSpec& spec, std::string* err);
 
+// MOSS-Image 设备常驻执行器接口（直接流式加载原始 safetensors 到 BI-V100 显存）
+struct MossImageRunTiming {
+  double text_load_s = 0.0;
+  double encode_s = 0.0;
+  double dit_load_s = 0.0;
+  double sample_s = 0.0;
+  double vae_load_s = 0.0;
+  double decode_s = 0.0;
+};
+
+class MossImageDeviceRunner {
+ public:
+  virtual ~MossImageDeviceRunner() = default;
+  virtual Tensor run(const std::vector<int>& pos_ids, const std::vector<int>& neg_ids,
+                     int height, int width, int steps, float guidance, int skip_layer,
+                     const std::string& solver, uint64_t seed,
+                     const Tensor* init_latent, bool cfg_reuse, bool keep_all,
+                     MossImageRunTiming* timing = nullptr) = 0;
+  virtual Tensor encode_one(const std::vector<int>& ids) = 0;
+  virtual Tensor dit_forward(const Tensor& latent, float sigma, const Tensor& ctx,
+                             const std::vector<int>& skip_layers) = 0;
+  virtual Tensor vae_decode(const Tensor& latent) = 0;
+  virtual void close() = 0;
+};
+
+std::unique_ptr<MossImageDeviceRunner> create_corex_mossimage_runner(
+    const std::string& model_dir, std::string* err);
+
 }  // namespace coffin
