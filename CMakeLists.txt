@@ -3,9 +3,9 @@ project(coffin_cpp VERSION 0.1.0 LANGUAGES CXX)
 
 # coffin.cpp -- a llama.cpp-style C++17 inference engine for Coffin checkpoints
 #
-#   cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release
-#   cmake --build cpp/build
-#   ctest --test-dir cpp/build --output-on-failure
+#   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+#   cmake --build build
+#   ctest --test-dir build --output-on-failure
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

@@ -5,13 +5,13 @@ coffin 推理引擎的 C++17 重写，参照 llama.cpp 的工程形态：一个�
 C++ 实现独立成体系，不依赖 Python 运行时，也不提供 Python 绑定/兼容层。
 
 ```powershell
-cpp/build/bin/coffin-cli        -m <model_dir> -p "你好" -n 128     # 文本生成 / 对话 / 查看模型信息
-cpp/build/bin/coffin-server     -m <model_dir> --port 8080          # OpenAI 兼容 HTTP/SSE 服务
-cpp/build/bin/coffin-quantize   --input <raw_ckpt> --output <dir>   # 离线 int8-nk 权重预量化
-cpp/build/bin/coffin-qwenimage  -m <model_dir> --prompt "..." --out x.png   # Qwen-Image 文生图/图生图
-cpp/build/bin/coffin-mossimage  -m <model_dir> --prompt "..." --out x.png   # MOSS-Image 文生图
-cpp/build/bin/coffin-tests                                          # 单元测试（178 条，golden 对齐参考实现）
-cpp/build/bin/bench_backend                                         # 后端性能探针：计时 linear / decode / prefill 注意力
+build/bin/coffin-cli        -m <model_dir> -p "你好" -n 128     # 文本生成 / 对话 / 查看模型信息
+build/bin/coffin-server     -m <model_dir> --port 8080          # OpenAI 兼容 HTTP/SSE 服务
+build/bin/coffin-quantize   --input <raw_ckpt> --output <dir>   # 离线 int8-nk 权重预量化
+build/bin/coffin-qwenimage  -m <model_dir> --prompt "..." --out x.png   # Qwen-Image 文生图/图生图
+build/bin/coffin-mossimage  -m <model_dir> --prompt "..." --out x.png   # MOSS-Image 文生图
+build/bin/coffin-tests                                          # 单元测试（178 条，golden 对齐参考实现）
+build/bin/bench_backend                                         # 后端性能探针：计时 linear / decode / prefill 注意力
 ```
 
 ## 特性
@@ -64,19 +64,19 @@ cpp/build/bin/bench_backend                                         # 后端性�
 ```powershell
 # Windows (MSYS2 UCRT64 g++)
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
-cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
-cmake --build cpp/build
-ctest --test-dir cpp/build --output-on-failure
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
 ```bash
 # Linux / macOS
-cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build cpp/build
-ctest --test-dir cpp/build --output-on-failure
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
-构建产物：`cpp/build/libcoffin.a`、`cpp/build/bin/{coffin-cli,coffin-server,coffin-quantize,coffin-qwenimage,coffin-mossimage,coffin-tests,bench_backend}`。
+构建产物：`build/libcoffin.a`、`build/bin/{coffin-cli,coffin-server,coffin-quantize,coffin-qwenimage,coffin-mossimage,coffin-tests,bench_backend}`。
 
 CMake 选项：
 
@@ -120,7 +120,7 @@ CMake 选项：
 ### coffin-server（OpenAI 兼容）
 
 ```powershell
-cpp/build/bin/coffin-server -m C:\models\qwen3.5-4b --host 127.0.0.1 --port 8080 --max-seq 8192 --backend cpu
+build/bin/coffin-server -m C:\models\qwen3.5-4b --host 127.0.0.1 --port 8080 --max-seq 8192 --backend cpu
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d `
   '{"model":"qwen","messages":[{"role":"user","content":"你好"}],"stream":true}'
 ```
@@ -137,7 +137,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 ### coffin-quantize
 
 ```powershell
-cpp/build/bin/coffin-quantize --input .\Qwen3.5-4B --output .\Qwen3.5-4B-int8 [--include-vision] [--shard-bytes N]
+build/bin/coffin-quantize --input .\Qwen3.5-4B --output .\Qwen3.5-4B-int8 [--include-vision] [--shard-bytes N]
 ```
 
 输出目录含 `quant_index.json` + `quant-000NN-of-000MM.safetensors`（可量化的 2-D 投影写成
@@ -148,10 +148,10 @@ cpp/build/bin/coffin-quantize --input .\Qwen3.5-4B --output .\Qwen3.5-4B-int8 [-
 ### coffin-qwenimage / coffin-mossimage
 
 ```powershell
-cpp/build/bin/coffin-qwenimage -m .\Qwen-Image-2.1 --prompt "a red fox in snow" `
+build/bin/coffin-qwenimage -m .\Qwen-Image-2.1 --prompt "a red fox in snow" `
     --size 1024x1024 --steps 4 --seed 7 --out fox.png [--image src.png] `
     [--negative "blurry"] [--guidance 3.0]
-cpp/build/bin/coffin-mossimage -m .\MOSS-Image --prompt "a cat" `
+build/bin/coffin-mossimage -m .\MOSS-Image --prompt "a cat" `
     --height 512 --width 512 --steps 20 --seed 7 --guidance 3.0 `
     [--solver euler|multistep2] [--skip-layer 22] [--no-cfg-cache] `
     [--no-vae] [--fake-text] `
@@ -263,7 +263,7 @@ PP 按层区间切 stage 并在前向用 `relay_send/relay_recv` 接力激活。
 
 ## 测试
 
-`cpp/build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **225** 条用例：
+`build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **225** 条用例：
 核心/JSON/dtype/tensor、全部 CPU 算子（对照 Python golden）、safetensors/int8 量化/权重加载（含多分片
 `index.json` 与前缀别名）、分页 KV 缓存/基数树/块管理、LLMEngine 调度与采样（含多行隔离、seed、1024 惩罚窗口、
 调度公平性/抢占）、Qwen3.5 稠密/MoE/Vision（独立塔 + 模型内集成）/MTP（golden）、

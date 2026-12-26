@@ -49,7 +49,7 @@ GEN_ARGS=""
 if command -v ninja >/dev/null 2>&1; then
   GEN_ARGS="-G Ninja"
 fi
-cmake -S "$JOB_DIR/cpp" -B "$BUILD_DIR" $GEN_ARGS \
+cmake -S "$JOB_DIR" -B "$BUILD_DIR" $GEN_ARGS \
   -DCMAKE_BUILD_TYPE=Release \
   -DCOFFIN_ENABLE_COREX=ON \
   -DCOREX_ROOT="$COREX_ROOT" \

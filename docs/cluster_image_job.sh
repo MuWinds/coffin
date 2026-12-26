@@ -2,7 +2,7 @@ set -uo pipefail
 # =============================================================================
 # cluster_image_job.sh -- qjob.py 作业入口（作为 run.sh 上传到作业目录根）
 #
-# 提交示例（在 platform/scow/tools 下，用干净的 cpp 源码 staging 目录）：
+# 提交示例（在 platform/scow/tools 下，用干净的源码 staging 目录）：
 #   python qjob.py img-bench-1 --script ../../../coffin-repo/stage/run.sh \
 #       --tree ../../../coffin-repo/stage/coffin:coffin \
 #       --gpus 8 -c 96 -t 120 --wait --tail 0
@@ -33,4 +33,4 @@ echo "[job] workdir=${WORKDIR} out=${OUT_ROOT} jobs=${JOBS} omp=${OMP_NUM_THREAD
 echo "[job] qwen_model=${QWEN_MODEL}"
 echo "[job] moss_model=${MOSS_MODEL}"
 
-exec bash "${WORKDIR}/cpp/docs/cluster_image_bench.sh"
+exec bash "${WORKDIR}/docs/cluster_image_bench.sh"

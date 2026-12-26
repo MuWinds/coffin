@@ -21,7 +21,7 @@ Python `coffin/backends/corex/` backend, ported kernel-by-kernel.
 ## Layout
 
 ```
-cpp/
+.
 ├── src/backend_corex.cpp                 # CorexBackend : Backend + factory
 ├── cmake/corex.cmake                      # option(COFFIN_ENABLE_COREX OFF)
 └── backends/corex/
@@ -48,17 +48,17 @@ cpp/
 Default CPU-only build (no CoreX involvement):
 
 ```sh
-cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build cpp/build
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
 ```
 
 Enable the CoreX backend on the CoreX cluster:
 
 ```sh
-cmake -S cpp -B cpp/build -G Ninja \
+cmake -S . -B build -G Ninja \
   -DCOFFIN_ENABLE_COREX=ON \
   -DCOREX_ROOT=/path/to/corex-sdk
-cmake --build cpp/build
+cmake --build build
 ```
 
 - `COFFIN_ENABLE_COREX` (default `OFF`): enables the backend. `OFF` leaves the
@@ -207,10 +207,10 @@ instantiated on fp32.
 
 ```sh
 # 1. 主权重 + 路由专家 W4G128 + PLE 分片元数据（~300s on compute node）
-python cpp/tools/pack_qwen4_biv100.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-q4pack --workers 16
+python tools/pack_qwen4_biv100.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-q4pack --workers 16
 
 # 2. 可选但推荐：稠密层直量化 BF16 -> W4G128（~34s，消除 BF16->INT8->W4 双重量化误差）
-python cpp/tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-q4pack
+python tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-q4pack
 ```
 
 ### 核心优化（`kernels/qwen4_ops.cu` + `CorexQwen4Runner`）
@@ -317,11 +317,11 @@ python cpp/tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qw
 
 - **真机编译与测速命令**（登录 SCOW 后在节点执行，无 Ninja 时自动回退 Unix Makefiles）：
   ```sh
-  cmake -S cpp -B cpp/build-corex -DCMAKE_BUILD_TYPE=Release \
+  cmake -S . -B build-corex -DCMAKE_BUILD_TYPE=Release \
     -DCOFFIN_ENABLE_COREX=ON -DCOREX_ROOT=/usr/local/corex -DCOREX_GPU_ARCH=ivcore10
-  cmake --build cpp/build-corex -j
-  cpp/build-corex/bin/bench_backend --qwen35-4b 20
-  cpp/build-corex/bin/coffin-cli -m /path/to/Qwen3.5-4B-int8-nk --backend corex --stream \
+  cmake --build build-corex -j
+  build-corex/bin/bench_backend --qwen35-4b 20
+  build-corex/bin/coffin-cli -m /path/to/Qwen3.5-4B-int8-nk --backend corex --stream \
     -p "The capital of France is" -n 64 --max-seq 4096 --no-prefix-cache
   ```
 

@@ -16,7 +16,7 @@ set -uo pipefail
 # 失败不阻断另一阶段；末尾打印并落盘 summary。
 #
 # 变量：
-#   WORKDIR        必选：随载荷同步下来的源码树（其下含 cpp/）
+#   WORKDIR        必选：随载荷同步下来的源码树
 #   QWEN_MODEL     Qwen-Image checkpoint 根目录；留空跳过 Qwen 阶段
 #   MOSS_MODEL     MOSS-Image checkpoint 根目录；留空跳过 MOSS 阶段
 #   PROMPT         正向提示词（默认 a red fox in snow）
@@ -28,14 +28,14 @@ set -uo pipefail
 #   SOLVER_MOSS    MOSS 求解器 euler|multistep2（默认 euler）
 #   SEED           初始噪声种子（默认 7）
 #   OUT_ROOT       产物/日志目录（默认 $WORKDIR/bench_out）
-#   BUILD_DIR      C++ 构建目录（默认 $WORKDIR/cpp/build）
+#   BUILD_DIR      C++ 构建目录（默认 $WORKDIR/build）
 #   JOBS           构建并行度（默认 nproc）
 #   CMAKE_GENERATOR  显式生成器；缺省探测 Ninja，无 Ninja 回退 Unix Makefiles
 #   EXTRA_ARGS     追加到 cmake 配置命令的额外参数（空格分隔）
 #   SKIP_BUILD     置 1 跳过配置/构建，直接复用已存在二进制
 # =============================================================================
 
-WORKDIR="${WORKDIR:?set WORKDIR to the synced coffin source tree (contains cpp/)}"
+WORKDIR="${WORKDIR:?set WORKDIR to the synced coffin source tree (contains the root CMakeLists.txt)}"
 QWEN_MODEL="${QWEN_MODEL:-}"
 MOSS_MODEL="${MOSS_MODEL:-}"
 PROMPT="${PROMPT:-a red fox in snow}"
@@ -47,13 +47,13 @@ STEPS_MOSS="${STEPS_MOSS:-20}"
 SOLVER_MOSS="${SOLVER_MOSS:-euler}"
 SEED="${SEED:-7}"
 OUT_ROOT="${OUT_ROOT:-${WORKDIR}/bench_out}"
-BUILD_DIR="${BUILD_DIR:-${WORKDIR}/cpp/build}"
+BUILD_DIR="${BUILD_DIR:-${WORKDIR}/build}"
 JOBS="${JOBS:-$(nproc)}"
 CMAKE_GENERATOR="${CMAKE_GENERATOR:-}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 
-CPP_DIR="${WORKDIR}/cpp"
+CPP_DIR="${WORKDIR}"
 
 mkdir -p "${OUT_ROOT}"
 

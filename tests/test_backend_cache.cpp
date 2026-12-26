@@ -1,7 +1,7 @@
 // @file test_backend_cache.cpp
 // @brief 设备权重驻留缓存的 host 侧簿记测试：键相等 / 哈希 / 命中未命中 / 清空。
 //
-// Module: coffin/cpp/tests。缓存句柄用 int 占位（不依赖任何 GPU SDK），验证纯
+// Module: coffin/tests。缓存句柄用 int 占位（不依赖任何 GPU SDK），验证纯
 // 标准库部分的正确性；CoreX/HIP 后端把 CxDeviceBuffer / HipBuf 存入同一模板。
 
 #include "coffin/weight_cache.hpp"

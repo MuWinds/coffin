@@ -16,7 +16,7 @@
 | Qwen-Image 端到端出图 | ✅ 出图 / ⚠️ 画质未达标 | 512×512、4 步 `euler` 生成 PNG（769 KB，sha256 `2cc692f8…`），耗时 1:05:17、MaxRSS 123,511,824 KB；目视为紫/绿色块状抽象图，非语义内容，见 §5 |
 | 实测暴露的真实权重专属问题 | ✅ 已修复 6 类 | tokenizer merges 数组、MOSS zero-centered 增益、Qwen DiT gate、Qwen plan 越界、VAE denorm 广播防护、多头注意力并行/点积向量化 |
 | 本地全量回归 | ✅ 185 passed, 0 failed | HEAD `0578ca2`，MSYS2 ucrt64 GCC 15.2.0，OpenMP 启用 |
-| 测试脚本与作业入口 | ✅ 已入库 | `cpp/docs/cluster_real_run.sh`、`cluster_image_bench.sh`、`cluster_image_job.sh` |
+| 测试脚本与作业入口 | ✅ 已入库 | `docs/cluster_real_run.sh`、`cluster_image_bench.sh`、`cluster_image_job.sh` |
 
 ## 2. 远端环境与模型
 
@@ -24,7 +24,7 @@
 - 作业参数：`qjob.py <tag> --gpus 8 -c 96`，实际资源为单节点 96 核（`nproc=96` cgroup）与 8 卡；
   C++ 管线当前只使用 CPU，GPU 仅随作业分配未参与计算。
 - 实测节点：Intel Xeon Gold 6330 @ 2.00 GHz，2×28 核 56 线程（在线 CPU 112，配额 96），
-  AVX-512（含 VNNI/BF16 等），L2 70 MiB / L3 84 MiB，NUMA 2 节点；快照见 `cpp/docs/real-bench/host_info.txt`。
+  AVX-512（含 VNNI/BF16 等），L2 70 MiB / L3 84 MiB，NUMA 2 节点；快照见 `docs/real-bench/host_info.txt`。
 - 登录节点工具链：g++ 10.3.1、cmake 3.26.4、ninja 1.10.2、OpenMP `-fopenmp` 可用；
   计算节点作业内构建使用 g++ 10.x + Release + `-DCOFFIN_NATIVE=ON`。
 - 模型目录（注意不是 `~/models`）：
@@ -68,7 +68,7 @@
 | 四路累加+注意力并行 `mossfast1` | 6484 | PASS | **17:54.72** | 35090.51 s | 313.85 s | 52,031,704 | 512×512 PNG，769 KB，sha256 `77d373213e75c715fe8cc4812c694b9255ef1fad4d80cf23b2f28052deeb27d0`（浮点归约顺序不同，像素统计与旧版一致到小数点后 1 位） |
 
 - 提速：注意力并行相对旧版约 **4.15×**（1:49:30 → 26:23）；四路累加再约 **1.47×**（→ 17:55）；总相对旧版约 **6.1×**。
-- 产物：`cpp/docs/real-bench/moss_512x512_4step.png`、`moss_512x512_4step.time`、`mossfast_512x512_4step.png`、`mossfast_512x512_4step.time`。
+- 产物：`docs/real-bench/moss_512x512_4step.png`、`moss_512x512_4step.time`、`mossfast_512x512_4step.png`、`mossfast_512x512_4step.time`。
 - 备注：`mossopt1` 与旧版 sha256 完全一致，说明“按 head 并行/按输出列分块”未改变数值结果；`mossfast1` 因累加顺序变化单纯哈希改变，像素统计一致（mean≈[124.8,119.7,107.3]，std≈[75.7,74.6,74.3]）。
 
 ### 4.2 Qwen-Image（`euler`，4 步）——已成功出图
@@ -83,7 +83,7 @@
 | `qwenfast2`（OpenMP SIMD reduction） | 6485 | CANCELLED | 已在 `qwenfast1` 拿到 512×512 4 步完整结果后取消，释放节点以便清理；SIMD 优化保留在 HEAD `0578ca2` 且本地 185 测试通过 |
 
 - `[timing]`：`generate_s=3915.1`、`save_s=0.0096`、`total_s=3917.17`（`load_s=2.06e-06` 为懒加载计时口径，权重实际加载计入 generate）。
-- 产物：`cpp/docs/real-bench/qwen_512x512_4step.png`、`qwen_512x512_4step.time`。
+- 产物：`docs/real-bench/qwen_512x512_4step.png`、`qwen_512x512_4step.time`。
 - 性能结论：Qwen-Image-2.1 在 96 线程 Xeon Gold 6330 上 512×512 4 步约 65 分钟，推算有效算力约数十 GFLOPS 级；
   MaxRSS 约 117.8 GiB（真实权重按 fp32 解压入内存），需大内存节点；`imgopta1` 超时说明未向量化版本对 60 分钟级窗口不可靠。
 
@@ -113,7 +113,7 @@ export MODEL_DIR=$HOME/coffin-work/models/Qwen-Image-2.1
 export OUT=$JOB_DIR/bench_out/qwenimage.png
 export PROMPT="a red fox in snow" SIZE=512x512 STEPS=4 SOLVER=euler SEED=7
 export JOBS=96 OMP_NUM_THREADS=96 EXTRA_ARGS="-DCOFFIN_NATIVE=ON"
-bash $JOB_DIR/coffin/cpp/docs/cluster_real_run.sh qwenimage
+bash $JOB_DIR/coffin/docs/cluster_real_run.sh qwenimage
 
 # MOSS 将 MODEL_DIR 换成 $HOME/coffin-work/models/MOSS-Image-SFT，
 # SOLVER=multistep2，并调用 cluster_real_run.sh mossimage。
@@ -121,7 +121,7 @@ bash $JOB_DIR/coffin/cpp/docs/cluster_real_run.sh qwenimage
 
 ### 6.2 双模型单作业 runner
 
-`cpp/docs/cluster_image_job.sh` 作为 qjob `run.sh`，通过 `cluster_image_bench.sh` 依次跑 Qwen + MOSS，
+`docs/cluster_image_job.sh` 作为 qjob `run.sh`，通过 `cluster_image_bench.sh` 依次跑 Qwen + MOSS，
 输出 `qwen.png`、`moss.png`、`*.time`、`*.record`、`host_info.txt`、`summary.txt`。
 实测 `imgopta1` 在 1:00:01 被 TIMEOUT（该次作业实际只获得约 60 分钟窗口）；`qwenfast1` 以 `-t 120` 运行 1:05:17 成功。长耗时模型建议拆成单模型作业并确认 `-t 120` 生效。
 
@@ -129,10 +129,10 @@ bash $JOB_DIR/coffin/cpp/docs/cluster_real_run.sh qwenimage
 
 ```powershell
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
-cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
-cmake --build cpp/build
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+cmake --build build
 $env:COFFIN_TEST_TMP = "$env:TEMP\coffin-test-run"
-cpp/build/bin/coffin-tests.exe
+build/bin/coffin-tests.exe
 ```
 
 实测：`185 passed, 0 failed`（tokenizer 14、qwenimage 13 含 plan/gate/tiled GEMM 回归全部通过）。

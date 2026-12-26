@@ -19,13 +19,13 @@ CPU 语义递推。
 
 ```bash
 # 默认 CPU-only
-cmake -S cpp -B cpp/build
-cmake --build cpp/build
+cmake -S . -B build
+cmake --build build
 
 # 打开 HIP
-cmake -S cpp -B cpp/build -DCOFFIN_ENABLE_HIP=ON \
+cmake -S . -B build -DCOFFIN_ENABLE_HIP=ON \
       -DCMAKE_PREFIX_PATH=/opt/rocm
-cmake --build cpp/build
+cmake --build build
 ```
 
 相关环境变量 / CMake 变量：

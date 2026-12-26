@@ -11,10 +11,10 @@
 #                            non-standard location).
 #
 # Configure:
-#   cmake -S cpp -B cpp/build -DCOFFIN_ENABLE_HIP=ON \
+#   cmake -S . -B build -DCOFFIN_ENABLE_HIP=ON \
 #         -DCMAKE_PREFIX_PATH=/opt/rocm
 # Build:
-#   cmake --build cpp/build
+#   cmake --build build
 
 option(COFFIN_ENABLE_HIP "Build the HIP (AMD ROCm) GPU backend" OFF)
 

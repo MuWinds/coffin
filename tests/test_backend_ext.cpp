@@ -1,7 +1,7 @@
 // @file test_backend_ext.cpp
 // @brief 批量 / 序列扩展接口的 CPU 参考路径对照：linear_seq、attn_prefill。
 //
-// Module: coffin/cpp/tests。默认后端是 CPU；新接口在 CPU 上走回退实现，这里用
+// Module: coffin/tests。默认后端是 CPU；新接口在 CPU 上走回退实现，这里用
 // 手工线性投影与逐行 paged 注意力做参照，验证批量路径语义与参考一致。CoreX/HIP
 // 设备内核在有 GPU 的环境上另测（见 backends/*/README.md 的验证范围）。
 

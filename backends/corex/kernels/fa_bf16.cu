@@ -1,7 +1,7 @@
 // @file fa_bf16.cu
 // @brief bf16 FlashAttention 前向（BI-V100 / ivcore10），零 sP 共享内存 + 64-lane shfl 转置。
 //
-// Module: coffin/cpp/backends/corex/kernels。
+// Module: coffin/backends/corex/kernels。
 //
 // Constraints:
 //   * head dim 固定 128；Q/K/V/O 行间距显式传参，支持打包 QKV 零拷贝视图。

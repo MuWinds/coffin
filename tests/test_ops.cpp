@@ -2,7 +2,7 @@
 // @brief 算子级对照：CpuBackend / LinearWeight / RMSNorm / TiedEmbedding 对
 //        tests/golden/ops_golden.hpp（torch + reference backend 生成）。
 //
-// Module: coffin/cpp/tests。运行命令见 PORTING.md 与 cpp/AGENTS.md；standalone g++。
+// Module: coffin/tests。运行命令见 PORTING.md；standalone g++。
 //
 // Constraints:
 //   * 只 include test_util.hpp 与 golden 头；不引入第三方依赖。

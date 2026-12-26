@@ -1,10 +1,10 @@
 # coffin.cpp — 移植说明（Python `coffin/` → C++17）
 
-`cpp/` 是 coffin 引擎的 C++17 重写，参照 llama.cpp 的工程形态：一个自包含的静态库
+根目录是 coffin 引擎的 C++17 重写，参照 llama.cpp 的工程形态：一个自包含的静态库
 `libcoffin` + 若干个可执行文件，零第三方依赖（只用 C++17 标准库；网络用系统 socket）。
 
 ```
-cpp/
+.
 ├── CMakeLists.txt          # 源码 glob：src/*.cpp, src/models/*.cpp, src/models/*/*.cpp, tools/*.cpp, tests/test_*.cpp
 ├── cmake/{hip,corex}.cmake # 可选加速后端构建片段（默认 OFF，不影响 CPU 构建）
 ├── include/coffin/*.hpp    # 引擎核心公共接口（冻结；实现方不要改签名）
@@ -30,23 +30,23 @@ cpp/
 
 ```powershell
 $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
-cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
-cmake --build cpp/build
-cpp/build/bin/coffin-tests.exe            # 可传子串过滤，例如 test_ops
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+cmake --build build
+build/bin/coffin-tests.exe            # 可传子串过滤，例如 test_ops
 ```
 
 单个模块写完后先做语法检查（不依赖其它模块是否就绪）：
 
 ```powershell
-g++ -std=c++17 -Icpp/include -Icpp/tests -fsyntax-only cpp/src/<file>.cpp
+g++ -std=c++17 -Iinclude -Itests -fsyntax-only src/<file>.cpp
 ```
 
 独立跑自己的测试（不经过 CMake，需要哪些依赖 .cpp 就列哪些）：
 
 ```powershell
-g++ -std=c++17 -O2 -Icpp/include -Icpp/tests cpp/tests/test_main.cpp cpp/tests/test_ops.cpp `
-    cpp/src/json.cpp cpp/src/dtype.cpp cpp/src/tensor.cpp cpp/src/quant.cpp `
-    cpp/src/backend_cpu.cpp cpp/src/ops.cpp -o $env:TEMP/test_ops.exe
+g++ -std=c++17 -O2 -Iinclude -Itests tests/test_main.cpp tests/test_ops.cpp `
+    src/json.cpp src/dtype.cpp src/tensor.cpp src/quant.cpp `
+    src/backend_cpu.cpp src/ops.cpp -o $env:TEMP/test_ops.exe
 & $env:TEMP/test_ops.exe
 ```
 
@@ -54,8 +54,8 @@ g++ -std=c++17 -O2 -Icpp/include -Icpp/tests cpp/tests/test_main.cpp cpp/tests/t
 * 不要修改 `include/coffin/**/*.hpp` 中已有声明（其它并行任务按它编译）。确实需要新增东西时，
   新增头文件或新增声明可以，但**不能改已有函数签名/语义**；请把偏差写进最终汇报。
 * 只写自己负责的文件（见下方 ownership），不要动别的任务的源码/测试。
-* 临时文件不要留在仓库里；测试 fixture 放 `cpp/tests/fixtures/`，golden 数据放
-  `cpp/tests/golden/`，Python 生成脚本放 `cpp/tests/python/`。
+* 临时文件不要留在仓库里；测试 fixture 放 `tests/fixtures/`，golden 数据放
+  `tests/golden/`，
 * 代码必须 Windows(MinGW/MSVC) 与 Linux 都能编译：socket 用 `#ifdef _WIN32` 区分，
   include 路径用 `/`，中文注释用 UTF-8。
 
@@ -134,17 +134,17 @@ HIP/CoreX 的 GPU 路径与真实大权重推理属于未验证区域，已在�
 
 ## 任务分工（文件 ownership）
 
-* **A 算子/CPU 后端**：`src/backend_cpu.cpp`, `src/ops.cpp`, `tests/test_ops.cpp`, `tests/python/gen_ops_golden.py`, `tests/golden/ops_*.json`
+* **A 算子/CPU 后端**：`src/backend_cpu.cpp`, `src/ops.cpp`, `tests/test_ops.cpp`, `tests/golden/ops_*.json`
 * **B 权重/量化**：`src/safetensors.cpp`, `src/weights.cpp`, `tools/coffin-quantize.cpp`, `tests/test_quant.cpp`, `tests/test_weights.cpp`
 * **C 缓存**：`src/kv_cache.cpp`, `src/radix_cache.cpp`, `src/block_manager.cpp`, `tests/test_cache.cpp`, `tests/test_radix.cpp`
 * **D 引擎**：`src/engine.cpp`, `tests/test_engine.cpp`
-* **E Qwen3.5 模型**：`src/models/qwen35/`, `src/models/registry.cpp`, `tests/test_qwen35.cpp`, `tests/fixtures/tiny_qwen35/`, `tests/python/gen_tiny_qwen35.py`
+* **E Qwen3.5 模型**：`src/models/qwen35/`, `src/models/registry.cpp`, `tests/test_qwen35.cpp`, `tests/fixtures/tiny_qwen35/`
 * **F 分词/协议**：`src/tokenizer.cpp`, `src/protocol.cpp`, `tests/test_tokenizer.cpp`, `tests/test_protocol.cpp`, `tests/fixtures/tiny_tokenizer/`
 * **G 服务/CLI**：`src/server.cpp`, `tools/coffin-cli.cpp`, `tools/coffin-server.cpp`, `tests/test_server.cpp`
 
 ## 集成约定
 
-* `coffin/cpp/CMakeLists.txt` 用 `GLOB CONFIGURE_DEPENDS` 自动收集源码，无需改 CMake。
+* `coffin/CMakeLists.txt` 用 `GLOB CONFIGURE_DEPENDS` 自动收集源码，无需改 CMake。
 * 每个测试文件用 `#include "test_util.hpp"` + `TEST(name) { CHECK...; }`，不要自己写 `main`。
 * 涉及模型/引擎的测试尽量使用小尺寸（hidden 32、2 层、vocab 64、seq 64），单测总时长控制在秒级。
 * 如果发现公共头文件有误，先在最终汇报里说明，不要单方面改签名。

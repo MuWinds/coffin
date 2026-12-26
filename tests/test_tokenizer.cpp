@@ -18,7 +18,7 @@ std::string fixture_dir() {
     if (std::ifstream(p + "/tokenizer.json").good()) return p;
   }
   std::vector<std::string> roots = {
-      "tests/fixtures/tiny_tokenizer", "cpp/tests/fixtures/tiny_tokenizer", "fixtures/tiny_tokenizer"};
+      "tests/fixtures/tiny_tokenizer", "tests/fixtures/tiny_tokenizer", "fixtures/tiny_tokenizer"};
   for (const std::string& r : roots) {
     if (std::ifstream(r + "/tokenizer.json").good()) return r;
   }
