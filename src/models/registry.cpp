@@ -38,6 +38,29 @@ std::pair<std::vector<float>, std::vector<float>> Model::mtp_step_with_embed(
   return mtp_step(h_prev, tok, pos);
 }
 
+std::vector<int> Model::mtp_draft_chain(const std::vector<float>& h_prev, int tok,
+                                        int pos, int K) {
+  std::vector<int> drafts;
+  drafts.reserve(K);
+  std::vector<float> h = h_prev;
+  int seed = tok;
+  for (int i = 0; i < K; ++i) {
+    auto [hs, lg] = mtp_step_with_embed(h, seed, pos + i, i == 0);
+    int best = 0;
+    float bv = lg[0];
+    for (size_t j = 1; j < lg.size(); ++j) {
+      if (lg[j] > bv) {
+        bv = lg[j];
+        best = static_cast<int>(j);
+      }
+    }
+    drafts.push_back(best);
+    h = std::move(hs);
+    seed = best;
+  }
+  return drafts;
+}
+
 namespace {
 
 std::string to_lower(std::string s) {

@@ -917,6 +917,40 @@ int coffin_moss_rms_norm_gated_bf16(const void* x, const void* w, const void* ga
 int coffin_moss_silu_mul_bf16(const void* gate, const void* up, void* out, long long total, void* stream, char* err, int errlen);
 int coffin_moss_rope_apply_bf16(const void* q, const void* k, const void* cos_t, const void* sin_t, void* q_out, void* k_out, int rows, int nh, int nkv, int hd, int rot, void* stream, char* err, int errlen);
 
+// Qwen3.5-MoE speculative verify record / rollback & device argmax helpers.
+int coffin_delta_seq_record(const void* q, const void* k, const void* v,
+                            const void* beta, const void* g, void* st,
+                            void* out, void* record, int T, int heads,
+                            int dk, int dv, void* stream, char* err, int errlen);
+int coffin_conv_ckpt_strided(const void* base_state, const void* qkv,
+                             void* ckpt, int C, int T, long long ldx,
+                             void* stream, char* err, int errlen);
+int coffin_argmax_f32(const void* logits, int N, void* out_idx,
+                      void* stream, char* err, int errlen);
+int coffin_pack_cat2_f32(const void* a, const void* b, void* out,
+                         int rows, int H, void* stream, char* err, int errlen);
+int coffin_conv_seq_ckpt(const void* w, const void* x, void* state,
+                         void* out, void* ckpt, int C, int T,
+                         long long ldx, void* stream, char* err, int errlen);
+
+int coffin_moe_smallm_gu_silu(
+    const void* gu_w4, const void* gu_gs, const void* sh_gu_w4, const void* sh_gu_gs,
+    const void* x_f16, const void* sel_i32, void* inter_all,
+    int T, int top_k, int I, int H, void* stream, char* err, int errlen);
+int coffin_moe_smallm_down(
+    const void* dn_w4, const void* dn_gs, const void* sh_dn_w4, const void* sh_dn_gs,
+    const void* inter_all, const void* sel_i32, const void* wgt_f32,
+    const void* x_f32, const void* sh_gate_w, void* out_f32,
+    int T, int top_k, int H, int I, void* stream, char* err, int errlen);
+
+int coffin_gemv_w4_mrow(const void* w4, const void* gs, const void* xh,
+                        void* y, long long N, long long K, int rows,
+                        void* stream, char* err, int errlen);
+
+int coffin_gemm_i8_bf16x_m(const void* wtn, const void* x_bf16, const void* scale,
+                            void* y_f32, long long N, long long K, int rows,
+                            void* stream, char* err, int errlen);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

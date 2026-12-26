@@ -20,6 +20,33 @@ class PagedKVCache;
 std::unique_ptr<Backend> create_hip_backend(std::string* err);
 std::unique_ptr<Backend> create_corex_backend(std::string* err);
 
+struct Qwen35W4HostPair {
+  const uint32_t* w = nullptr;      // [N, K/8] uint32 packed W4G128
+  const uint16_t* gs = nullptr;     // [N, K/128] fp16 group scales
+};
+
+// Qwen3.5-MoE 路由专家 + 共享专家主机端权重引用（q35pack 常驻内存，生命周期由模型持有）。
+struct Qwen35MoeHostWeights {
+  bool enabled = false;
+  int E = 0, top_k = 0, I = 0, S = 0;
+  const float* router = nullptr;                 // [E, H] f32（不量化，避免翻转 top-k）
+  const LinearWeight* shared_gu = nullptr;       // [2S, H] int8-nk LinearWeight
+  const LinearWeight* shared_down = nullptr;     // [H, S] int8-nk LinearWeight
+  Qwen35W4HostPair shared_gu_w4, shared_down_w4;
+  const float* shared_gate = nullptr;            // [H] f32
+  const void *gu_w4 = nullptr, *gu_gs = nullptr; // [E, 2I, K/8] / [E, 2I, K/128]
+  const void *dn_w4 = nullptr, *dn_gs = nullptr; // [E, H, I/8] / [E, H, I/128]
+};
+
+struct Qwen35MtpHostWeights {
+  bool enabled = false;
+  const LinearWeight *fc = nullptr, *qkv = nullptr, *o_proj = nullptr;
+  const float *pre_emb = nullptr, *pre_hid = nullptr;
+  const float *in_ln = nullptr, *post_ln = nullptr;
+  const float *q_norm = nullptr, *k_norm = nullptr, *norm = nullptr;
+  Qwen35MoeHostWeights moe;
+};
+
 // Qwen3.5 稠密单卡设备常驻执行器的权重与几何描述（非拥有指针，模型析构前有效）。
 struct Qwen35DeviceLayer {
   bool is_linear = false;
@@ -50,6 +77,9 @@ struct Qwen35DeviceLayer {
   const float* q_norm = nullptr;
   const float* k_norm = nullptr;
   int pool_idx = -1;
+  // Qwen3.5-MoE (q35pack)：enabled 时本层 FFN 走 MoE 而非稠密 gate_up/down。
+  Qwen35MoeHostWeights moe;
+  Qwen35W4HostPair qkvzb_a_w4, lin_out_w4, qkv_w4, o_proj_w4;  // 可选直接 BF16->W4 解码权重
 };
 
 struct Qwen35DeviceSpec {
@@ -73,6 +103,10 @@ struct Qwen35DeviceSpec {
   const float* sin_table = nullptr;
   PagedKVCache* kv = nullptr;
   std::vector<Qwen35DeviceLayer> layers;
+  // Qwen3.5-MoE q35pack 模式开关（MoE FFN + 直接 W4 解码 + 小批量 verify GDN 状态记录）。
+  bool moe_pack_mode = false;
+  Qwen35W4HostPair lm_head_w4;
+  Qwen35MtpHostWeights mtp;
 };
 
 // 设备常驻 Qwen3.5 执行器：权重/KV 池/线性状态/RoPE 表全程驻留显存，单流串联。
@@ -87,6 +121,20 @@ class Qwen35DeviceRunner {
   virtual void upload_state_from_host(int row, int state_idx, const float* conv_src,
                                       const float* rec_src) = 0;
   virtual void mark_kv_dirty() = 0;
+
+  // 可选的 MTP / 投机加速扩展（默认不支持，Qwen35 回退到通用路径）。
+  virtual bool has_device_mtp() const { return false; }
+  virtual void set_mtp_prefill_ok(bool ok) { (void)ok; }
+  virtual std::vector<int> mtp_draft_chain_dev(const float* /*h_prev*/, int /*tok*/,
+                                                int /*pos*/, int /*K*/) {
+    return {};
+  }
+  virtual std::pair<std::vector<float>, std::vector<float>> mtp_step_dev(
+      const float* /*h_prev*/, int /*tok*/, int /*pos*/) {
+    return {};
+  }
+  // 在 delta_seq_record 记录基础上，把各 GDN 层递推/卷积状态推进到前 keep_tokens 步。
+  virtual void commit_spec_gdn(int /*keep_tokens*/) {}
 };
 
 // 若当前全局后端为已编入的 CoreX，返回设备常驻执行器；否则返回 nullptr。

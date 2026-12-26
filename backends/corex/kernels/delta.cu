@@ -37,6 +37,58 @@ extern "C" int coffin_delta(const void* q, const void* k, const void* v,
   return cx::finish(e);
 }
 
+namespace {
+
+// Fast commit for dk == 128: keep the state tile in registers while replaying steps.
+__global__ __launch_bounds__(256) void delta_commit_reg_kernel(
+    const float* __restrict__ base, const float* __restrict__ record,
+    float* __restrict__ st, int heads, int dk, int dv, int steps) {
+  constexpr int NCOL = 32, DK = 128;
+  const int head = static_cast<int>(blockIdx.x);
+  const int col = static_cast<int>(threadIdx.x) & (NCOL - 1);
+  const int part = static_cast<int>(threadIdx.x) >> 5;
+  const int j = static_cast<int>(blockIdx.y) * NCOL + col;
+  const int tid = static_cast<int>(threadIdx.x);
+  const bool active = j < dv;
+  const int i0 = part * 16;
+  const int rdim = dk + dv + 1;
+
+  __shared__ float sk[2][DK];
+  __shared__ float sd[2][NCOL];
+  __shared__ float dec_s[2];
+
+  float vreg[16];
+  const float* bp = base + (static_cast<size_t>(head) * dk + i0) * dv + j;
+  if (active) {
+#pragma unroll
+    for (int r = 0; r < 16; ++r) vreg[r] = bp[r * dv];
+  }
+
+  for (int t = 0; t < steps; ++t) {
+    const float* step = record + (static_cast<size_t>(t) * heads + head) * rdim;
+    if (tid < DK) sk[t & 1][tid] = step[tid];
+    if (part == 0 && active) sd[t & 1][col] = step[dk + j];
+    if (tid == 0) dec_s[t & 1] = step[dk + dv];
+    __syncthreads();
+    if (active) {
+      const float dec = dec_s[t & 1];
+      const float* krow = sk[t & 1];
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        vreg[r] = fmaf(krow[i0 + r], sd[t & 1][col], vreg[r] * dec);
+      }
+    }
+  }
+
+  if (active) {
+    float* sp = st + (static_cast<size_t>(head) * dk + i0) * dv + j;
+#pragma unroll
+    for (int r = 0; r < 16; ++r) sp[r * dv] = vreg[r];
+  }
+}
+
+}  // namespace
+
 extern "C" int coffin_delta_commit(const void* base, const void* record, void* st,
                                    int heads, int dk, int dv, int steps, void* stream,
                                    char* err, int errlen) {
@@ -47,6 +99,13 @@ extern "C" int coffin_delta_commit(const void* base, const void* record, void* s
   if (heads <= 0 || dk <= 0 || dv <= 0 || steps < 0) {
     return cx::fail(e, "heads/dk/dv must be positive and steps >= 0, got %d/%d/%d/%d",
                     heads, dk, dv, steps);
+  }
+  if (dk == 128 && (dv & 31) == 0) {
+    const dim3 fgrid((unsigned)heads, (unsigned)(dv >> 5));
+    delta_commit_reg_kernel<<<fgrid, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(base), static_cast<const float*>(record),
+        static_cast<float*>(st), heads, dk, dv, steps);
+    return cx::finish(e);
   }
   const int threads = dv < CX_DELTA_THREADS ? dv : CX_DELTA_THREADS;
   const dim3 grid((unsigned)heads, (unsigned)((dv + threads - 1) / threads));

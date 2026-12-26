@@ -11,12 +11,11 @@ Python `coffin/backends/corex/` backend, ported kernel-by-kernel.
   default g++ build the factory `create_corex_backend()` returns `nullptr` and
   reports a "CoreX backend not compiled in" message; no CoreX header, source or
   runtime is referenced by the default build.
-- **Device kernels have not been compiled or run against a real CoreX device.**
-  The host wrapper layer (device allocation / copy / sync, RAII, empty-input
-  guards, error propagation) is the correctness focus of this port. The `.cu`
-  kernels are faithful ports of the Python reference but are syntactically and
-  numerically unverified until built on the CoreX cluster. See
-  [Gaps and follow-up verification](#gaps-and-follow-up-verification).
+- **Device kernels are compiled and run on real CoreX hardware (BI-V100).**
+  Kernels build with CoreX clang (`--cuda-gpu-arch=ivcore10`, CoreX 3.2.1) and are
+  validated on BI-V100 via kernel-level parity tests, end-to-end greedy decoding
+  and the `coffin-tests` suite. See the Qwen3.5/Qwen4/Qwen3.6 sections below for
+  measured results and reproduction steps.
 
 ## Layout
 
@@ -124,14 +123,13 @@ instantiated on fp32.
 
 ## Gaps and follow-up verification
 
-- **No real-device compile run.** The `.cu`/`.cuh` sources have not been built
-  with the CoreX clang or executed. Follow-up on the cluster:
-  1. Configure with `-DCOFFIN_ENABLE_COREX=ON -DCOREX_ROOT=...` and fix any
-     device-dialect syntax reported by the compiler.
-  2. Run `coffin-tests`; add CoreX numerical parity tests against the CPU
-     reference (tolerance 1e-5…1e-4 per the engine's op-level target).
-  3. Compare decode attention / prefill attention / delta step outputs head-by-head
-     against the CPU backend before enabling in a real model run.
+- **Real-device compile run (已落地).** The `.cu`/`.cuh` sources are built with
+  CoreX clang (`ivcore10`) and executed on BI-V100; CPU-side regression remains
+  covered by `coffin-tests` (`-DCOFFIN_BUILD_TESTS=ON`). Remaining follow-ups:
+  1. Expand CoreX numerical parity tests against the CPU reference across more
+     shapes and batch sizes.
+  2. Compare decode attention / prefill attention / delta step outputs head-by-head
+     against the CPU backend for long-context and multi-batch settings.
 - **Simplified attention ABI.** The Python split-K paged attention ABI
   (`part_acc`/`part_ml` workspaces, draft/paged layouts) is not carried over;
   当前实现 decode 单 token 路径 + 多 token 因果 prefill。split-K 分块、masked
@@ -325,11 +323,69 @@ python tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-
     -p "The capital of France is" -n 64 --max-seq 4096 --no-prefix-cache
   ```
 
+## Qwen3.6-35B-A3B 单卡优化（`q35pack` + MTP 投机解码）
+
+模型 `Qwen3.6-35B-A3B`（`model_type=qwen3_5_moe`，文本部分 40 层 = 30 GDN 线性注意力 + 10 全注意力，隐藏维 `H=2048`，MoE `E=256, top_k=8, I=512`，自带 1 层 MTP）。`q35pack` 将 MoE 路由专家与稠密投影打包为 W4G128（`dense_w4.bin`），配合 MTP 投机解码可完整常驻单张 32 GB BI-V100。
+
+### 离线打包
+
+```sh
+python tools/pack_qwen35_moe_biv100.py \
+  --src ~/models/Qwen3.6-35B-A3B --dst ~/models/Qwen3.6-35B-A3B-q35pack --workers 16
+```
+
+### 核心优化（`kernels/qwen35_ops.cu` + `kernels/delta.cu` + `CorexQwen35Runner`）
+
+- **小 M 稠密 W4 直通 GEMV（`gemv_w4_mrow_kernel`）**：`moe_pack_mode` 下 `M=2..8` 的稠密投影（`qkvzb_a`、`qkv`、`lin_out`、`o_proj`、`lm_head`）跳过 BF16/INT8 反量化与 cublas 大 GEMM，直接 W4 group-128 解码（`TPR=32, WT=2, U=2`，`__hmul2`/`__hfma2` 半精度对累加，4B 对齐 `uint32` 读 scale）。冷态 `qkvzb_a [12352,2048]`：`M=1/2/3/4` 为 51.1 / 60.8 / 72.3 / 83.4 µs（旧路径 `M=3` 为 113.4 µs，提速 **36%**）。
+  - **编译器规避说明**：CoreX clang 在 `kk` 步进为 32/64 的循环中对 `gs[kk>>4]` 做归纳变量递推会误编译（`M=3` 数值出错，步进 16 正常）。内层对 `kk` 使用零指令空汇编屏障 `asm volatile("" : "+r"(kk))` 阻断错误递推，修复后与 `gemv_i4` 对拍 `maxdiff=0.000000`（`rows=1..8`）。
+- **MoE small-M W4 路径（`moe_smallm`）**：`2<=T<32` 时走 INT8 融合路由 `coffin_moe_router_topk_i8` → `f32_to_f16` → `moe_w4_smallm_gu_silu`（连续 4B `uint32` 权重读 + `__half2` 激活 + `__hfma2` magic-bias 解包）→ `moe_w4_smallm_dn8_pre_kernel`（8 个路由专家 + 共享专家的权重与 scale 预载至寄存器，并融合共享专家门控点积）。冷态 `T=3` 每层 GU 约 87 µs（~300 GB/s）、DN 约 73 µs。
+- **快速 GDN 递推与投机状态恢复**：
+  - `delta_seq_record_dk128_kernel`（`coffin_delta_seq_record` 在 `dk=128` 时分派）：递推状态寄存器驻留 + 4 路累加器，减少每步 barrier；CPU 递推对拍误差 ~`1e-7`，30 层微基准由 ~6.3 ms 降至 **3.39 ms**，verify `delta` 桶由 6.31 ms 降至 3.54 ms。
+  - `delta_commit_reg_kernel`（`coffin_delta_commit` 在 `dk=128` 时分派）：从 `spec_base_rec_` 基础状态重放 `record` 重建已接受步状态，30 层微基准由 **3.89 ms 降至 1.14 ms**。
+  - 投机解码集成在 `Model::mtp_draft_chain`（`mtp_draft_chain_dev` 设备链一次同步）+ `verify_forward`（`spec_in_verify_` 记录 `spec_gdn_rec_` / `spec_base_rec_` 检查点）+ `restore_linear_state` → `commit_spec_gdn(keep_tokens)` 轻量回放；**全接受（`keep_tokens >= last_verify_T_`）零额外开销跳过**，`spec_k` 解码输出与 `spec_k=0` 贪婪结果完全一致。
+
+### 实测端到端成绩（`gpu-node-06` BI-V100 单卡，`~/models/Qwen3.6-35B-A3B-q35pack`，干净默认环境，`n_dec=128`）
+
+对比参考：Python TP4 报告 prefill 约 **394 tok/s**、decode 约 **8.2–8.4 tok/s**。
+
+| 模式 | `dec_mean` (ms) | p50 (ms) | 接受率 (`accept_rate`) | 有效解码吞吐 | 与 `spec_k=0` 输出一致性 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `spec_k=0`（非投机，`engine` 模式） | 12.835 | 12.717 | — | 77.91 tok/s（紧循环 `direct` **84.16 tok/s** / 11.883 ms） | 基准（128/128） |
+| `spec_k=1` | 22.611 | 22.464 | 0.868 | **83.25 tok/s** | 128/128 完全一致 |
+| **`spec_k=2`（推荐）** | **29.123** | **28.800** | **0.812** | **89.70 tok/s** | **128/128 完全一致** |
+| `spec_k=3` | 35.845 | 35.555 | 0.699 | 87.10 tok/s | 128/128 完全一致 |
+
+- Prefill：`T=512` 热态 **368.7 ms（1388.7 tok/s）**（`direct` 模式第 2 轮，对比 Python TP4 394 tok/s 约 **3.5×**）；T=1 紧循环 decode **11.883 ms（84.16 tok/s）**（对比 Python TP4 decode 约 8.2–8.4 tok/s 约 **10×**）。
+- `engine` 模式统计中的 `prefill_ms~` 包含 CoreX 首次运行时懒加载内核模块的一次性开销（冷启约 2.7–3.3 s），热态 prefill 请用 `direct` 模式的 `prefill T=512` 行。
+- **独立精度参考对拍**：按官方 `modeling_qwen3_5_moe.py` 方程自写的纯 PyTorch CPU fp32 参考（不依赖 `transformers`，原始 BF16 权重转 fp32），沿 C++ `spec_k=0` 生成的 128 个 token 做 teacher-forcing：argmax 一致 **124/128（96.9%）**，C++ 所选 token 平均 softmax 概率 **0.938**（中位 logit 差距 0）。4 处不一致均出现在 top-2 logit 差仅 0.33–1.05 的低间隔近似平局位置（C++ 所选 token 概率 0.26–0.42），符合 W4 量化误差导致的边界翻转。生成文本为连贯正常的思考链内容。
+
+### 复现命令与 Qwen3.6 调优环境变量
+
+```sh
+cmake -S . -B build-corex -DCMAKE_BUILD_TYPE=Release \
+  -DCOFFIN_ENABLE_COREX=ON -DCOREX_ROOT=/usr/local/corex -DCOREX_GPU_ARCH=ivcore10
+cmake --build build-corex --target bench_q35 coffin-cli -j 32
+
+MODEL=~/models/Qwen3.6-35B-A3B-q35pack
+build-corex/bin/bench_q35 "$MODEL" engine 0 128        # 非投机基线
+build-corex/bin/bench_q35 "$MODEL" engine 2 128        # MTP 投机（推荐 spec_k=2）
+build-corex/bin/bench_q35 "$MODEL" direct 0 64         # prefill + T=1 紧循环 decode
+build-corex/bin/coffin-cli -m "$MODEL" --backend corex --stream \
+  --spec-k 2 -p "The capital of France is" -n 128 --max-seq 4096 --no-prefix-cache
+```
+
+- `COFFIN_CX_Q35_W4_DENSE=1|0`（默认 `1`）：`moe_pack_mode` 下小 M 稠密层走 W4 `mrow` 直通 GEMV。
+- `COFFIN_CX_Q35_MOE_SMALLM=1|0`（默认 `1`）：`2<=T<32` 启用 small-M MoE W4 路径（`moe_w4_smallm_*`）。
+- `COFFIN_CX_Q35_MOE_GU_TPR32=1|0`（默认 `1`）：MoE decode 融合 `gu_silu` 使用 TPR32。
+- `COFFIN_CX_Q35_SPEC_REC=1|0`（默认 `1`）：投机 verify 时记录 GDN `record` 供部分拒绝后轻量回放。
+- `COFFIN_CX_Q35_ROUTER_I8=1|0`（默认 `1`）：decode 路由使用 INT8 量化。
+- `COFFIN_CX_Q35_MTP_LM_MODE=0|1|2`（默认 `2`）：MTP 草稿头 `lm_head` 精度路径（`2`=W4 GEMV，`1`=INT8 bf16x，`0`=`linear_dev`）。
+- `COFFIN_CX_Q35_MOE_CB_MIN=32`（默认 `32`）：prefill 小专家计数阈值（`<CB_MIN` 走融合 `BM=4 one_range`）。
+- 不要在设置 `COFFIN_COREX_PROF` / `COFFIN_COREX_HOSTPROF` 时评估投机接受率或极限速度（逐桶 event 同步会扰动流水线）。
+
 ## 本机验证范围
 
-- 默认 CPU 构建（无 SDK）通过；`coffin-tests` 全绿（含新增缓存簿记与批量接口
-  CPU 回退对照测试）。
-- CoreX/HIP 主机后端在无 SDK 环境下用 g++ `-fsyntax-only` 做了主机侧解析检查；
-  设备 `.cu`/`.hip` 内核未在本机编译执行，数值正确性待真机对拍（见上）。
+- 默认 CPU 构建（无 SDK）在 Windows（MSYS2 UCRT64）与 Linux 均通过，`coffin-tests` 均 **225 passed, 0 failed**（含 Qwen3.5/MTP、投机解码与回退对照测试）。
+- CoreX 后端在 BI-V100（CoreX 3.2.1，`ivcore10`）上用 CoreX clang 全量编译 `coffin` 库、`coffin-cli` 与 `bench_q35` 并实际运行；内核微基准对拍（`mrow`、MoE smallm、`delta_seq_record`/`delta_commit` 误差 ≤1e-4）与 35B-A3B 端到端贪婪一致性已实测通过。
 - 探针工具 `tools/bench_backend.cpp`：列出编译进的后端，计时 dense/int8 linear
-  与 decode/prefill 注意力；在真机上对比“权重随算子上传”基线即可量化传输收益。
+  与 decode/prefill 注意力；`tools/bench_q35.cpp`：针对 `q35pack` 的端到端 prefill/decode/投机解码基准与 verify 对拍工具。

@@ -71,6 +71,11 @@ class Model {
   virtual std::pair<std::vector<float>, std::vector<float>> mtp_step_with_embed(
       const std::vector<float>& h_prev, int tok, int pos, bool add_embedding);
 
+  // 连续产出 K 份草稿 token（pos 为链首在主模型中的绝对位置）。
+  // 默认实现循环调用 mtp_step_with_embed；支持设备端草稿链的模型可覆写以减少同步。
+  virtual std::vector<int> mtp_draft_chain(const std::vector<float>& h_prev, int tok,
+                                           int pos, int K);
+
   // Linear-attention state snapshot / restore for one row.
   virtual LinearStateSnapshot snapshot_linear_state(int row) = 0;
   virtual void restore_linear_state(int row, const LinearStateSnapshot& snapshot) = 0;

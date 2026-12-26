@@ -88,6 +88,8 @@ class Qwen35 : public Model {
   // token and advance the MTP KV at absolute position `pos`.
   std::pair<std::vector<float>, std::vector<float>> mtp_step(
       const std::vector<float>& h_prev, int tok, int pos);
+  std::vector<int> mtp_draft_chain(const std::vector<float>& h_prev, int tok,
+                                   int pos, int K) override;
 
   // 视觉塔是否随 checkpoint 一起加载（config 含 vision_config 且有视觉权重）。
   bool has_vision() const;
@@ -117,6 +119,7 @@ class Qwen35 : public Model {
   static void build(Impl& im, const Qwen35Config& cfg, WeightStore weights,
                     const std::string& model_dir, int max_seq, int rows,
                     const ParallelConfig& pc, const Json& vision_config);
+  bool load_q35pack(const std::string& model_dir, const Qwen35Config& cfg);
   // 普通前向与投机校验前向共用的层间算术；保留最后 keep 个位置的 logits，
   // want_hidden 为真时同时收残差流 hidden。
   VerifyResult run_forward(const ForwardRequest& req, int keep, bool want_hidden);

@@ -478,18 +478,7 @@ void LLMEngine::Impl::run_spec_decode(Sequence& s, std::vector<EngineEvent>& eve
 
   // 1) 草稿链：种子 t0 是上一轮已提交的待定 token；主模型末位 hidden 作种子。
   const int t0 = s.token_ids[ctx];
-  std::vector<int> drafts;
-  drafts.reserve(K);
-  std::vector<float> h = last_hidden;
-  int seed = t0;
-  for (int i = 0; i < K; ++i) {
-    // 链首步把投影嵌入并入残差流（Qwen4-Exp MTP 的 add_embedding），后续步不加。
-    auto [h_step, logits_step] =
-        model->mtp_step_with_embed(h, seed, ctx + i, i == 0);
-    drafts.push_back(argmax_token(logits_step));
-    h = std::move(h_step);
-    seed = drafts.back();
-  }
+  std::vector<int> drafts = model->mtp_draft_chain(last_hidden, t0, ctx, K);
 
   // 2) 主模型一次前向校验 K+1 个 token：[t0, d0, ..., dK-1]。
   ForwardRequest req;

@@ -15,7 +15,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -40,6 +43,18 @@ LinearWeight proj(const WeightStore& ws, const std::string& name) {
 // Dense f32 copy of a checkpoint tensor (dequantises int8-nk on demand).
 std::vector<float> dense_f32(const WeightStore& ws, const std::string& name) {
   return ws.tensor(name).to_f32_vec();
+}
+
+std::vector<uint8_t> read_bin_bytes(const std::string& path) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) throw std::runtime_error("cannot open binary file: " + path);
+  const std::streamsize n = f.tellg();
+  f.seekg(0, std::ios::beg);
+  std::vector<uint8_t> out(static_cast<size_t>(n));
+  if (n > 0 && !f.read(reinterpret_cast<char*>(out.data()), n)) {
+    throw std::runtime_error("short read on binary file: " + path);
+  }
+  return out;
 }
 
 // out[n] = sum_k x[k] * W[n, k] for a row-major [N, K] dense weight slice at base.
@@ -221,6 +236,22 @@ struct Qwen35::Impl {
   bool dev_runner_tried = false;
   std::string dev_runner_backend;
 
+  // q35pack（Qwen3.5-MoE 预打包 W4/INT8 格式）专用常驻主机缓冲与状态。
+  bool pack_mode = false;
+  bool pack_has_mtp_ = false;
+  std::vector<uint8_t> pack_dense_bin_, pack_exp_bin_, pack_w4_bin_;
+  Json pack_man_, pack_w4_man_;
+  std::vector<std::unique_ptr<LinearWeight>> pack_lws_;
+  std::vector<std::unique_ptr<std::vector<float>>> pack_vecs_;
+  std::vector<Qwen35DeviceLayer> pack_spec_layers_;
+  std::unique_ptr<LinearWeight> pack_embed_lw_, pack_lm_head_lw_;
+  Qwen35MtpHostWeights pack_mtp_host_;
+  Qwen35W4HostPair pack_lm_head_w4_;
+  const float* pack_final_norm_ = nullptr;
+  bool spec_expect_verify_ = false;
+  bool spec_in_verify_ = false;
+  bool spec_need_gdn_commit_ = false;
+
   // 可复用工作区，避免 (token, layer) 内层循环反复堆分配。
   std::vector<float> ws_fused, ws_conv_out, ws_q_pro, ws_k_pro, ws_v_pro;
   std::vector<float> ws_beta, ws_g, ws_delta_out, ws_gated;
@@ -238,6 +269,38 @@ struct Qwen35::Impl {
     dev_runner_tried = true;
     dev_runner_backend = bname;
     if (!paging_enabled || !pc.single() || !kv) return nullptr;
+    if (pack_mode) {
+      Qwen35DeviceSpec spec;
+      spec.hidden = cfg.hidden_size;
+      spec.vocab = cfg.vocab_size;
+      spec.num_layers = cfg.num_hidden_layers;
+      spec.nh = cfg.num_attention_heads;
+      spec.nkv = cfg.num_key_value_heads;
+      spec.hd = cfg.head_dim;
+      spec.rotary_dim = cfg.rotary_dim;
+      spec.max_seq = max_seq;
+      spec.rows = rows;
+      spec.n_linear = n_linear;
+      spec.n_full = kv->n_layers();
+      spec.rms_eps = kRmsEps;
+      spec.attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+      spec.embed = pack_embed_lw_.get();
+      spec.lm_head = pack_lm_head_lw_.get();
+      spec.final_norm = pack_final_norm_;
+      spec.cos_table = cos_table.data();
+      spec.sin_table = sin_table.data();
+      spec.kv = kv.get();
+      spec.layers = pack_spec_layers_;
+      spec.moe_pack_mode = true;
+      spec.lm_head_w4 = pack_lm_head_w4_;
+      spec.mtp = pack_mtp_host_;
+      std::string err;
+      dev_runner = create_corex_qwen35_runner(b, spec, &err);
+      if (!dev_runner) {
+        throw std::runtime_error("Qwen35 q35pack requires CoreX device runner: " + err);
+      }
+      return dev_runner.get();
+    }
     for (const auto& l : layers) {
       if (l.is_moe || l.type.empty()) return nullptr;
     }
@@ -737,6 +800,21 @@ Qwen35::Qwen35(const std::string& model_dir, int max_seq, bool quant, int rows,
                      : (tc.contains("vision_config") ? tc["vision_config"] : Json());
   cfg.has_vision = vc.is_object();
 
+  const std::string pack_manifest = model_dir + "/manifest.json";
+  if (std::filesystem::exists(pack_manifest)) {
+    Json m = Json::parse_file(pack_manifest);
+    if (m.get_string("format", "") == "coffin-qwen35-moe-pack-v1") {
+      impl_->pc = pc;
+      if (!pc.single()) {
+        throw std::runtime_error("Qwen35 q35pack currently supports single-card only");
+      }
+      if (!load_q35pack(model_dir, cfg)) {
+        throw std::runtime_error("Qwen35: failed to load q35pack at " + model_dir);
+      }
+      return;
+    }
+  }
+
   WeightStore ws = load_weights(model_dir, quant,
                                  {"model.language_model.", "lm_head.", "mtp.", "model.visual."});
   build(*impl_, cfg, std::move(ws), model_dir, max_seq, rows, pc, vc);
@@ -792,6 +870,198 @@ std::vector<float> Qwen35::image_embeds(const std::vector<float>& pixel_values,
 }
 
 // Paging / state
+
+bool Qwen35::load_q35pack(const std::string& dir, const Qwen35Config& cfg_in) {
+  Impl& im = *impl_;
+  im.cfg = cfg_in;
+  im.cfg.has_vision = false;
+  im.model_dir = dir;
+  im.layer_begin = 0;
+  im.layer_end = im.cfg.num_hidden_layers;
+  im.owns_embed = true;
+  im.owns_head = true;
+  im.has_vision = false;
+  im.pack_mode = true;
+  im.pack_man_ = Json::parse_file(dir + "/manifest.json");
+
+  im.pack_dense_bin_ = read_bin_bytes(dir + "/dense.bin");
+  im.pack_exp_bin_ = read_bin_bytes(dir + "/experts_w4.bin");
+  const bool has_dw4 = std::filesystem::exists(dir + "/dense_w4_manifest.json");
+  if (has_dw4) {
+    im.pack_w4_man_ = Json::parse_file(dir + "/dense_w4_manifest.json");
+    im.pack_w4_bin_ = read_bin_bytes(dir + "/dense_w4.bin");
+  }
+
+  const Json& dtensors = im.pack_man_["tensors"];
+
+  auto bin_ptr = [](const std::vector<uint8_t>& bin, const Json& e, const char* tag) -> const uint8_t* {
+    const int64_t off = e.get_int64("offset", -1);
+    const int64_t nb = e.get_int64("bytes", -1);
+    if (off < 0 || nb < 0 || static_cast<uint64_t>(off) + static_cast<uint64_t>(nb) >
+                                static_cast<uint64_t>(bin.size())) {
+      throw std::runtime_error(std::string("q35pack manifest entry out of bounds: ") + tag);
+    }
+    return bin.data() + off;
+  };
+
+  auto f32_ptr = [&](const std::string& name) -> const float* {
+    const Json& e = dtensors.at(name);
+    const int64_t nb = e.get_int64("bytes", 0);
+    std::vector<float> v(static_cast<size_t>(nb) / sizeof(float));
+    if (nb > 0) std::memcpy(v.data(), bin_ptr(im.pack_dense_bin_, e, name.c_str()), nb);
+    im.pack_vecs_.push_back(std::make_unique<std::vector<float>>(std::move(v)));
+    return im.pack_vecs_.back()->data();
+  };
+
+  auto lw_i8_raw = [&](const std::string& name) -> std::unique_ptr<LinearWeight> {
+    const Json& eq = dtensors.at(name + ".q");
+    const Json& es = dtensors.at(name + ".s");
+    const auto& sh = eq["shape"];
+    const int64_t N = sh[0].as_int64();
+    const int64_t K = sh[1].as_int64();
+    Tensor wq({N, K}, DType::I8);
+    std::memcpy(wq.i8(), bin_ptr(im.pack_dense_bin_, eq, name.c_str()),
+                static_cast<size_t>(N * K));
+    std::vector<float> sc(static_cast<size_t>(N));
+    std::memcpy(sc.data(), bin_ptr(im.pack_dense_bin_, es, (name + ".s").c_str()),
+                static_cast<size_t>(N) * sizeof(float));
+    LinearWeight lw = LinearWeight::from_quant(QWeight(std::move(wq), std::move(sc)));
+    return std::make_unique<LinearWeight>(std::move(lw));
+  };
+
+  auto lw_i8 = [&](const std::string& name) -> const LinearWeight* {
+    im.pack_lws_.push_back(lw_i8_raw(name));
+    return im.pack_lws_.back().get();
+  };
+
+  auto w4_from = [&](const Json& man, const std::vector<uint8_t>& bin,
+                    const std::string& name) -> Qwen35W4HostPair {
+    Qwen35W4HostPair p;
+    if (bin.empty() || !man.contains("tensors")) return p;
+    const Json& tm = man["tensors"];
+    if (!tm.contains(name + ".w4") || !tm.contains(name + ".gs")) return p;
+    const Json& ew = tm[name + ".w4"];
+    const Json& eg = tm[name + ".gs"];
+    p.w = reinterpret_cast<const uint32_t*>(bin_ptr(bin, ew, name.c_str()));
+    p.gs = reinterpret_cast<const uint16_t*>(bin_ptr(bin, eg, name.c_str()));
+    return p;
+  };
+  auto w4_dw = [&](const std::string& name) -> Qwen35W4HostPair {
+    return w4_from(im.pack_w4_man_, im.pack_w4_bin_, name);
+  };
+
+  const int H = im.cfg.hidden_size;
+  const int E = im.cfg.num_experts;
+  const int top_k = im.cfg.num_experts_per_tok;
+  const int I = im.cfg.moe_intermediate_size;
+  const int S = im.cfg.shared_expert_intermediate_size;
+
+  auto moe_host = [&](const std::string& tag) -> Qwen35MoeHostWeights {
+    Qwen35MoeHostWeights m;
+    m.enabled = true;
+    m.E = E;
+    m.top_k = top_k;
+    m.I = I;
+    m.S = S;
+    m.router = f32_ptr(tag + ".router");
+    m.shared_gu = lw_i8(tag + ".shared_gu");
+    m.shared_down = lw_i8(tag + ".shared_down");
+    m.shared_gu_w4 = w4_dw(tag + ".shared_gu");
+    m.shared_down_w4 = w4_dw(tag + ".shared_down");
+    m.shared_gate = f32_ptr(tag + ".shared_gate");
+    const std::string ep = tag + ".exp.";
+    m.gu_w4 = bin_ptr(im.pack_exp_bin_, dtensors.at(ep + "gu_w4"), ep.c_str());
+    m.gu_gs = bin_ptr(im.pack_exp_bin_, dtensors.at(ep + "gu_gs"), ep.c_str());
+    m.dn_w4 = bin_ptr(im.pack_exp_bin_, dtensors.at(ep + "dn_w4"), ep.c_str());
+    m.dn_gs = bin_ptr(im.pack_exp_bin_, dtensors.at(ep + "dn_gs"), ep.c_str());
+    return m;
+  };
+
+  im.pack_embed_lw_ = lw_i8_raw("embed_tokens");
+  im.pack_lm_head_lw_ = lw_i8_raw("lm_head");
+  im.pack_final_norm_ = f32_ptr("final_norm");
+  im.pack_lm_head_w4_ = w4_dw("lm_head");
+
+  im.layers.resize(im.cfg.num_hidden_layers);
+  im.pack_spec_layers_.resize(im.cfg.num_hidden_layers);
+  im.full_pool_of_layer.assign(im.cfg.num_hidden_layers, -1);
+  int full_idx = 0;
+  int lin_idx = 0;
+  for (int li = 0; li < im.cfg.num_hidden_layers; ++li) {
+    const std::string lt = im.cfg.layer_types[li];
+    const std::string tag = "l" + std::to_string(li);
+    Impl::Layer& layer = im.layers[li];
+    layer.type = lt;
+    layer.is_moe = false;  // CPU MoE 栈不装载，MoE 由 pack runner 直接消费
+
+    Qwen35DeviceLayer& dl = im.pack_spec_layers_[li];
+    dl.is_linear = (lt == "linear_attention");
+    dl.in_ln = f32_ptr(tag + ".in_ln");
+    dl.post_ln = f32_ptr(tag + ".post_ln");
+    dl.moe = moe_host(tag);
+    dl.gate_up = dl.moe.shared_gu;   // 仅用于 runner 内 shared 尺寸兜底
+    dl.down = dl.moe.shared_down;
+    if (dl.is_linear) {
+      layer.lin.kdim = im.cfg.linear_num_key_heads * im.cfg.linear_key_head_dim;
+      layer.lin.vdim = im.cfg.linear_num_value_heads * im.cfg.linear_value_head_dim;
+      layer.lin.conv_dim = 2 * layer.lin.kdim + layer.lin.vdim;
+      layer.lin.num_k = im.cfg.linear_num_key_heads;
+      layer.lin.num_v = im.cfg.linear_num_value_heads;
+      layer.lin.dk = im.cfg.linear_key_head_dim;
+      layer.lin.dv = im.cfg.linear_value_head_dim;
+      layer.lin.kernel = im.cfg.linear_conv_kernel_dim;
+      layer.lin.state_idx = lin_idx;
+      dl.kdim = layer.lin.kdim;
+      dl.vdim = layer.lin.vdim;
+      dl.conv_dim = layer.lin.conv_dim;
+      dl.num_k = layer.lin.num_k;
+      dl.num_v = layer.lin.num_v;
+      dl.dk = layer.lin.dk;
+      dl.dv = layer.lin.dv;
+      dl.kernel = layer.lin.kernel;
+      dl.state_idx = lin_idx++;
+      dl.qscale = 1.0f / std::sqrt(static_cast<float>(dl.dk));
+      dl.qkvzb_a = lw_i8(tag + ".qkvzb_a");
+      dl.lin_out_proj = lw_i8(tag + ".lin_out");
+      dl.lin_norm = f32_ptr(tag + ".lin_norm");
+      dl.conv_w = f32_ptr(tag + ".conv_w");
+      dl.neg_expA = f32_ptr(tag + ".neg_expA");
+      dl.dt_bias = f32_ptr(tag + ".dt_bias");
+      dl.qkvzb_a_w4 = w4_dw(tag + ".qkvzb_a");
+      dl.lin_out_w4 = w4_dw(tag + ".lin_out");
+    } else {
+      dl.qkv = lw_i8(tag + ".qkv");
+      dl.o_proj = lw_i8(tag + ".o_proj");
+      dl.q_norm = f32_ptr(tag + ".q_norm");
+      dl.k_norm = f32_ptr(tag + ".k_norm");
+      dl.pool_idx = full_idx;
+      im.full_pool_of_layer[li] = full_idx++;
+      dl.qkv_w4 = w4_dw(tag + ".qkv");
+      dl.o_proj_w4 = w4_dw(tag + ".o_proj");
+    }
+  }
+  im.n_linear = lin_idx;
+  (void)H;
+
+  if (im.pack_man_.get_bool("has_mtp", false)) {
+    Qwen35MtpHostWeights pm;
+    pm.enabled = true;
+    pm.fc = lw_i8("mtp.fc");
+    pm.qkv = lw_i8("mtp.qkv");
+    pm.o_proj = lw_i8("mtp.o_proj");
+    pm.pre_emb = f32_ptr("mtp.pre_emb");
+    pm.pre_hid = f32_ptr("mtp.pre_hid");
+    pm.in_ln = f32_ptr("mtp.in_ln");
+    pm.post_ln = f32_ptr("mtp.post_ln");
+    pm.q_norm = f32_ptr("mtp.q_norm");
+    pm.k_norm = f32_ptr("mtp.k_norm");
+    pm.norm = f32_ptr("mtp.norm");
+    pm.moe = moe_host("mtp");
+    im.pack_mtp_host_ = pm;
+    im.pack_has_mtp_ = true;
+  }
+  return true;
+}
 
 void Qwen35::enable_paging(int num_blocks, int block_size, int rows) {
   Impl& im = *impl_;
@@ -854,6 +1124,9 @@ PagedKVCache* Qwen35::paged_kv() { return impl_->kv.get(); }
 
 void Qwen35::reset() {
   Impl& im = *impl_;
+  im.spec_expect_verify_ = false;
+  im.spec_in_verify_ = false;
+  im.spec_need_gdn_commit_ = false;
   for (int r = 0; r < im.rows; ++r) {
     if (im.kv) im.kv->reset_row_table(r);
     for (int j = 0; j < im.n_linear; ++j) {
@@ -886,6 +1159,10 @@ LinearStateSnapshot Qwen35::snapshot_linear_state(int row) {
   if (row < 0 || row >= im.rows) {
     throw std::out_of_range("Qwen35::snapshot_linear_state: row out of range");
   }
+  // 设备端投机回滚由 runner 在 verify 开始时保存 GDN 基态与逐位 record，无需 H2D 快照。
+  if (im.pack_mode && im.spec_expect_verify_ && im.dev_runner) {
+    return LinearStateSnapshot{};
+  }
   LinearStateSnapshot snap;
   for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
     const Impl::Layer& layer = im.layers[li];
@@ -908,6 +1185,11 @@ void Qwen35::restore_linear_state(int row, const LinearStateSnapshot& snapshot) 
   Impl& im = *impl_;
   if (row < 0 || row >= im.rows) {
     throw std::out_of_range("Qwen35::restore_linear_state: row out of range");
+  }
+  if (im.pack_mode && im.spec_in_verify_ && im.dev_runner) {
+    // 紧接着引擎会用已接受前缀调用 forward(replay)，由 run_forward 转为轻量 GDN commit。
+    im.spec_need_gdn_commit_ = true;
+    return;
   }
   for (const auto& kv : snapshot.layers) {
     const int li = kv.first;
@@ -966,7 +1248,23 @@ const int half = rot / 2;
 
   // CoreX 设备常驻快路径：稠密单卡纯文本，权重/KV 池/线性状态全程驻留显存，单流串联。
   if (!has_mm && pc.single()) {
+    if (im.pack_mode && im.spec_need_gdn_commit_) {
+      im.spec_need_gdn_commit_ = false;
+      im.spec_in_verify_ = false;
+      if (Qwen35DeviceRunner* dr = im.maybe_dev_runner()) {
+        dr->commit_spec_gdn(static_cast<int>(req.tokens.size()));
+      }
+      VerifyResult dummy;
+      dummy.logits.resize(1);  // forward() 会取 .front()，必须非空
+      return dummy;
+    }
     if (Qwen35DeviceRunner* dr = im.maybe_dev_runner()) {
+      if (im.pack_mode) {
+        const bool is_sv = im.spec_expect_verify_;
+        im.spec_expect_verify_ = false;
+        im.spec_in_verify_ = is_sv;
+        dr->set_mtp_prefill_ok(!is_sv);
+      }
       return dr->run(req, keep, want_hidden);
     }
   }
@@ -1284,11 +1582,28 @@ bool Qwen35::supports_speculative() const { return has_mtp(); }
 
 // MTP draft head (model side only; speculative scheduling is engine's job)
 
-bool Qwen35::has_mtp() const { return impl_->mtp != nullptr; }
+bool Qwen35::has_mtp() const { return impl_->mtp != nullptr || impl_->pack_has_mtp_; }
+
+std::vector<int> Qwen35::mtp_draft_chain(const std::vector<float>& h_prev, int tok,
+                                         int pos, int K) {
+  Impl& im = *impl_;
+  if (im.pack_mode && im.dev_runner && im.dev_runner->has_device_mtp()) {
+    std::vector<int> out = im.dev_runner->mtp_draft_chain_dev(h_prev.data(), tok, pos, K);
+    if (static_cast<int>(out.size()) == K) {
+      im.spec_expect_verify_ = true;
+      return out;
+    }
+  }
+  return Model::mtp_draft_chain(h_prev, tok, pos, K);
+}
 
 std::pair<std::vector<float>, std::vector<float>> Qwen35::mtp_step(
     const std::vector<float>& h_prev, int tok, int pos) {
   Impl& im = *impl_;
+  if (im.pack_mode && im.dev_runner && im.dev_runner->has_device_mtp()) {
+    auto out = im.dev_runner->mtp_step_dev(h_prev.data(), tok, pos);
+    if (!out.second.empty()) return out;
+  }
   if (!im.mtp) throw std::runtime_error("Qwen35::mtp_step: checkpoint has no MTP head");
   if (!im.paging_enabled || !im.mtp_kv) {
     throw std::runtime_error("Qwen35::mtp_step: enable_paging before the draft step");
