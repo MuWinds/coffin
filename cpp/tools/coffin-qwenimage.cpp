@@ -10,10 +10,11 @@
 // and tokenizer.json.
 //
 // t2i runs end-to-end (prompt -> tokenizer -> text tower -> DiT sampler -> VAE ->
-// PNG/PPM). i2i uses the VAE-encoded condition latent as the joint-sequence
-// condition; the Qwen3-VL vision tower for image patches is not ported yet.
+// PNG/PPM). i2i routes the condition image through the Qwen3-VL vision tower:
+// patch features fill the text-encoder image slots, and the VAE-encoded condition
+// latent is packed as the DiT joint-sequence prefix.
 
-#include "coffin/qwenimage.hpp"
+#include "coffin/models/qwenimage/qwenimage.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -41,7 +42,7 @@ void print_usage() {
   std::cerr << "coffin-qwenimage -m <model_dir> --prompt <text> [options]\n"
             << "  --negative <text>   negative prompt for CFG (default \"\")\n"
             << "  --guidance <f>      CFG strength (default 1.0; <=1 disables)\n"
-            << "  --image <path>      condition image for I2I (vision tower pending)\n"
+            << "  --image <path>      condition image for I2I (vision tower features)\n"
             << "  --size <WxH>        image size, multiple of 16 (default 1024x1024)\n"
             << "  --steps <n>         FlowMatch Euler steps (default 4)\n"
             << "  --seed <n>          initial noise seed (default 7)\n"

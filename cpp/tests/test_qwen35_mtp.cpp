@@ -6,7 +6,7 @@
 #include "test_util.hpp"
 
 #include "coffin/json.hpp"
-#include "coffin/qwen35.hpp"
+#include "coffin/models/qwen35/qwen35.hpp"
 
 #include <cmath>
 #include <string>

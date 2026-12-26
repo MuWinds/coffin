@@ -48,7 +48,7 @@ using namespace corex;
 constexpr int CX_ERR_LEN = 512;
 constexpr int64_t CX_LIB_MAX_N = 131072;  // libcublas row-chunk ceiling (lm_head=248320)
 
-// ---- libcublas dynamic loader (matches coffin/cxrt/linalg.py) -------------
+// libcublas dynamic loader (matches coffin/cxrt/linalg.py)
 
 constexpr int CX_CUBLAS_OP_N = 0;
 constexpr int CX_CUBLAS_OP_T = 1;
@@ -350,7 +350,7 @@ inline int pick_attn_split(int64_t ctx_len, int64_t nh, int sm_count) {
   return std::max(1, split);
 }
 
-// ---- CorexBackend ---------------------------------------------------------
+// CorexBackend
 
 class CorexBackend : public Backend {
  public:
@@ -916,7 +916,7 @@ bool CorexBackend::linear_dev_gu_down_prefill(const CachedWeight& gu,
   return true;
 }
 
-// ---- projection -----------------------------------------------------------
+// projection
 
 void CorexBackend::linear(const LinearWeight& w, const float* x, int64_t m, float* out) {
   if (w.n <= 0 || w.k <= 0 || m <= 0) return;
@@ -937,7 +937,7 @@ void CorexBackend::linear_seq(const LinearWeight& w, const float* x, int64_t m,
   linear(w, x, m, out);
 }
 
-// ---- norms ----------------------------------------------------------------
+// norms
 
 void CorexBackend::rms_norm(const float* x, const float* gain, int64_t rows, int64_t cols,
                             float eps, float* out) {
@@ -1013,7 +1013,7 @@ void CorexBackend::silu_mul(const float* gate, const float* up, int64_t n, float
   device_.synchronize();
 }
 
-// ---- RoPE -----------------------------------------------------------------
+// RoPE
 
 void CorexBackend::rope_apply(const float* q, const float* k, const float* cos,
                               const float* sin, int64_t rows, int64_t nh, int64_t nkv,
@@ -1075,7 +1075,7 @@ void CorexBackend::mrope_apply(const float* q, const float* k, const float* cos,
   device_.synchronize();
 }
 
-// ---- KV cache quantisation ------------------------------------------------
+// KV cache quantisation
 
 void CorexBackend::kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* out_q,
                             float* out_s) {
@@ -1096,7 +1096,7 @@ void CorexBackend::kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* 
   device_.synchronize();
 }
 
-// ---- paged attention ------------------------------------------------------
+// paged attention
 
 void CorexBackend::attn_paged(const float* q, const float* gate, const int8_t* kpool,
                               const int8_t* vpool, const float* kscale,
@@ -1209,7 +1209,7 @@ void CorexBackend::attn_prefill(const float* q, const float* gate, const int8_t*
   device_.synchronize();
 }
 
-// ---- depthwise causal conv1d + SiLU --------------------------------------
+// depthwise causal conv1d + SiLU
 
 void CorexBackend::conv1d_silu(const float* conv_w, const float* x, float* conv_state,
                                int64_t C, int64_t K, float* out) {
@@ -1256,7 +1256,7 @@ void CorexBackend::conv1d_silu_seq(const float* conv_w, const float* x, int64_t 
   device_.synchronize();
 }
 
-// ---- gated delta rule -----------------------------------------------------
+// gated delta rule
 
 void CorexBackend::delta_prologue(const float* q, const float* k, const float* v,
                                   const float* b, const float* a,
@@ -1408,7 +1408,7 @@ void CorexBackend::delta_commit(const float* base, const float* record, int64_t 
   device_.synchronize();
 }
 
-// ---- CorexQwen35Runner: full VRAM-resident single-stream execution --------
+// CorexQwen35Runner: full VRAM-resident single-stream execution
 
 class CorexQwen35Runner : public Qwen35DeviceRunner {
  public:
@@ -3023,7 +3023,7 @@ VerifyResult CorexQwen35Runner::run(const ForwardRequest& req, int keep,
   return res;
 }
 
-// ---- Multi-GPU TP All-Reduce Bus (single-process peer DMA / BF16 / host) ---
+// Multi-GPU TP All-Reduce Bus (single-process peer DMA / BF16 / host)
 
 enum class TpCommMode { Auto, PeerF32, PeerBF16, RingBF16, NcclBF16, HostPinned };
 
@@ -3553,7 +3553,7 @@ Qwen4DeviceSpec slice_qwen4_spec_for_tp(const Qwen4DeviceSpec& full, int rank, i
   return sp;
 }
 
-// ---- CorexQwen4Runner: VRAM-resident single/TP Qwen4-35B-A3B engine --------
+// CorexQwen4Runner: VRAM-resident single/TP Qwen4-35B-A3B engine
 
 class CorexQwen4Runner : public Qwen4DeviceRunner {
  public:
@@ -4343,7 +4343,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
     const Qwen4DeviceLayer& sl = spec_.layers[li];
     DevLayer& dl = layers_[li];
 
-    // ---- Optional PLE injection BEFORE attn_hyper_connection ----
+    // Optional PLE injection BEFORE attn_hyper_connection
     if (has_ple_ && !skip_ple && li == ple_layer_idx_ && ple_emb_f32_d != nullptr) {
       p_start();
       void* pk = ple_k_.ptr(static_cast<size_t>(T) * hcH * sizeof(float));
@@ -4368,7 +4368,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       p_end(P_PLE);
     }
 
-    // ---- Attention hyper-connection read (persistent 16/64-blk fuses prev inject+RMS+down+write+up!) ----
+    // Attention hyper-connection read (persistent 16/64-blk fuses prev inject+RMS+down+write+up!)
     p_start();
     if (use_persist && dl.attn_hc.down.cw.w4.ptr() && dl.attn_hc.up.cw.w4.ptr()) {
       const uint32_t inc = (persist_hc_mode_ == 2) ? 64u : 16u;
@@ -4812,14 +4812,14 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       }
     }
 
-    // ---- TP all-reduce after mixer (lin_out / o_proj) ----
+    // TP all-reduce after mixer (lin_out / o_proj)
     if (tp_world_ > 1 && tp_bus_ != nullptr) {
       p_start();
       tp_bus_->all_reduce_sum_f32(tp_rank_, h_d, T * H, be_.device().stream(), err);
       p_end(P_AR_A);
     }
 
-    // ---- MLP hyper-connection read (+ fused router in persistent 16-SM mode!) ----
+    // MLP hyper-connection read (+ fused router in persistent 16-SM mode!)
     const int E = sl.E, top_k = sl.top_k, I = sl.I, S = sl.S;
     void* rl_d = rlogits_.ptr(static_cast<size_t>(T) * E * sizeof(float));
     void* sel_d = rsel_.ptr(static_cast<size_t>(T) * top_k * sizeof(int32_t));
@@ -4862,7 +4862,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       p_end(P_MHC);
     }
 
-    // ---- MoE: Router (if not fused into persistent 16-SM MLP kernel) ----
+    // MoE: Router (if not fused into persistent 16-SM MLP kernel)
     if (!router_done) {
       p_start();
       if (T > 4 && be_.cublas().available()) {
@@ -5348,7 +5348,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       }
     }
 
-    // ---- TP all-reduce after MoE (shared + routed) ----
+    // TP all-reduce after MoE (shared + routed)
     if (tp_world_ > 1 && tp_bus_ != nullptr) {
       p_start();
       tp_bus_->all_reduce_sum_f32(tp_rank_, h_d, T * H, be_.device().stream(), err);
@@ -5475,7 +5475,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   return res;
 }
 
-// ---- CorexQwen4TpRunner: single-process multi-GPU TP2/TP4 runner ----------
+// CorexQwen4TpRunner: single-process multi-GPU TP2/TP4 runner
 
 class CorexQwen4TpRunner : public Qwen4DeviceRunner {
  public:

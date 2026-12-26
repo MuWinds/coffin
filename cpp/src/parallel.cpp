@@ -440,9 +440,7 @@ void CommContext::relay_recv(std::vector<float>& /*out*/, int /*src*/) {
   throw std::runtime_error("parallel: 当前通信件不支持 relay_recv");
 }
 
-// ---------------------------------------------------------------------------
 // ParallelConfig
-// ---------------------------------------------------------------------------
 
 const char* ParallelConfig::mode() const {
   if (world <= 1) return "single";
@@ -484,9 +482,7 @@ ParallelConfig parallel_config_from_env(ParallelConfig cfg) {
   return cfg;
 }
 
-// ---------------------------------------------------------------------------
 // CommWorld
-// ---------------------------------------------------------------------------
 
 struct CommWorld::Impl {
   std::shared_ptr<Bus> bus;
@@ -529,17 +525,13 @@ std::shared_ptr<CommContext> CommWorld::context_ptr(int rank) const {
   return impl_->contexts[rank];
 }
 
-// ---------------------------------------------------------------------------
 // 线程本地上下文
-// ---------------------------------------------------------------------------
 
 CommContext* current_comm() { return g_current_comm; }
 
 void set_current_comm(CommContext* ctx) { g_current_comm = ctx; }
 
-// ---------------------------------------------------------------------------
 // 权重切分
-// ---------------------------------------------------------------------------
 
 namespace {
 

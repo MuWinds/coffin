@@ -1,13 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 project(coffin_cpp VERSION 0.1.0 LANGUAGES CXX)
 
-# ---------------------------------------------------------------------------
 # coffin.cpp -- a llama.cpp-style C++17 inference engine for Coffin checkpoints
 #
 #   cmake -S cpp -B cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release
 #   cmake --build cpp/build
 #   ctest --test-dir cpp/build --output-on-failure
-# ---------------------------------------------------------------------------
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,9 +26,14 @@ find_package(Threads REQUIRED)
 find_package(OpenMP)
 
 file(GLOB COFFIN_LIB_SOURCES CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/*/*.cpp")
+file(GLOB COFFIN_LIB_HEADERS CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/include/coffin/*.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/include/coffin/models/*/*.hpp")
 
-add_library(coffin STATIC ${COFFIN_LIB_SOURCES})
+add_library(coffin STATIC ${COFFIN_LIB_SOURCES} ${COFFIN_LIB_HEADERS})
 target_include_directories(coffin PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(coffin PUBLIC Threads::Threads)
 if(OpenMP_CXX_FOUND)

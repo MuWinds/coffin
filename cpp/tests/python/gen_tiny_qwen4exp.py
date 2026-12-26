@@ -78,9 +78,7 @@ CONFIG = {
 }
 
 
-# ---------------------------------------------------------------------------
-# fp32 reference mirror (matches src/qwen4exp.cpp)
-# ---------------------------------------------------------------------------
+# fp32 reference mirror (matches src/models/qwen4exp/qwen4exp.cpp)
 
 def silu(x: torch.Tensor) -> torch.Tensor:
     return x * torch.sigmoid(x)
@@ -303,9 +301,7 @@ class MirrorModel:
         return self.lm_head @ mixed
 
 
-# ---------------------------------------------------------------------------
 # Weight generation + safetensors writer
-# ---------------------------------------------------------------------------
 
 def build_weights(cfg: dict) -> dict[str, torch.Tensor]:
     g = torch.Generator().manual_seed(SEED)

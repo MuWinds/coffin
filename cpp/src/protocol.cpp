@@ -1,5 +1,6 @@
 // Coffin.cpp -- OpenAI chat-completions request parsing, model-output parsing, response builders.
 #include "coffin/protocol.hpp"
+#include "coffin/image_io.hpp"
 
 #include <cctype>
 #include <ctime>
@@ -163,6 +164,23 @@ ChatMessage parse_message(const Json& mj) {
   return m;
 }
 
+std::string normalize_role(const std::string& role) {
+  if (role == "developer") return "system";
+  if (role == "function") return "tool";
+  if (role == "system" || role == "user" || role == "assistant" || role == "tool") return role;
+  return "user";
+}
+
+// 从图像片段取出 URL：兼容 ``image_url`` 为对象或字符串、``image`` 字段两种形状。
+std::string part_image_url(const Json& part) {
+  const Json* iu = part.find("image_url");
+  if (iu) {
+    if (iu->is_string()) return iu->as_string();
+    if (iu->is_object()) return iu->get_string("url", "");
+  }
+  return part.get_string("image", "");
+}
+
 // Build a closing tag from parts so the source never carries a literal
 // parameter-close tag in one token.
 std::string param_close_tag() { return std::string("</") + "parameter>"; }
@@ -228,6 +246,221 @@ ToolCall parse_block(const std::string& block) {
 
 }  // namespace
 
+namespace {
+
+// 占位符：模板里图像位置的标记串，后续分词器映射成特殊 token，再由预处理展开。
+const char* kVisionStart = "<|vision_start|>";
+const char* kImagePad = "<|image_pad|>";
+const char* kVisionEnd = "<|vision_end|>";
+
+Json wrap_legacy_function(const Json& fn) {
+  Json tool = Json::object();
+  tool["type"] = "function";
+  tool["function"] = fn;
+  return tool;
+}
+
+}  // namespace
+
+ToolPlan plan_tools(const Json& body) {
+  ToolPlan plan;
+  std::vector<Json> tools;
+  if (body.contains("tools") && body["tools"].is_array()) {
+    tools = body["tools"].items();
+  } else if (body.contains("functions") && body["functions"].is_array()) {
+    for (const Json& fn : body["functions"].items()) tools.push_back(wrap_legacy_function(fn));
+  }
+
+  Json choice;
+  if (body.contains("tool_choice")) choice = body["tool_choice"];
+  else if (body.contains("function_call")) choice = body["function_call"];
+
+  std::string choice_str;
+  std::string named;
+  if (choice.is_string()) {
+    choice_str = choice.as_string();
+  } else if (choice.is_object()) {
+    choice_str = choice.get_string("type", "");
+    const Json* fn = choice.find("function");
+    if (fn && fn->is_object()) named = fn->get_string("name", "");
+  }
+
+  if (choice_str == "none") {
+    tools.clear();
+  } else if (choice_str == "required" || choice_str == "any") {
+    plan.opener = "<tool_call>\n";
+  } else if (choice_str == "function" && !named.empty()) {
+    std::vector<Json> kept;
+    for (const Json& t : tools) {
+      const Json* f = t.find("function");
+      const Json fv = (f && f->is_object()) ? *f : t;
+      if (fv.get_string("name", "") == named) kept.push_back(t);
+    }
+    tools = kept;
+    plan.opener = "<tool_call>\n<function=" + named + ">\n";
+  }
+  plan.tools = std::move(tools);
+  return plan;
+}
+
+ParsedRequest parse_request(const Json& body, const ServerLimits& limits) {
+  ParsedRequest res;
+  if (!body.contains("messages") || !body["messages"].is_array()) {
+    res.error = "messages must be an array";
+    return res;
+  }
+
+  int total_b64 = 0;
+  for (const Json& mj : body["messages"].items()) {
+    ChatMessage m = parse_message(mj);
+    m.role = normalize_role(m.role);
+
+    std::string content;
+    std::vector<ImagePart> msg_images;
+
+    const Json* c = mj.find("content");
+    if (c && c->is_array()) {
+      for (const Json& part : c->items()) {
+        if (!part.is_object()) {
+          if (part.is_string()) content += part.as_string();
+          continue;
+        }
+        std::string type = part.get_string("type", "text");
+        if (type == "text") {
+          content += part.get_string("text", "");
+        } else if (type == "image_url" || type == "image") {
+          std::string url = part_image_url(part);
+          DataUrlMeta meta;
+          try {
+            meta = parse_data_url(url, limits.max_image_bytes);
+          } catch (const std::exception& e) {
+            res.error = e.what();
+            return res;
+          }
+          ImagePart img;
+          img.b64 = meta.b64;
+          img.mime = meta.mime;
+          msg_images.push_back(img);
+          total_b64 += static_cast<int>(meta.b64.size());
+          content += kVisionStart + std::string(kImagePad) + kVisionEnd;
+        } else if (type == "video" || type == "video_url" || type == "input_video") {
+          res.error = "video parts are not supported by this engine";
+          return res;
+        } else if (type == "input_audio") {
+          res.error = "audio parts are not supported by this engine";
+          return res;
+        } else {
+          res.error = "unsupported content part type: " + type;
+          return res;
+        }
+      }
+    } else if (c) {
+      content = m.content;
+    }
+
+    if (!msg_images.empty() && (m.role == "system" || m.role == "assistant")) {
+      res.error = m.role == "system"
+                      ? "images are not accepted in system messages; move them into a user turn "
+                        "(the chat template has no image slot there)"
+                      : "images are not accepted in assistant messages";
+      return res;
+    }
+
+    m.content = content;
+    res.messages.push_back(m);
+    res.images.insert(res.images.end(), msg_images.begin(), msg_images.end());
+  }
+
+  if (static_cast<int>(res.images.size()) > limits.max_images) {
+    res.error = "too many images in one request (limit " + std::to_string(limits.max_images) + ")";
+    return res;
+  }
+  if (total_b64 > limits.max_image_total_bytes) {
+    res.error = "image payload exceeds the per-request base64 limit";
+    return res;
+  }
+  return res;
+}
+
+// AnswerFilter：把增量文本分到推理段/答案段，并扣住跨片段拆开的标记。
+AnswerFilter::AnswerFilter(bool prompt_opens_think) : in_think_(prompt_opens_think) {}
+
+StreamEvent AnswerFilter::push(const std::string& text) {
+  StreamEvent ev;
+  pending_ += text;
+
+  static const std::string kThinkOpen = "<think>", kThinkClose = "</think>";
+  static const std::string kToolOpen = "<tool_call>", kToolClose = "</tool_call>";
+  static const std::string kFuncOpen = "<function=";
+
+  struct Tag { const std::string* str; int kind; };
+  static const Tag kTags[] = {
+      {&kThinkOpen, 1}, {&kThinkClose, 2}, {&kToolOpen, 3},
+      {&kToolClose, 4}, {&kFuncOpen, 5},
+  };
+
+  bool in_tool = false;
+  while (true) {
+    size_t earliest = std::string::npos;
+    const Tag* hit = nullptr;
+    for (const Tag& t : kTags) {
+      size_t p = pending_.find(*t.str);
+      if (p != std::string::npos && (earliest == std::string::npos || p < earliest)) {
+        earliest = p;
+        hit = &t;
+      }
+    }
+    if (hit == nullptr) break;
+
+    // 标记前的文本按当前状态分流。
+    std::string before = pending_.substr(0, earliest);
+    if (!in_tool) {
+      if (in_think_) ev.reasoning += before;
+      else ev.content += before;
+    }
+    pending_ = pending_.substr(earliest + hit->str->size());
+
+    switch (hit->kind) {
+      case 1: in_think_ = true; break;
+      case 2: in_think_ = false; break;
+      case 3: in_tool = true; break;
+      case 4: in_tool = false; break;
+      default: break;
+    }
+  }
+
+  // 扣住尾部不完整的标签片段（最长标记 14 字符），避免把拆开的 ``<tool_call>`` 漏进答案。
+  if (!pending_.empty()) {
+    size_t lt = pending_.rfind('<');
+    if (lt != std::string::npos && pending_.size() - lt <= 14) {
+      std::string hold = pending_.substr(lt);
+      std::string keep = pending_.substr(0, lt);
+      if (!in_tool) {
+        if (in_think_) ev.reasoning += keep;
+        else ev.content += keep;
+      }
+      pending_ = hold;
+    } else {
+      if (!in_tool) {
+        if (in_think_) ev.reasoning += pending_;
+        else ev.content += pending_;
+      }
+      pending_.clear();
+    }
+  }
+  return ev;
+}
+
+StreamEvent AnswerFilter::finish() {
+  StreamEvent ev;
+  if (!pending_.empty()) {
+    if (in_think_) ev.reasoning = pending_;
+    else ev.content = pending_;
+    pending_.clear();
+  }
+  return ev;
+}
+
 ChatCompletionRequest ChatCompletionRequest::from_json(const Json& body) {
   ChatCompletionRequest r;
   r.model = body.get_string("model", "");
@@ -244,13 +477,25 @@ ChatCompletionRequest ChatCompletionRequest::from_json(const Json& body) {
 
   r.enable_thinking = parse_thinking(body);
 
-  if (body.contains("tools") && body["tools"].is_array()) {
-    r.tools = body["tools"].items();
-  }
+  ToolPlan plan = plan_tools(body);
+  r.tools = plan.tools;
+  r.opener = plan.opener;
+
   if (body.contains("tool_choice")) {
     const Json& tc = body["tool_choice"];
     if (tc.is_string()) r.tool_choice = tc.as_string();
     else if (tc.is_object() || tc.is_array()) r.tool_choice = tc.dump();
+  }
+
+  if (body.contains("stop") && body["stop"].is_array()) {
+    for (const Json& s : body["stop"].items()) {
+      if (s.is_string()) r.stop.push_back(s.as_string());
+    }
+  }
+  r.parallel_tool_calls = body.get_bool("parallel_tool_calls", true);
+
+  if (body.contains("stream_options") && body["stream_options"].is_object()) {
+    r.include_usage = body["stream_options"].get_bool("include_usage", false);
   }
 
   if (body.contains("messages") && body["messages"].is_array()) {
@@ -304,17 +549,19 @@ ParsedOutput parse_model_output(const std::string& text, const std::vector<Json>
   return out;
 }
 
-Json make_usage(int prompt_tokens, int completion_tokens, int total_tokens) {
+Json make_usage(int prompt_tokens, int completion_tokens, int total_tokens,
+                int reasoning_tokens) {
   Json u = Json::object();
   u["prompt_tokens"] = prompt_tokens;
   u["completion_tokens"] = completion_tokens;
   u["total_tokens"] = total_tokens;
+  u["reasoning_tokens"] = reasoning_tokens;
   return u;
 }
 
 Json make_chat_completion(const std::string& id, const std::string& model,
                           const ParsedOutput& out, const std::string& finish_reason,
-                          int prompt_tokens, int completion_tokens) {
+                          int prompt_tokens, int completion_tokens, int reasoning_tokens) {
   Json msg = Json::object();
   msg["role"] = "assistant";
   msg["content"] = out.content.empty() ? Json(nullptr) : Json(out.content);
@@ -347,7 +594,8 @@ Json make_chat_completion(const std::string& id, const std::string& model,
   r["created"] = static_cast<int64_t>(std::time(nullptr));
   r["model"] = model;
   r["choices"] = choices;
-  r["usage"] = make_usage(prompt_tokens, completion_tokens, prompt_tokens + completion_tokens);
+  r["usage"] = make_usage(prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
+                          reasoning_tokens);
   return r;
 }
 

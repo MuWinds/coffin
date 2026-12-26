@@ -148,7 +148,7 @@ HipBuf& HipBackend::ensure(HipBuf& buf, size_t bytes, size_t& cap) {
   return buf;
 }
 
-// ---- projection -------------------------------------------------------------
+// projection
 
 void HipBackend::linear(const LinearWeight& w, const float* x, int64_t m, float* out) {
   if (w.n <= 0 || w.k <= 0) return;
@@ -201,7 +201,7 @@ void HipBackend::linear_seq(const LinearWeight& w, const float* x, int64_t m, fl
   linear(w, x, m, out);
 }
 
-// ---- norms ------------------------------------------------------------------
+// norms
 
 void HipBackend::rms_norm(const float* x, const float* gain, int64_t rows, int64_t cols,
                           float eps, float* out) {
@@ -255,7 +255,7 @@ void HipBackend::silu_mul(const float* gate, const float* up, int64_t n, float* 
   O.download(out);
 }
 
-// ---- RoPE -------------------------------------------------------------------
+// RoPE
 
 void HipBackend::rope_apply(const float* q, const float* k, const float* cos, const float* sin,
                             int64_t rows, int64_t nh, int64_t nkv, int64_t hd,
@@ -297,7 +297,7 @@ void HipBackend::mrope_apply(const float* q, const float* k, const float* cos, c
   KO.download(k_out);
 }
 
-// ---- KV quantisation ---------------------------------------------------------
+// KV quantisation
 
 void HipBackend::kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* out_q,
                           float* out_s) {
@@ -312,7 +312,7 @@ void HipBackend::kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* ou
   S.download(out_s);
 }
 
-// ---- paged attention ----------------------------------------------------------
+// paged attention
 
 void HipBackend::attn_paged(const float* q, const float* gate, const int8_t* kpool,
                             const int8_t* vpool, const float* kscale, const float* vscale,
@@ -384,7 +384,7 @@ void HipBackend::attn_prefill(const float* q, const float* gate, const int8_t* k
   O.download(out);
 }
 
-// ---- depthwise causal conv1d + SiLU -------------------------------------------
+// depthwise causal conv1d + SiLU
 
 void HipBackend::conv1d_silu(const float* conv_w, const float* x, float* conv_state, int64_t C,
                              int64_t K, float* out) {
@@ -414,7 +414,7 @@ void HipBackend::conv1d_silu_seq(const float* conv_w, const float* x, int64_t T,
   O.download(out);
 }
 
-// ---- gated delta rule ------------------------------------------------------------
+// gated delta rule
 
 void HipBackend::delta_prologue(const float* q, const float* k, const float* v, const float* b,
                                 const float* a, const float* neg_expA, const float* dt_bias,

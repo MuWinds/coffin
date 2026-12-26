@@ -16,7 +16,7 @@
 namespace coffin {
 namespace hipops {
 
-// ---- projection ------------------------------------------------------------
+// projection
 
 // out[m, N] = x[m, K] @ W^T；W 为 dense F32 [N, K]。
 void hip_linear_dense(const float* W, const float* x, int64_t m, int64_t n, int64_t k,
@@ -26,7 +26,7 @@ void hip_linear_dense(const float* W, const float* x, int64_t m, int64_t n, int6
 void hip_linear_i8(const int8_t* q, const float* scale, const float* x, int64_t m,
                    int64_t n, int64_t k, float* out);
 
-// ---- norms -----------------------------------------------------------------
+// norms
 
 void hip_rms_norm(const float* x, const float* gain, int64_t rows, int64_t cols, float eps,
                   float* out);
@@ -40,7 +40,7 @@ void hip_rms_norm_gated(const float* x, const float* gain, const float* gate, in
 
 void hip_silu_mul(const float* gate, const float* up, int64_t n, float* out);
 
-// ---- RoPE ------------------------------------------------------------------
+// RoPE
 
 // q [rows, nh, hd]，k [rows, nkv, hd]；cos/sin [rows, rotary_dim]。
 void hip_rope(const float* q, const float* k, const float* cos, const float* sin,
@@ -52,11 +52,11 @@ void hip_mrope(const float* q, const float* k, const float* cos, const float* si
                int64_t rows, int64_t nh, int64_t nkv, int64_t hd, int64_t rotary_dim,
                const int64_t* sections, float* q_out, float* k_out);
 
-// ---- KV quantisation --------------------------------------------------------
+// KV quantisation
 
 void hip_kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* out_q, float* out_s);
 
-// ---- paged attention ---------------------------------------------------------
+// paged attention
 
 // kc/vc 为按 slots[] 紧凑后的 [n, nkv, hd]；ksc/vsc 为紧凑后的 [n, nkv]。
 void hip_attn_paged(const float* q, const float* gate, const int8_t* kc, const int8_t* vc,
@@ -70,7 +70,7 @@ void hip_attn_prefill(const float* q, const float* gate, const int8_t* kc, const
                       int64_t q_rows, int64_t nh, int64_t nkv, int64_t hd, float scale,
                       float* out);
 
-// ---- depthwise causal conv1d + SiLU ----------------------------------------
+// depthwise causal conv1d + SiLU
 
 void hip_conv1d_silu(const float* conv_w, const float* x, float* conv_state, int64_t C,
                      int64_t K, float* out);
@@ -78,7 +78,7 @@ void hip_conv1d_silu(const float* conv_w, const float* x, float* conv_state, int
 void hip_conv1d_silu_seq(const float* conv_w, const float* x, int64_t T, int64_t C, int64_t K,
                          float* conv_state, float* out);
 
-// ---- gated delta rule -------------------------------------------------------
+// gated delta rule
 
 void hip_delta_prologue(const float* q, const float* k, const float* v, const float* b,
                         const float* a, const float* neg_expA, const float* dt_bias,

@@ -8,7 +8,7 @@
 // Output format is inferred from the --out extension: .png (minimal zlib stored)
 // or .ppm (P6). The model dir holds text_encoder/ transformer/ vae/ tokenizer/.
 
-#include "coffin/mossimage.hpp"
+#include "coffin/models/mossimage/mossimage.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -37,7 +37,11 @@ struct Args {
   uint64_t seed = 7;
   std::string backend = "auto";
   bool keep_all = true;
-  bool cfg_reuse = false;
+  bool cfg_reuse = true;
+  bool no_vae = false;
+  bool fake_text = false;
+  bool verbose = false;
+  int device = 0;
   std::string out = "out.png";
   std::string serve_dir;
 };
@@ -53,8 +57,13 @@ void print_usage() {
             << "  --solver <name>     ODE solver: euler | multistep2 (default euler)\n"
             << "  --backend <name>    backend: auto | cpu | corex (default auto)\n"
             << "  --keep <mode>       CoreX residency: all | swap (default all)\n"
-            << "  --cfg-reuse         enable late-step CFG delta reuse on CoreX\n"
+            << "  --cfg-reuse         enable late-step CFG delta reuse (default on)\n"
+            << "  --no-cfg-cache      disable late-step CFG delta reuse (every step full CFG)\n"
             << "  --seed <n>          initial noise seed (default 7)\n"
+            << "  --device <n>        device index (CPU backend records and ignores)\n"
+            << "  --no-vae            sample only, skip VAE decode\n"
+            << "  --fake-text         skip text tower, deterministic random condition from seed\n"
+            << "  --verbose           print per-step/layer timing\n"
             << "  --out <path>       output .png or .ppm (default out.png)\n";
 }
 
@@ -127,6 +136,10 @@ int serve_directory(const Args& base) {
         a.seed = static_cast<uint64_t>(req.get_int64("seed", static_cast<int64_t>(base.seed)));
         a.backend = req.get_string("backend", base.backend);
         a.cfg_reuse = req.get_bool("cfg_reuse", base.cfg_reuse);
+        a.no_vae = req.get_bool("no_vae", base.no_vae);
+        a.fake_text = req.get_bool("fake_text", base.fake_text);
+        a.verbose = req.get_bool("verbose", base.verbose);
+        a.device = req.get_int("device", base.device);
         if (a.solver != "euler" && a.solver != "multistep2")
           throw std::runtime_error("unsupported solver: " + a.solver);
         if (a.height < 16 || a.width < 16 || (a.height % 16) != 0 || (a.width % 16) != 0)
@@ -142,20 +155,30 @@ int serve_directory(const Args& base) {
         opt.backend = a.backend;
         opt.keep_all = a.keep_all;
         opt.cfg_reuse = a.cfg_reuse;
+        opt.skip_vae = a.no_vae;
+        opt.fake_text = a.fake_text;
+        opt.verbose = a.verbose;
+        opt.device = a.device;
         using Clock = std::chrono::steady_clock;
         auto t0 = Clock::now();
-        coffin::Tensor img = pipe.run(a.prompt, a.negative, opt);
+        coffin::Tensor result = pipe.run(a.prompt, a.negative, opt);
         auto t1 = Clock::now();
-        coffin::Tensor hwc = coffin::image_to_uint8_hwc(img);
-        if (!coffin::write_png(out_png.string(), hwc))
-          throw std::runtime_error("write_png failed");
         status["state"] = "done";
         status["ok"] = true;
         status["total_s"] = std::chrono::duration<double>(t1 - t0).count();
-        status["width"] = hwc.shape()[1];
-        status["height"] = hwc.shape()[0];
-        status["png"] = stem + ".png";
         status["prompt"] = a.prompt;
+        if (a.no_vae) {
+          // 只采样：返回的是 latent，不落 PNG，状态里记一下形状供调用方核对。
+          status["latent_only"] = true;
+          status["latent_shape"] = static_cast<int64_t>(result.numel());
+        } else {
+          coffin::Tensor hwc = coffin::image_to_uint8_hwc(result);
+          if (!coffin::write_png(out_png.string(), hwc))
+            throw std::runtime_error("write_png failed");
+          status["width"] = hwc.shape()[1];
+          status["height"] = hwc.shape()[0];
+          status["png"] = stem + ".png";
+        }
         status.write_file(status_path.string(), 2);
         std::cout << "[mossimage] served " << stem << " in "
                   << status.get_number("total_s", 0.0) << "s\n";
@@ -234,6 +257,16 @@ int main(int argc, char** argv) {
       else return 2;
     } else if (a == "--cfg-reuse") {
       args.cfg_reuse = true;
+    } else if (a == "--no-cfg-cache") {
+      args.cfg_reuse = false;
+    } else if (a == "--no-vae") {
+      args.no_vae = true;
+    } else if (a == "--fake-text") {
+      args.fake_text = true;
+    } else if (a == "--verbose") {
+      args.verbose = true;
+    } else if (a == "--device") {
+      if (!parse_int(next("--device"), args.device)) return 2;
     } else if (a == "--seed") {
       try {
         args.seed = std::stoull(next("--seed"));
@@ -284,6 +317,10 @@ int main(int argc, char** argv) {
     opt.backend = args.backend;
     opt.keep_all = args.keep_all;
     opt.cfg_reuse = args.cfg_reuse;
+    opt.skip_vae = args.no_vae;
+    opt.fake_text = args.fake_text;
+    opt.verbose = args.verbose;
+    opt.device = args.device;
 
     using Clock = std::chrono::steady_clock;
     auto secs = [](Clock::time_point a, Clock::time_point b) {
@@ -293,10 +330,24 @@ int main(int argc, char** argv) {
     coffin::MossImagePipeline pipe(args.model);
     auto t1 = Clock::now();
     std::cout << "[mossimage] running prompt: " << args.prompt << "\n";
-    coffin::Tensor img = pipe.run(args.prompt, args.negative, opt);
+    coffin::Tensor result = pipe.run(args.prompt, args.negative, opt);
     auto t2 = Clock::now();
 
-    coffin::Tensor hwc = coffin::image_to_uint8_hwc(img);
+    if (args.no_vae) {
+      // 只采样：返回值是 latent，不落图片。
+      std::cout << "[mossimage] no-vae: latent shape ";
+      for (size_t d = 0; d < result.shape().size(); ++d) {
+        if (d) std::cout << "x";
+        std::cout << result.shape()[d];
+      }
+      std::cout << "\n";
+      std::cout << "[timing] model=" << args.model << " load_s=" << secs(t0, t1)
+                << " generate_s=" << secs(t1, t2) << " total_s=" << secs(t0, t2) << "\n";
+      pipe.close();
+      return 0;
+    }
+
+    coffin::Tensor hwc = coffin::image_to_uint8_hwc(result);
     const bool png = args.out.size() > 4 && args.out.substr(args.out.size() - 4) == ".png";
     bool ok = png ? coffin::write_png(args.out, hwc) : coffin::write_ppm(args.out, hwc);
     if (!ok) throw std::runtime_error("failed to write " + args.out);

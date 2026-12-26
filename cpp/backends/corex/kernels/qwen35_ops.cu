@@ -286,10 +286,8 @@ extern "C" int coffin_qweight_slice_rows(const void* src, void* dst, long long r
   return cx::finish(e);
 }
 
-// ---------------------------------------------------------------------------
 // Fused full-attention decode prep: split_qg + qk_norm + partial RoPE +
 // kv_quant(k/v) + kv_write_paged (7 launches -> 1 launch).
-// ---------------------------------------------------------------------------
 __global__ void full_attn_prep_decode_kernel(
     const float* __restrict__ qkv,
     const float* __restrict__ q_norm,
@@ -432,10 +430,8 @@ extern "C" int coffin_full_attn_prep_decode(
   return cx::finish(e);
 }
 
-// ---------------------------------------------------------------------------
 // Fused linear-attention decode prep: 4-tap conv1d_silu + delta_prologue
 // (2 launches -> 1 launch). Only vh % rep == 0 writes back Q/K conv rings.
-// ---------------------------------------------------------------------------
 __device__ __forceinline__ float cx_silu(float x) {
   return x / (1.f + __expf(-x));
 }
@@ -591,9 +587,7 @@ extern "C" int coffin_conv_delta_prologue_decode(
   return cx::finish(e);
 }
 
-// ---------------------------------------------------------------------------
 // 轻量 bf16 转换核：配合 TPR64/128 bf16x GEMV 让 down 与 o_proj 也走快路径。
-// ---------------------------------------------------------------------------
 __global__ void silu_mul_to_bf16_kernel(const float* __restrict__ gate,
                                         const float* __restrict__ up,
                                         uint16_t* __restrict__ out,
@@ -812,11 +806,9 @@ extern "C" int coffin_interleave_gu_i8(const void* w_src, const void* s_src,
   return cx::finish(e);
 }
 
-// ---------------------------------------------------------------------------
 // libcublas FP16 StridedBatched prefill 注意力辅助核（BI-V100 cx4b17 实测 10.7x）：
 //   * T=521:  37.9 -> 5.1 ms / 8 层
 //   * T=2041: 507.0 -> 47.6 ms / 8 层
-// ---------------------------------------------------------------------------
 __global__ void attn_prefill_pack_f16_kernel(
     const float* __restrict__ q_f32,
     const int8_t* __restrict__ kc_i8,
@@ -978,11 +970,9 @@ extern "C" int coffin_attn_prefill_unpack_gate_f16(const void* o_f16,
   return cx::finish(e);
 }
 
-// ---------------------------------------------------------------------------
 // Fused full-attention prefill prep (7 launches -> 1 launch):
 //   split_qg + qk_norm + partial RoPE + kv_quant(k/v) + kv_write_paged + pack_f16.
 //   与分步路径逐比特对齐：k_f16/v_f16 写入反量化后的 int8 值，确保和 decode 池一致。
-// ---------------------------------------------------------------------------
 __global__ void full_attn_prep_prefill_f16_kernel(
     const float* __restrict__ qkv,
     const float* __restrict__ q_norm,
@@ -1139,13 +1129,11 @@ extern "C" int coffin_full_attn_prep_prefill_f16(
   return cx::finish(e);
 }
 
-// ---------------------------------------------------------------------------
 // C=128 Block-Schur Tensor Core WY GDN 预填充核（BI-V100 atgp4c 实测）：
 //   * 相对 C=64，纯 libcublas GEMM 48.25 -> 43.07 ms/24L（-5.18 ms）
 //   * 串行扫描迭代减半 (NC: 32 -> 16)，S_all 读写流量减半 (805 -> 402 MB)
 //   * mask_inv16 短路 diff < -17.f（FP16 下恒为 0），跳过 >80% __expf 计算
 //   * 保留 fast_exp 保护 (Gs[clen-1] > -40)，避免强衰减下 exp(-G) FP32 溢出
-// ---------------------------------------------------------------------------
 namespace {
 
 constexpr int WY_C = 128;
@@ -1460,9 +1448,7 @@ __global__ void gdn_wy_store_st_f16_kernel(const __half* __restrict__ Sh,
   if (i < n) st[i] = __half2float(Sh[i]);
 }
 
-// ---------------------------------------------------------------------------
 // 预填充融合 RMSNorm + int8 激活量化（消除 nxd/mid/gt_d 中间 fp32 写回与重读）。
-// ---------------------------------------------------------------------------
 __global__ void rms_norm_quant_i8_kernel(const float* __restrict__ x,
                                          const float* __restrict__ w,
                                          int8_t* __restrict__ out_q,
@@ -1901,10 +1887,8 @@ extern "C" int coffin_rms_norm_gated_oh_f16(
   return cx::finish(e);
 }
 
-// ---------------------------------------------------------------------------
 // Chunked prefill (start_pos > 0) FP16 注意力辅助核：
 //   避免 >2048 token 时第 2 块退化到逐 token coffin_attn_slice 循环（实测 23.6s -> ~0.1s）
-// ---------------------------------------------------------------------------
 namespace {
 
 __global__ void attn_prefill_pack_kv_f16_kernel(
@@ -1974,9 +1958,7 @@ extern "C" int coffin_attn_prefill_pack_kv_f16(const void* kc_i8, const void* vc
   return cx::finish(e);
 }
 
-// ---------------------------------------------------------------------------
 // 8-对齐 padding 版 FP16 注意力辅助核（避开 BI-V100 libcublas FP16 2.4-4.1x 奇数回退）
-// ---------------------------------------------------------------------------
 namespace {
 
 __global__ void full_attn_prep_prefill_f16_pad_kernel(

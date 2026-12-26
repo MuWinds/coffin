@@ -7,8 +7,10 @@
 
 #include "coffin/server.hpp"
 
+#include "coffin/mm_prep.hpp"
 #include "coffin/model.hpp"
 #include "coffin/protocol.hpp"
+#include "coffin/models/qwen35/qwen35.hpp"
 #include "coffin/backend_registry.hpp"
 #include "coffin/tokenizer.hpp"
 
@@ -44,9 +46,7 @@ namespace coffin {
 
 namespace {
 
-// ---------------------------------------------------------------------------
 // Shared helpers
-// ---------------------------------------------------------------------------
 
 std::string served_name(const ServerConfig& cfg) {
   if (!cfg.served_model_name.empty()) return cfg.served_model_name;
@@ -89,14 +89,28 @@ struct ChatResult {
   std::string finish_reason;
   int prompt_tokens = 0;
   int completion_tokens = 0;
+  int reasoning_tokens = 0;
+  int status = 200;
 };
 
+ServerLimits limits_from_cfg(const ServerConfig& cfg) {
+  ServerLimits l;
+  l.max_images = cfg.max_images;
+  l.max_image_bytes = cfg.max_image_bytes;
+  l.max_image_total_bytes = cfg.max_image_total_bytes;
+  l.max_decode_pixels = cfg.max_decode_pixels;
+  l.image_min_pixels = cfg.image_min_pixels;
+  l.image_max_pixels = cfg.image_max_pixels;
+  return l;
+}
+
 // Runs one chat completion through the engine. Returns false when the request
-// itself is bad (err_out carries the 400 message); engine failures propagate.
+// itself is bad (err_out carries the message; status_out gets the HTTP status).
 bool run_chat(const ServerConfig& cfg, LLMEngine* engine, const Tokenizer& tok,
-              const Json& body_json, ChatResult* res, std::string* err_out) {
+              const Json& body_json, ChatResult* res, std::string* err_out, int* status_out) {
   if (engine == nullptr) {
     if (err_out) *err_out = "engine is not available";
+    if (status_out) *status_out = 500;
     return false;
   }
 
@@ -105,19 +119,64 @@ bool run_chat(const ServerConfig& cfg, LLMEngine* engine, const Tokenizer& tok,
     req = ChatCompletionRequest::from_json(body_json);
   } catch (const std::exception& e) {
     if (err_out) *err_out = e.what();
+    if (status_out) *status_out = 400;
     return false;
   }
-  if (req.messages.empty()) {
+
+  const ServerLimits limits = limits_from_cfg(cfg);
+  ParsedRequest parsed;
+  try {
+    parsed = parse_request(body_json, limits);
+  } catch (const std::exception& e) {
+    if (err_out) *err_out = e.what();
+    if (status_out) *status_out = 400;
+    return false;
+  }
+  if (!parsed.error.empty()) {
+    if (err_out) *err_out = parsed.error;
+    if (status_out) *status_out = parsed.images.empty() ? 400 : 503;
+    return false;
+  }
+  if (parsed.messages.empty()) {
     if (err_out) *err_out = "`messages` must be a non-empty array";
+    if (status_out) *status_out = 400;
     return false;
   }
 
   const bool think = req.enable_thinking || cfg.enable_thinking;
-  const std::string prompt = tok.apply_chat_template(req.messages, true, think, req.tools);
+  std::string prompt = tok.apply_chat_template(parsed.messages, true, think, req.tools);
+  if (!req.opener.empty()) prompt = req.opener + prompt;
+
   std::vector<int> ids = tok.encode(prompt, true);
   if (ids.empty()) {
     if (err_out) *err_out = "empty prompt after tokenization";
+    if (status_out) *status_out = 400;
     return false;
+  }
+
+  std::shared_ptr<const MMInput> mm;
+  if (!parsed.images.empty()) {
+    Model* m = engine->model();
+    Qwen35* q = dynamic_cast<Qwen35*>(m);
+    if (!cfg.vision) {
+      if (err_out) *err_out = "this server was started with --no-vision: image inputs are disabled";
+      if (status_out) *status_out = 503;
+      return false;
+    }
+    if (!q || !q->has_vision()) {
+      if (err_out) *err_out = "this server cannot serve images (no vision tower was loaded; see --no-vision)";
+      if (status_out) *status_out = 503;
+      return false;
+    }
+    try {
+      PreparedMM prepared = prepare_request_mm(parsed.images, *q, tok, ids, limits, cfg.vision_int8);
+      mm = prepared.mm;
+      ids = std::move(prepared.prompt_ids);
+    } catch (const std::exception& e) {
+      if (err_out) *err_out = e.what();
+      if (status_out) *status_out = 400;
+      return false;
+    }
   }
 
   SamplingParams sp;
@@ -129,21 +188,17 @@ bool run_chat(const ServerConfig& cfg, LLMEngine* engine, const Tokenizer& tok,
   sp.top_k = req.top_k;
   sp.presence_penalty = req.presence_penalty;
 
-  Sequence* seq = engine->add_request(ids, sp);
-  // The engine is single-threaded: step() calls are serialised here.
-  while (!seq->finished()) {
-    std::vector<EngineEvent> events = engine->step();
-    (void)events;
-  }
+  Sequence* seq = engine->add_request(ids, sp, mm);
+  std::vector<int> gen;
+  engine->stream(seq, [&gen](int token) { gen.push_back(token); });
 
-  std::vector<int> gen(seq->token_ids.begin() + seq->num_prompt_tokens,
-                       seq->token_ids.end());
   const std::string text = tok.decode(gen, true);
   ParsedOutput out = parse_model_output(text, req.tools);
 
   // Engine stop reasons: "length" | "eos" | "timeout". OpenAI finish_reason:
   // length -> "length"; eos/timeout -> "stop".
   std::string finish = (seq->stop_reason == "length") ? "length" : "stop";
+  if (!out.tool_calls.empty()) finish = "tool_calls";
 
   res->req = std::move(req);
   res->prompt_ids = std::move(ids);
@@ -152,12 +207,12 @@ bool run_chat(const ServerConfig& cfg, LLMEngine* engine, const Tokenizer& tok,
   res->finish_reason = std::move(finish);
   res->prompt_tokens = static_cast<int>(res->prompt_ids.size());
   res->completion_tokens = seq->num_generated();
+  res->reasoning_tokens = static_cast<int>(tok.encode(out.reasoning_content, true).size());
+  res->status = 200;
   return true;
 }
 
-// ---------------------------------------------------------------------------
 // Platform socket wrappers
-// ---------------------------------------------------------------------------
 
 #ifdef _WIN32
 using socket_t = SOCKET;
@@ -201,12 +256,78 @@ void write_json(socket_t fd, int status, const std::string& body) {
   send_all(fd, body);
 }
 
-void emit_sse_chunk(socket_t fd, const std::string& id, const ServerConfig& cfg,
-                    const Json& delta, const std::string* finish, const Json* usage) {
-  Json chunk = make_chat_completion_chunk(id, served_name(cfg), delta, finish);
-  if (usage != nullptr) chunk["usage"] = *usage;
-  const std::string frame = "data: " + chunk.dump() + "\n\n";
-  send_all(fd, frame);
+Json tool_call_delta(const ToolCall& c, int index) {
+  Json fn = Json::object();
+  fn["name"] = c.name;
+  fn["arguments"] = c.arguments;
+  Json tc = Json::object();
+  tc["index"] = index;
+  tc["id"] = c.id;
+  tc["type"] = "function";
+  tc["function"] = fn;
+  return tc;
+}
+
+std::string build_sse_payload(const ServerConfig& cfg, const ChatResult& res) {
+  std::ostringstream out;
+  const std::string id = random_id("chatcmpl", 12);
+
+  auto emit = [&](const Json& delta, const std::string* finish, const Json* usage) {
+    Json chunk = make_chat_completion_chunk(id, served_name(cfg), delta, finish);
+    if (usage != nullptr) chunk["usage"] = *usage;
+    out << "data: " << chunk.dump() << "\n\n";
+  };
+
+  // Opening chunk: role only, empty content.
+  Json role_delta = Json::object();
+  role_delta["role"] = "assistant";
+  role_delta["content"] = "";
+  emit(role_delta, nullptr, nullptr);
+
+  // Reasoning segment, then answer segment.
+  if (!res.out.reasoning_content.empty()) {
+    Json d = Json::object();
+    d["reasoning_content"] = res.out.reasoning_content;
+    emit(d, nullptr, nullptr);
+  }
+  if (!res.out.content.empty()) {
+    Json d = Json::object();
+    d["content"] = res.out.content;
+    emit(d, nullptr, nullptr);
+  }
+
+  // 工具调用作为 delta 片段下发（累积后与非流式同一份调用）。
+  if (!res.out.tool_calls.empty()) {
+    Json d = Json::object();
+    Json arr = Json::array();
+    for (size_t i = 0; i < res.out.tool_calls.size(); ++i) {
+      arr.push_back(tool_call_delta(res.out.tool_calls[i], static_cast<int>(i)));
+    }
+    d["tool_calls"] = arr;
+    emit(d, nullptr, nullptr);
+  }
+
+  Json usage = make_usage(res.prompt_tokens, res.completion_tokens,
+                          res.prompt_tokens + res.completion_tokens, res.reasoning_tokens);
+
+  // 收尾块：finish_reason。include_usage 时用量单独挂一个无 choice 块。
+  Json empty_delta = Json::object();
+  if (res.req.include_usage) {
+    emit(empty_delta, &res.finish_reason, nullptr);
+    Json usage_chunk = Json::object();
+    usage_chunk["id"] = id;
+    usage_chunk["object"] = "chat.completion.chunk";
+    usage_chunk["created"] = static_cast<int64_t>(std::time(nullptr));
+    usage_chunk["model"] = served_name(cfg);
+    usage_chunk["choices"] = Json::array();
+    usage_chunk["usage"] = usage;
+    out << "data: " << usage_chunk.dump() << "\n\n";
+  } else {
+    emit(empty_delta, &res.finish_reason, &usage);
+  }
+
+  out << "data: [DONE]\n\n";
+  return out.str();
 }
 
 void write_sse(socket_t fd, const ServerConfig& cfg, const ChatResult& res) {
@@ -217,34 +338,7 @@ void write_sse(socket_t fd, const ServerConfig& cfg, const ChatResult& res) {
   hdr << "Connection: close\r\n";
   hdr << "Access-Control-Allow-Origin: *\r\n\r\n";
   send_all(fd, hdr.str());
-
-  const std::string id = random_id("chatcmpl", 12);
-
-  // Opening chunk: role only, empty content.
-  Json role_delta = Json::object();
-  role_delta["role"] = "assistant";
-  role_delta["content"] = "";
-  emit_sse_chunk(fd, id, cfg, role_delta, nullptr, nullptr);
-
-  // Reasoning segment, then answer segment.
-  if (!res.out.reasoning_content.empty()) {
-    Json d = Json::object();
-    d["reasoning_content"] = res.out.reasoning_content;
-    emit_sse_chunk(fd, id, cfg, d, nullptr, nullptr);
-  }
-  if (!res.out.content.empty()) {
-    Json d = Json::object();
-    d["content"] = res.out.content;
-    emit_sse_chunk(fd, id, cfg, d, nullptr, nullptr);
-  }
-
-  // Final chunk: empty delta carrying finish_reason, plus usage.
-  Json usage = make_usage(res.prompt_tokens, res.completion_tokens,
-                          res.prompt_tokens + res.completion_tokens);
-  Json empty_delta = Json::object();
-  emit_sse_chunk(fd, id, cfg, empty_delta, &res.finish_reason, &usage);
-
-  send_all(fd, "data: [DONE]\n\n");
+  send_all(fd, build_sse_payload(cfg, res));
 }
 
 // Reads one HTTP/1.1 request off the connection and writes the response.
@@ -339,8 +433,9 @@ void handle_connection(socket_t fd, LLMEngine& engine, const ServerConfig& cfg) 
     }
     ChatResult res;
     std::string err;
-    if (!run_chat(cfg, &engine, *tok, body_json, &res, &err)) {
-      write_json(fd, 400, make_error_response(err.empty() ? "invalid request" : err).dump());
+    int status = 400;
+    if (!run_chat(cfg, &engine, *tok, body_json, &res, &err, &status)) {
+      write_json(fd, status, make_error_response(err.empty() ? "invalid request" : err).dump());
       return;
     }
     if (body_json.get_bool("stream", false)) {
@@ -348,7 +443,8 @@ void handle_connection(socket_t fd, LLMEngine& engine, const ServerConfig& cfg) 
     } else {
       const std::string id = random_id("chatcmpl", 12);
       Json resp = make_chat_completion(id, served_name(cfg), res.out, res.finish_reason,
-                                       res.prompt_tokens, res.completion_tokens);
+                                       res.prompt_tokens, res.completion_tokens,
+                                       res.reasoning_tokens);
       write_json(fd, 200, resp.dump());
     }
     return;
@@ -372,9 +468,7 @@ void coffin_sig_handler(int) {
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
 // Public interface
-// ---------------------------------------------------------------------------
 
 EngineConfig ServerConfig::to_engine_config() const {
   EngineConfig ec;
@@ -465,13 +559,18 @@ std::string http_route_for_test(const std::string& method, const std::string& pa
       if (!bad) {
         ChatResult res;
         std::string err;
-        if (!run_chat(cfg, engine, *tok, body_json, &res, &err)) {
-          status = 400;
+        int status_chat = 400;
+        if (!run_chat(cfg, engine, *tok, body_json, &res, &err, &status_chat)) {
+          status = status_chat;
           resp = make_error_response(err.empty() ? "invalid request" : err).dump();
+        } else if (body_json.get_bool("stream", false)) {
+          resp = build_sse_payload(cfg, res);
+          status = 200;
         } else {
           const std::string id = random_id("chatcmpl", 12);
           resp = make_chat_completion(id, served_name(cfg), res.out, res.finish_reason,
-                                      res.prompt_tokens, res.completion_tokens).dump();
+                                      res.prompt_tokens, res.completion_tokens,
+                                      res.reasoning_tokens).dump();
           status = 200;
         }
       }
@@ -508,7 +607,8 @@ int run_server(const ServerConfig& cfg) {
 
   std::unique_ptr<Model> model;
   try {
-    model = create_model(cfg.model_dir, cfg.max_seq, cfg.quant, 1, cfg.architecture, pc);
+    model = create_model(cfg.model_dir, cfg.max_seq, cfg.quant,
+                         std::max(1, cfg.max_num_seqs), cfg.architecture, pc);
   } catch (const std::exception& e) {
     std::cerr << "[server] failed to load model: " << e.what() << "\n";
     return 1;

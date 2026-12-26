@@ -17,8 +17,8 @@
 #include "coffin/kv_cache.hpp"
 #include "coffin/mm.hpp"
 #include "coffin/model.hpp"
-#include "coffin/qwen35.hpp"
-#include "coffin/qwen35_vision.hpp"
+#include "coffin/models/qwen35/qwen35.hpp"
+#include "coffin/models/qwen35/qwen35_vision.hpp"
 #include "coffin/radix_cache.hpp"
 #include "coffin/weights.hpp"
 
@@ -46,7 +46,7 @@ std::string golden_path(const std::string& name) {
 #endif
 }
 
-constexpr int kImageTokenId = 1;
+constexpr int kLocalImageId = 1;
 constexpr int kTextHidden = 32;
 
 // 视觉塔输出（16 宽）确定性桥接到文本模型隐藏维度（32 宽）：前半 + 后半各复制一次。
@@ -82,8 +82,8 @@ std::vector<float> vision_embeddings_for_test() {
 }
 
 // 带 4 个占位符的提示词：[text, text, IMG, IMG, IMG, IMG, text]。
-std::vector<int> mm_prompt() { return {10, 20, kImageTokenId, kImageTokenId,
-                                        kImageTokenId, kImageTokenId, 30}; }
+std::vector<int> mm_prompt() { return {10, 20, kLocalImageId, kLocalImageId,
+                                        kLocalImageId, kLocalImageId, 30}; }
 
 EngineConfig mm_engine_cfg(int prefill_quantum) {
   EngineConfig cfg;
@@ -107,13 +107,25 @@ SamplingParams greedy(int max_tokens) {
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
 // 叶子辅助函数
-// ---------------------------------------------------------------------------
+
+TEST(mm_expand_image_tokens) {
+  std::vector<int> tokens = {10, kLocalImageId, 20};
+  std::vector<int> grid = {1, 4, 4};  // 16 patch / 4 merge = 4 个图像 token
+  std::vector<int> out = expand_image_tokens(tokens, grid, kLocalImageId, 2);
+  CHECK_EQ(out.size(), size_t(6));
+  CHECK_EQ(out[0], 10);
+  CHECK_EQ(out[5], 20);
+  int pads = 0;
+  for (size_t i = 1; i + 1 < out.size(); ++i) {
+    if (out[i] == kLocalImageId) ++pads;
+  }
+  CHECK_EQ(pads, 4);
+}
 
 TEST(mm_find_image_spans) {
-  std::vector<int> tok = {5, kImageTokenId, kImageTokenId, 7, kImageTokenId, 9};
-  std::vector<ImageSpan> spans = find_image_spans(tok, kImageTokenId);
+  std::vector<int> tok = {5, kLocalImageId, kLocalImageId, 7, kLocalImageId, 9};
+  std::vector<ImageSpan> spans = find_image_spans(tok, kLocalImageId);
   CHECK_EQ(spans.size(), size_t(2));
   CHECK_EQ(spans[0].first, 1);
   CHECK_EQ(spans[0].second, 3);
@@ -219,16 +231,14 @@ TEST(mm_validate_rejects_bad_geometry) {
   CHECK_THROWS(mm2.validate());
 }
 
-// ---------------------------------------------------------------------------
 // 引擎端到端
-// ---------------------------------------------------------------------------
 
 TEST(engine_mm_generate_nonempty) {
   std::vector<float> emb32 = vision_embeddings_for_test();
   std::vector<int> prompt = mm_prompt();
 
   auto mm = std::make_shared<MMInput>(
-      make_mm(prompt, emb32, std::vector<int>{1, 4, 4}, kImageTokenId, 2, "tiny-fixture"));
+      make_mm(prompt, emb32, std::vector<int>{1, 4, 4}, kLocalImageId, 2, "tiny-fixture"));
 
   EngineConfig cfg = mm_engine_cfg(64);
   LLMEngine engine(cfg, create_model(fixture_dir("tiny_qwen35"), 128, false, 1));
@@ -245,7 +255,7 @@ TEST(engine_mm_logits_differ_from_text) {
   std::vector<float> emb32 = vision_embeddings_for_test();
   std::vector<int> prompt = mm_prompt();
   auto mm = std::make_shared<MMInput>(
-      make_mm(prompt, emb32, std::vector<int>{1, 4, 4}, kImageTokenId, 2, "tiny-fixture"));
+      make_mm(prompt, emb32, std::vector<int>{1, 4, 4}, kLocalImageId, 2, "tiny-fixture"));
 
   auto model = create_model(fixture_dir("tiny_qwen35"), 128, false, 1);
   model->enable_paging(16, 8, 1);
@@ -274,7 +284,7 @@ TEST(engine_mm_chunked_matches_atomic) {
   std::vector<int> prompt = mm_prompt();
 
   auto mm = std::make_shared<MMInput>(
-      make_mm(prompt, emb32, std::vector<int>{1, 4, 4}, kImageTokenId, 2, "tiny-fixture"));
+      make_mm(prompt, emb32, std::vector<int>{1, 4, 4}, kLocalImageId, 2, "tiny-fixture"));
 
   // 分块：量子很小，prefill 跨多步。
   LLMEngine engine_chunk(mm_engine_cfg(2),
@@ -296,7 +306,7 @@ TEST(engine_mm_repeat_request_consistent) {
   std::vector<float> emb32 = vision_embeddings_for_test();
   std::vector<int> prompt = mm_prompt();
   auto mm = std::make_shared<MMInput>(
-      make_mm(prompt, emb32, std::vector<int>{1, 4, 4}, kImageTokenId, 2, "tiny-fixture"));
+      make_mm(prompt, emb32, std::vector<int>{1, 4, 4}, kLocalImageId, 2, "tiny-fixture"));
 
   LLMEngine engine(mm_engine_cfg(64),
                     create_model(fixture_dir("tiny_qwen35"), 128, false, 1));
@@ -340,7 +350,7 @@ TEST(engine_mm_preempt_retains_payload) {
   std::vector<float> emb32 = vision_embeddings_for_test();
   std::vector<int> prompt = mm_prompt();
   auto mm = std::make_shared<MMInput>(
-      make_mm(prompt, emb32, std::vector<int>{1, 4, 4}, kImageTokenId, 2, "tiny-fixture"));
+      make_mm(prompt, emb32, std::vector<int>{1, 4, 4}, kLocalImageId, 2, "tiny-fixture"));
 
   EngineConfig cfg = mm_engine_cfg(2);
   cfg.block_size = 4;

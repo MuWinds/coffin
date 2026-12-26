@@ -20,9 +20,7 @@ namespace coffin {
 
 namespace {
 
-// ---------------------------------------------------------------------------
 // 最小 SHA-256（FIPS 180-4），仅用于图像内容 digest 与媒体 id。
-// ---------------------------------------------------------------------------
 
 const uint32_t kSha256K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
@@ -118,9 +116,7 @@ struct Sha256 {
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
 // MMInput 几何
-// ---------------------------------------------------------------------------
 
 int MMInput::num_image_tokens() const {
   int n = 0;
@@ -161,9 +157,7 @@ void MMInput::validate() const {
   }
 }
 
-// ---------------------------------------------------------------------------
 // 占位区间 / mRoPE 位置
-// ---------------------------------------------------------------------------
 
 std::vector<ImageSpan> find_image_spans(const std::vector<int>& input_ids,
                                         int image_token_id) {
@@ -258,9 +252,7 @@ std::pair<std::vector<int>, int> mrope_positions(
   return {positions, rope_delta};
 }
 
-// ---------------------------------------------------------------------------
 // Digest / 媒体 id
-// ---------------------------------------------------------------------------
 
 std::string image_digest(const std::vector<std::vector<unsigned char>>& chunks) {
   if (chunks.empty()) return "";
@@ -299,9 +291,7 @@ std::vector<int64_t> media_ids(const MMInput& mm) {
   return ids;
 }
 
-// ---------------------------------------------------------------------------
 // 组装 / 切片
-// ---------------------------------------------------------------------------
 
 MMInput make_mm(const std::vector<int>& tokens, const std::vector<float>& embeds,
                 const std::vector<int>& grid_thw, int image_token_id,
@@ -341,9 +331,7 @@ std::vector<float> slice_embeds(const MMInput& mm, int start, int end) {
   return out;
 }
 
-// ---------------------------------------------------------------------------
 // mRoPE cos/sin 合成
-// ---------------------------------------------------------------------------
 
 void mrope_cos_sin(int64_t t, int64_t h, int64_t w, const float* inv_freq, int half,
                    const std::vector<int64_t>& sections, float* cos_out,
@@ -370,9 +358,7 @@ void mrope_cos_sin(int64_t t, int64_t h, int64_t w, const float* inv_freq, int h
   }
 }
 
-// ---------------------------------------------------------------------------
 // 最小图像前端
-// ---------------------------------------------------------------------------
 
 namespace {
 // Qwen 视觉标准归一化常量（与 Python processor 一致）。
@@ -389,6 +375,35 @@ std::vector<int> grid_from_image(int width, int height, int patch_size,
     throw std::runtime_error("grid_from_image: 图像尺寸不是 patch_size 的整数倍");
   }
   return {1, height / patch_size, width / patch_size};
+}
+
+std::vector<int> expand_image_tokens(const std::vector<int>& tokens,
+                                     const std::vector<int>& grid_thw,
+                                     int image_token_id, int spatial_merge) {
+  std::vector<ImageSpan> spans = find_image_spans(tokens, image_token_id);
+  if (spans.empty()) return tokens;
+  if (static_cast<int>(grid_thw.size()) != 3 * static_cast<int>(spans.size())) {
+    throw std::runtime_error("expand_image_tokens: grid_thw 与图像占位段数量不一致");
+  }
+  const int merge_unit = spatial_merge * spatial_merge;
+  std::vector<int> out;
+  out.reserve(tokens.size());
+  size_t gi = 0;
+  for (size_t i = 0; i < tokens.size();) {
+    if (gi < spans.size() && static_cast<int>(i) == spans[gi].first) {
+      const int t = grid_thw[gi * 3 + 0];
+      const int h = grid_thw[gi * 3 + 1];
+      const int w = grid_thw[gi * 3 + 2];
+      const int n = (t * h * w) / merge_unit;
+      for (int k = 0; k < n; ++k) out.push_back(image_token_id);
+      i = spans[gi].second;
+      ++gi;
+    } else {
+      out.push_back(tokens[i]);
+      ++i;
+    }
+  }
+  return out;
 }
 
 std::vector<float> pixel_values_from_rgb(const unsigned char* rgb, int width, int height,

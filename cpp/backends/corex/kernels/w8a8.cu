@@ -258,11 +258,9 @@ extern "C" int coffin_w8a8_gu_silu_quant_i8(const void* c_i32, const void* xs_f3
   return cx::finish(e);
 }
 
-// ---------------------------------------------------------------------------
 // INT8 布局转置与 ldc-strided epilogue（BI-V100 libcublas NT/NN + ldc=N+32 快路径）：
 //   * atgp3 实测: gate_up 32.1T -> 53.6T (1.67x!), qkvzb_a 31.8T -> 52.2T (1.64x!),
 //     down 44.6T -> 60.1T (1.35x!), lin_out 38.5T -> 55.0T (1.43x!), qkv 31.9T -> 50.9T!
-// ---------------------------------------------------------------------------
 namespace {
 
 __global__ void transpose_i8_tile_kernel(const int8_t* __restrict__ src,
@@ -487,10 +485,8 @@ extern "C" int coffin_w8a8_gu_silu_quant_i8_ldc(const void* c_i32, const void* x
   return cx::finish(e);
 }
 
-// ---------------------------------------------------------------------------
 // ATG 4-bit dyadic group-128 权重打包器：将 int8 [N,K] + 逐行 fp32 scale 压缩为
 // uint32 [N, K/8] (q ∈ [-7,7] + 8 偏移编码) + __half [N, K/128] 组缩放（已折入行 scale）。
-// ---------------------------------------------------------------------------
 namespace {
 
 __global__ void pack_i8_to_i4_g128_kernel(const int8_t* __restrict__ w_i8,

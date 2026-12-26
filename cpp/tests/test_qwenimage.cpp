@@ -5,9 +5,9 @@
 #include "test_util.hpp"
 
 #include "coffin/json.hpp"
-#include "coffin/qwenimage.hpp"
+#include "coffin/models/qwenimage/qwenimage.hpp"
 
-#include "../src/qwenimage_internal.hpp"
+#include "../src/models/qwenimage/qwenimage_internal.hpp"
 
 #include <cmath>
 #include <filesystem>
@@ -279,17 +279,17 @@ TEST(qwenimage_i2i_smoke) {
   opt.steps = 2;
   opt.seed = 7;
 
-  // Build a synthetic 32x32 condition image, persist it, then read it back.
+  // Build a synthetic 8x8 condition image, persist it, then read it back.
   ImageData cond;
-  cond.width = 32;
-  cond.height = 32;
+  cond.width = 8;
+  cond.height = 8;
   cond.channels = 3;
-  cond.pixels.resize(32 * 32 * 3);
-  for (int i = 0; i < 32; ++i)
-    for (int j = 0; j < 32; ++j) {
-      cond.pixels[(i * 32 + j) * 3 + 0] = static_cast<uint8_t>((i * 7) & 0xff);
-      cond.pixels[(i * 32 + j) * 3 + 1] = static_cast<uint8_t>((j * 13) & 0xff);
-      cond.pixels[(i * 32 + j) * 3 + 2] = static_cast<uint8_t>(((i + j) * 3) & 0xff);
+  cond.pixels.resize(8 * 8 * 3);
+  for (int i = 0; i < 8; ++i)
+    for (int j = 0; j < 8; ++j) {
+      cond.pixels[(i * 8 + j) * 3 + 0] = static_cast<uint8_t>((i * 7) & 0xff);
+      cond.pixels[(i * 8 + j) * 3 + 1] = static_cast<uint8_t>((j * 13) & 0xff);
+      cond.pixels[(i * 8 + j) * 3 + 2] = static_cast<uint8_t>(((i + j) * 3) & 0xff);
     }
   namespace fs = std::filesystem;
   fs::path tmp = test::test_tmp_root() / "qwenimage_i2i_cond.png";
@@ -312,12 +312,69 @@ TEST(qwenimage_i2i_smoke) {
   fs::remove(out, ec);
 }
 
-TEST(qwenimage_unimplemented_gap_throws) {
-  Pipeline pipe(fixture_dir("qwenimage_tiny"));
-  // The vision-tower image path is still a P1 gap: feeding image features to
-  // the plain text tower must raise a clear exception rather than misbehave.
-  std::vector<int32_t> ids = {1, 3, 5};
-  CHECK_THROWS(pipe.text().encode(ids, {"condition-image"}));
+TEST(qwenimage_vision_matches_golden) {
+  Json g = load_golden();
+  Json v = g["vision"];
+  const std::string dir = fixture_dir("qwenimage_tiny") + "/text_encoder";
+  Json root = Json::parse_file(dir + "/config.json");
+  VisionConfig vc = VisionConfig::from_json(root["vision_config"]);
+  WeightStore ws = load_qwen_weights(dir);
+  VisionTower tower(vc, ws);
+
+  std::vector<float> patches = float_array(v["patches"]);
+  VisionOutput out = tower.forward(1, 2, 2, patches);
+  CHECK_VEC_NEAR(out.merged.data, float_array(v["merged"]), 1e-3f);
+  CHECK_EQ(out.deepstack.size(), size_t(1));
+  CHECK_VEC_NEAR(out.deepstack[0].data, float_array(v["deepstack"][0]), 1e-3f);
+}
+
+TEST(qwenimage_text_image_matches_golden) {
+  Json g = load_golden();
+  Json t = g["text_image"];
+  TextEncoder text(fixture_dir("qwenimage_tiny") + "/text_encoder");
+
+  VisionInput vi;
+  vi.t = 1;
+  vi.gh = 2;
+  vi.gw = 2;
+  vi.patches = make_tensor(float_array(t["patches"]), {4, 12});
+  TensorF out = text.encode(int_array(t["ids"]), {vi});
+  CHECK_VEC_NEAR(out.data, float_array(t["out"]), 1e-3f);
+}
+
+TEST(qwenimage_prompt_image_expands) {
+  Prompter pr(fixture_dir("qwenimage_tiny"));
+
+  ImageData img;
+  img.width = 8;
+  img.height = 8;
+  img.channels = 3;
+  img.pixels.resize(8 * 8 * 3);
+  for (int i = 0; i < 8; ++i)
+    for (int j = 0; j < 8; ++j) {
+      img.pixels[(i * 8 + j) * 3 + 0] = static_cast<uint8_t>((i * 7) & 0xff);
+      img.pixels[(i * 8 + j) * 3 + 1] = static_cast<uint8_t>((j * 13) & 0xff);
+      img.pixels[(i * 8 + j) * 3 + 2] = static_cast<uint8_t>(((i + j) * 3) & 0xff);
+    }
+
+  EncodedImage enc = pr.encode_image("describe", {img});
+  CHECK_EQ(enc.grids.size(), size_t(1));
+  const auto [t, gh, gw] = enc.grids[0];
+  CHECK_EQ(gh, 4);
+  CHECK_EQ(gw, 4);
+  CHECK_EQ(enc.patches.shape[0], int64_t(gh * gw));
+  CHECK_EQ(enc.patches.shape[1], int64_t(pr.patch_dim()));
+
+  int img_tokens = 0;
+  for (int32_t id : enc.ids)
+    if (id == pr.image_token_id()) ++img_tokens;
+  CHECK_EQ(img_tokens, gh * gw / (pr.merge_size() * pr.merge_size()));
+}
+
+TEST(qwenimage_encode_text_stays_text_only) {
+  Prompter pr(fixture_dir("qwenimage_tiny"));
+  std::vector<int32_t> ids = pr.encode_text("a cat sitting");
+  for (int32_t id : ids) CHECK(id != kImageTokenId);
 }
 
 }  // namespace

@@ -24,9 +24,17 @@
 
 namespace coffin {
 
-// ---------------------------------------------------------------------------
+// 采样惩罚回看窗口：最近 1024 个 token（对齐 Python Sequence.penalty_ids）。
+std::vector<int> penalty_window_ids(const Sequence& s) {
+  std::vector<int> out;
+  const int total = s.num_tokens();
+  const int win = std::min(1024, total);
+  out.reserve(win);
+  for (int i = total - win; i < total; ++i) out.push_back(s.token_ids[i]);
+  return out;
+}
+
 // EngineConfig
-// ---------------------------------------------------------------------------
 
 void EngineConfig::finalize() {
   if (block_size <= 0) throw std::runtime_error("EngineConfig: block_size must be > 0");
@@ -37,6 +45,7 @@ void EngineConfig::finalize() {
   }
   if (max_seq <= 0) throw std::runtime_error("EngineConfig: max_seq must be > 0");
   if (spec_k < 0) throw std::runtime_error("EngineConfig: spec_k must be >= 0");
+  if (spec_min_ctx < 0) throw std::runtime_error("EngineConfig: spec_min_ctx must be >= 0");
   if (max_num_seqs < 1) max_num_seqs = 1;
 
   // A quantum is never smaller than one block (mirrors Scheduler).
@@ -47,9 +56,7 @@ void EngineConfig::finalize() {
   }
 }
 
-// ---------------------------------------------------------------------------
 // LLMEngine::Impl
-// ---------------------------------------------------------------------------
 
 struct LLMEngine::Impl {
   EngineConfig cfg;
@@ -76,19 +83,32 @@ struct LLMEngine::Impl {
   int n_preempted = 0;
   int last_matched = 0;
   int stalled_steps = 0;
+  // 单调步计数器，供抢占评分与准入冷却读最近调度/抢占时间。
+  int step_idx = 0;
 
   std::unordered_set<Sequence*> preempted_step;
   // Per-sequence linear-state snapshots at block boundaries, keyed by seq id.
   std::map<int, std::map<int, std::shared_ptr<const LinearStateSnapshot>>> states_by_seq;
 
+  // 行号 -> 占用该解码行的序列 id；行在序列存活期间稳定，结束/抢占后归还。
+  std::map<int, int> row_owner;
+  // 每条序列自己的 RNG；按 params.seed 播种，seed=0 时从引擎级随机源取种子。
+  std::map<int, std::mt19937_64> seq_rng;
+
   std::mt19937_64 rng{std::random_device{}()};
 
   static constexpr int kNoProgressLimit = 200;
+  // 被抢占的序列本步不再准入，避免刚让出块又占回去造成淘汰乒乓（对齐 PREEMPT_COOLDOWN）。
+  static constexpr int kPreemptCooldown = 1;
 
-  // ---- internal helpers (methods on Impl, so the public header stays frozen) ----
+  // internal helpers (methods on Impl, so the public header stays frozen)
   void finish_seq(Sequence& s, const std::string& reason);
   void release_seq(Sequence& s);
   bool has_radix() const { return bm && bm->has_radix(); }
+
+  int claim_row(Sequence& s);
+  void release_row(Sequence& s);
+  std::mt19937_64& rng_for(const Sequence& s);
 
   void begin_prefill(Sequence& s);
   void insert_prefix(Sequence& s);
@@ -103,9 +123,7 @@ struct LLMEngine::Impl {
   void run_prefill(Sequence& s, int budget, std::vector<EngineEvent>& events);
 };
 
-// ---------------------------------------------------------------------------
 // Impl helper definitions
-// ---------------------------------------------------------------------------
 
 void LLMEngine::Impl::finish_seq(Sequence& s, const std::string& reason) {
   s.status = SequenceStatus::FINISHED;
@@ -113,9 +131,40 @@ void LLMEngine::Impl::finish_seq(Sequence& s, const std::string& reason) {
   s.has_stop_reason = true;
 }
 
+void LLMEngine::Impl::release_row(Sequence& s) {
+  if (s.row < 0) return;
+  row_owner.erase(s.row);
+  if (model) model->reset_row(s.row);
+  s.row = -1;
+}
+
 void LLMEngine::Impl::release_seq(Sequence& s) {
   if (bm) bm->release(s.block_table);
-  model->reset_row(0);
+  release_row(s);
+  seq_rng.erase(s.id);
+}
+
+int LLMEngine::Impl::claim_row(Sequence& s) {
+  if (s.row >= 0) return s.row;
+  const int rows = std::max(1, cfg.max_num_seqs);
+  for (int r = 0; r < rows; ++r) {
+    if (!row_owner.count(r)) {
+      row_owner[r] = s.id;
+      s.row = r;
+      return r;
+    }
+  }
+  throw std::runtime_error("no free decode row: all " + std::to_string(rows) +
+                           " rows are occupied (raise max_num_seqs)");
+}
+
+std::mt19937_64& LLMEngine::Impl::rng_for(const Sequence& s) {
+  auto it = seq_rng.find(s.id);
+  if (it == seq_rng.end()) {
+    const uint64_t seed = s.params.seed != 0 ? s.params.seed : rng();
+    it = seq_rng.emplace(s.id, std::mt19937_64(seed)).first;
+  }
+  return it->second;
 }
 
 namespace {
@@ -133,7 +182,8 @@ std::vector<std::int64_t> media_key_for(const Sequence& s, int len) {
 }  // namespace
 
 void LLMEngine::Impl::begin_prefill(Sequence& s) {
-  model->reset_row(0);
+  claim_row(s);
+  model->reset_row(s.row);
   // Release any blocks held from a previous (preempted) admission before the
   // prefix match adopts shared blocks.
   if (!s.block_table.empty()) bm->release(s.block_table);
@@ -157,7 +207,7 @@ void LLMEngine::Impl::begin_prefill(Sequence& s) {
     if (adopt) {
       s.block_table = m.blocks;
       s.matched = m.matched_len;
-      if (m.states) model->restore_linear_state(0, *m.states);
+      if (m.states) model->restore_linear_state(s.row, *m.states);
     } else {
       s.block_table.clear();
       s.matched = 0;
@@ -200,7 +250,7 @@ void LLMEngine::Impl::preempt(Sequence& v) {
   // Cache whatever prefix has already been computed before releasing blocks.
   insert_prefix(v);
   bm->release(v.block_table);
-  model->reset_row(0);
+  release_row(v);
 
   v.status = SequenceStatus::WAITING;
   v.prefill_cursor = 0;
@@ -209,6 +259,8 @@ void LLMEngine::Impl::preempt(Sequence& v) {
   v.matched = 0;
   states_by_seq.erase(v.id);
 
+  v.preempt_count++;
+  v.preempted_step = step_idx;
   preempted_step.insert(&v);
   n_preempted++;
 }
@@ -224,17 +276,28 @@ bool LLMEngine::Impl::ensure_capacity(Sequence& s, int num_tokens) {
   for (int round = 0; round <= static_cast<int>(seqs.size()); ++round) {
     if (b.num_free() >= need) break;
     Sequence* victim = nullptr;
-    int best_blocks = -1;
+    bool victim_prefilling = false;
+    int victim_score = 0;
+    int victim_id = 0;
     for (auto& v : seqs) {
       if (v.finished()) continue;
       if (&v == &s) continue;
       if (preempted_step.count(&v)) continue;
       if (v.block_table.empty()) continue;
+      // 抢占评分对齐 Python：预填充中的优先（还没产出 token，重来不必复现输出）；
+      // 其次块数多的、饿得久的、被淘汰次数少的。
       const bool prefilling = v.status == SequenceStatus::PREFILLING;
-      int score = static_cast<int>(v.block_table.size()) * 4 + (prefilling ? 1000 : 0);
-      if (score > best_blocks) {
-        best_blocks = score;
+      const int score = static_cast<int>(v.block_table.size()) * 4
+                        + (step_idx - v.last_scheduled_step) - v.preempt_count * 8;
+      const bool better = !victim || prefilling > victim_prefilling ||
+                          (prefilling == victim_prefilling && score > victim_score) ||
+                          (prefilling == victim_prefilling && score == victim_score &&
+                           v.id < victim_id);
+      if (better) {
         victim = &v;
+        victim_prefilling = prefilling;
+        victim_score = score;
+        victim_id = v.id;
       }
     }
     if (!victim) return false;
@@ -252,7 +315,7 @@ void LLMEngine::Impl::record_snapshot(Sequence& s, int done) {
   if (done % bs != 0) return;
   if (done > s.num_prompt_tokens) return;
 
-  auto snap = std::make_shared<LinearStateSnapshot>(model->snapshot_linear_state(0));
+  auto snap = std::make_shared<LinearStateSnapshot>(model->snapshot_linear_state(s.row));
   auto& states = states_by_seq[s.id];
   states[done] = snap;
 
@@ -269,8 +332,11 @@ int LLMEngine::Impl::sample(const std::vector<float>& logits, const Sequence& s)
   const SamplingParams& p = s.params;
   std::vector<float> x = logits;
 
+  // 出现惩罚只回看最近 1024 个 token（对齐 Sequence.penalty_ids）：循环几乎只由
+  // 最近几十 token 造成，整段历史每步重建集合在长上下文下是纯开销。
   if (p.presence_penalty > 0.0) {
-    std::set<int> history(s.token_ids.begin(), s.token_ids.end());
+    std::set<int> history;
+    for (int id : penalty_window_ids(s)) history.insert(id);
     for (int id : history) {
       if (id >= 0 && id < static_cast<int>(x.size())) {
         x[id] -= static_cast<float>(p.presence_penalty);
@@ -319,11 +385,12 @@ int LLMEngine::Impl::sample(const std::vector<float>& logits, const Sequence& s)
   for (auto& c : cand) c.first = static_cast<float>(c.first / sum);
 
   // Top-p nucleus (probabilities already in descending order).
+  const bool nucleus = p.top_p > 0.0 && p.top_p < 1.0;
   std::vector<int> keep;
   std::vector<float> keep_p;
   double cum = 0.0;
   for (const auto& c : cand) {
-    const bool inside = (p.top_p >= 1.0) || keep.empty() || (cum < p.top_p);
+    const bool inside = !nucleus || keep.empty() || (cum < p.top_p);
     if (inside) {
       keep.push_back(c.second);
       keep_p.push_back(c.first);
@@ -335,7 +402,7 @@ int LLMEngine::Impl::sample(const std::vector<float>& logits, const Sequence& s)
   double ksum = 0.0;
   for (float pr : keep_p) ksum += pr;
   std::uniform_real_distribution<double> u01(0.0, 1.0);
-  const double u = u01(rng);
+  const double u = u01(rng_for(s));
   double acc = 0.0;
   for (size_t i = 0; i < keep.size(); ++i) {
     acc += keep_p[i] / ksum;
@@ -366,13 +433,13 @@ void LLMEngine::Impl::commit_token(Sequence& s, int tok,
 
 void LLMEngine::Impl::run_decode(Sequence& s, std::vector<EngineEvent>& events) {
   if (!ensure_capacity(s, s.num_cached_tokens + 1)) return;
-  bm->assign(s.block_table, 0);
+  bm->assign(s.block_table, s.row);
 
   ForwardRequest req;
   req.tokens.push_back(s.token_ids[s.num_cached_tokens]);
   req.start_pos = s.num_cached_tokens;
-  req.row = 0;
-  req.slot_row = bm->pool().slot_row(0);
+  req.row = s.row;
+  req.slot_row = bm->pool().slot_row(s.row);
 req.mm = s.mm;
   req.rope_delta = s.mm ? s.mm->rope_delta : 0;
   // 走校验前向而不是裸 forward：投机被容量/上下文条件挡回普通解码时，顺带把
@@ -407,7 +474,7 @@ void LLMEngine::Impl::run_spec_decode(Sequence& s, std::vector<EngineEvent>& eve
   // 上下文 / 容量护栏：超界或抢不到块时退回普通单 token 解码，不静默算错。
   if (ctx + K + 1 > cfg.max_seq) { run_decode(s, events); return; }
   if (!ensure_capacity(s, ctx + K + 1)) { run_decode(s, events); return; }
-  bm->assign(s.block_table, 0);
+  bm->assign(s.block_table, s.row);
 
   // 1) 草稿链：种子 t0 是上一轮已提交的待定 token；主模型末位 hidden 作种子。
   const int t0 = s.token_ids[ctx];
@@ -430,10 +497,10 @@ void LLMEngine::Impl::run_spec_decode(Sequence& s, std::vector<EngineEvent>& eve
   req.tokens.push_back(t0);
   for (int d : drafts) req.tokens.push_back(d);
   req.start_pos = ctx;
-  req.row = 0;
-  req.slot_row = bm->pool().slot_row(0);
+  req.row = s.row;
+  req.slot_row = bm->pool().slot_row(s.row);
 
-  LinearStateSnapshot snap = model->snapshot_linear_state(0);
+  LinearStateSnapshot snap = model->snapshot_linear_state(s.row);
   VerifyResult vr = model->verify_forward(req, K + 1, true);
 
   // 3) 逐条接受：verify_logits[j] 预测 tokens[j+1]，与草稿 d[j] 比对。
@@ -445,14 +512,14 @@ void LLMEngine::Impl::run_spec_decode(Sequence& s, std::vector<EngineEvent>& eve
 
   // 4) 回滚线性状态到校验前，再把已接受前缀（含种子 t0）重放一遍，重建递推
   //    状态；KV 只推进到 accepted+1，草稿区间之后的旧槽位下一轮覆写，不会被读。
-  model->restore_linear_state(0, snap);
+  model->restore_linear_state(s.row, snap);
   ForwardRequest replay;
   replay.tokens.reserve(accepted + 1);
   replay.tokens.push_back(t0);
   for (int j = 0; j < accepted; ++j) replay.tokens.push_back(drafts[j]);
   replay.start_pos = ctx;
-  replay.row = 0;
-  replay.slot_row = bm->pool().slot_row(0);
+  replay.row = s.row;
+  replay.slot_row = bm->pool().slot_row(s.row);
   model->forward(replay);
 
   s.num_cached_tokens = ctx + accepted + 1;
@@ -501,7 +568,7 @@ void LLMEngine::Impl::run_prefill(Sequence& s, int budget,
   const int start_cursor = s.prefill_cursor;
   const int end = std::min(total, start_cursor + chunk);
   if (!ensure_capacity(s, end)) return;  // leave for a later step
-  bm->assign(s.block_table, 0);
+  bm->assign(s.block_table, s.row);
 
   ForwardRequest req;
   req.tokens.reserve(end - start_cursor);
@@ -509,8 +576,8 @@ void LLMEngine::Impl::run_prefill(Sequence& s, int budget,
     req.tokens.push_back(s.token_ids[i]);
   }
   req.start_pos = start_cursor;
-  req.row = 0;
-  req.slot_row = bm->pool().slot_row(0);
+  req.row = s.row;
+  req.slot_row = bm->pool().slot_row(s.row);
 req.mm = s.mm;
   req.rope_delta = s.mm ? s.mm->rope_delta : 0;
   // 投机开启时最后一个分块走校验前向，顺带取末位 hidden 作为草稿链种子；
@@ -538,9 +605,7 @@ req.mm = s.mm;
   commit_token(s, tok, events);
 }
 
-// ---------------------------------------------------------------------------
 // Construction / build
-// ---------------------------------------------------------------------------
 
 LLMEngine::LLMEngine(const EngineConfig& cfg, std::unique_ptr<Model> model)
     : impl_(std::make_unique<Impl>()) {
@@ -580,14 +645,12 @@ void LLMEngine::build() {
   impl_->bm = std::make_unique<BlockManager>(
       BlockManager::attach(*impl_->model, impl_->cfg.num_blocks,
                            impl_->cfg.block_size, impl_->cfg.snapshots,
-                           impl_->cfg.prefix_cache));
+                           impl_->cfg.prefix_cache, impl_->cfg.max_num_seqs));
   impl_->model->reset();
   impl_->built = true;
 }
 
-// ---------------------------------------------------------------------------
 // Request admission
-// ---------------------------------------------------------------------------
 
 Sequence* LLMEngine::add_request(const std::vector<int>& token_ids,
                                  const SamplingParams& params) {
@@ -616,7 +679,6 @@ Sequence* LLMEngine::add_request(const std::vector<int>& token_ids,
   if (s.params.eos.empty()) s.params.eos = impl_->eos;
   s.id = impl_->next_id++;
   s.status = SequenceStatus::WAITING;
-  s.row = 0;
   s.mm = std::move(mm);
   impl_->seqs.push_back(std::move(s));
   Sequence* p = &impl_->seqs.back();
@@ -625,14 +687,13 @@ Sequence* LLMEngine::add_request(const std::vector<int>& token_ids,
   return p;
 }
 
-// ---------------------------------------------------------------------------
 // Step
-// ---------------------------------------------------------------------------
 
 std::vector<EngineEvent> LLMEngine::step() {
   Impl& d = *impl_;
   std::vector<EngineEvent> events;
   d.preempted_step.clear();
+  ++d.step_idx;
 
   const double now = std::chrono::duration<double>(
                          std::chrono::steady_clock::now().time_since_epoch())
@@ -649,33 +710,57 @@ std::vector<EngineEvent> LLMEngine::step() {
   }
 
   std::vector<Sequence*> decode;
-  std::vector<Sequence*> chunks;
+  std::vector<Sequence*> waiting;
+  std::vector<Sequence*> prefilling;
   for (auto& s : d.seqs) {
     if (s.finished()) continue;
     if (s.status == SequenceStatus::RUNNING) {
       decode.push_back(&s);
-    } else if (s.status == SequenceStatus::WAITING ||
-               s.status == SequenceStatus::PREFILLING) {
-      chunks.push_back(&s);
+    } else if (s.status == SequenceStatus::WAITING) {
+      // 准入冷却：本步刚被抢占的序列不重新入批，避免让出的块立刻又被占回去。
+      if (d.step_idx - s.preempted_step > Impl::kPreemptCooldown) waiting.push_back(&s);
+    } else if (s.status == SequenceStatus::PREFILLING) {
+      prefilling.push_back(&s);
     }
   }
 
-  // Decode ahead of prefill: an already-producing request must not be blocked
-  // by a freshly arrived prompt.
+  // 解码先于预填充：已经在吐 token 的请求不该被新到的 prompt 堵在后面。
   for (Sequence* s : decode) {
     if (s->finished()) continue;
-    if (d.spec_active) d.run_spec_decode(*s, events);
+    s->last_scheduled_step = d.step_idx;
+    // 投机只服务贪心：随机采样无法用 argmax 校验草稿（对齐 Python 温度闸门）；
+    // 上下文未达 spec_min_ctx 时贪心步更便宜，同样退回普通解码。
+    const bool use_spec = d.spec_active && s->params.temperature <= 0.0 &&
+                          s->num_cached_tokens >= d.cfg.spec_min_ctx;
+    if (use_spec) d.run_spec_decode(*s, events);
     else d.run_decode(*s, events);
   }
 
-  int budget = d.cfg.max_num_batched_tokens;
+  // 预填充轮转：等得最久的预填充中请求先走，避免最早准入的那条一直霸占每一步。
+  std::sort(prefilling.begin(), prefilling.end(), [](Sequence* a, Sequence* b) {
+    if (a->last_scheduled_step != b->last_scheduled_step)
+      return a->last_scheduled_step < b->last_scheduled_step;
+    return a->id < b->id;
+  });
+
+  // 准入受并发容量限制：每条活跃序列（解码/预填充）各占一行，等容量腾出再放行新请求。
+  int active = static_cast<int>(decode.size()) + static_cast<int>(prefilling.size());
+  std::vector<Sequence*> chunks;
+  for (Sequence* w : waiting) {
+    if (active >= d.cfg.max_num_seqs) break;
+    chunks.push_back(w);
+    ++active;
+  }
+  chunks.insert(chunks.end(), prefilling.begin(), prefilling.end());
+
+  // 预算先扣解码位（每路解码一个 token），剩余额度才分给预填充分块。
+  int budget = d.cfg.max_num_batched_tokens - static_cast<int>(decode.size());
   for (Sequence* s : chunks) {
     if (s->finished()) continue;
+    if (budget < d.cfg.block_size) break;
     d.run_prefill(*s, budget, events);
-    // Budget accounting is approximate: one quantum per admitted sequence per
-    // step.
+    s->last_scheduled_step = d.step_idx;
     budget -= d.cfg.prefill_quantum;
-    if (budget < d.cfg.block_size) budget = 0;
   }
 
   if (events.empty()) {
@@ -691,32 +776,57 @@ std::vector<EngineEvent> LLMEngine::step() {
   return events;
 }
 
-// ---------------------------------------------------------------------------
 // Convenience generate
-// ---------------------------------------------------------------------------
 
 std::vector<int> LLMEngine::generate(const std::vector<int>& prompt_tokens,
                                     const SamplingParams& params,
                                     std::string* stop_reason) {
-  return generate(prompt_tokens, params, nullptr, stop_reason);
+  return generate(prompt_tokens, params, std::shared_ptr<const MMInput>(),
+                  std::function<void(int)>(), stop_reason);
 }
 
 std::vector<int> LLMEngine::generate(const std::vector<int>& prompt_tokens,
                                     const SamplingParams& params,
                                     std::shared_ptr<const MMInput> mm,
                                     std::string* stop_reason) {
+  return generate(prompt_tokens, params, std::move(mm),
+                  std::function<void(int)>(), stop_reason);
+}
+
+std::vector<int> LLMEngine::generate(const std::vector<int>& prompt_tokens,
+                                    const SamplingParams& params,
+                                    std::function<void(int)> on_token,
+                                    std::string* stop_reason) {
+  return generate(prompt_tokens, params, std::shared_ptr<const MMInput>(),
+                  std::move(on_token), stop_reason);
+}
+
+std::vector<int> LLMEngine::generate(const std::vector<int>& prompt_tokens,
+                                    const SamplingParams& params,
+                                    std::shared_ptr<const MMInput> mm,
+                                    std::function<void(int)> on_token,
+                                    std::string* stop_reason) {
   Sequence* s = add_request(prompt_tokens, params, std::move(mm));
   while (!s->finished()) {
-    (void)step();
+    for (const EngineEvent& e : step()) {
+      if (e.seq == s && e.has_token && on_token) on_token(e.token);
+    }
   }
   if (stop_reason) *stop_reason = s->stop_reason;
   return std::vector<int>(s->token_ids.begin() + s->num_prompt_tokens,
                           s->token_ids.end());
 }
 
-// ---------------------------------------------------------------------------
+void LLMEngine::stream(Sequence* seq, std::function<void(int)> on_token) {
+  while (!seq->finished()) {
+    for (const EngineEvent& e : step()) {
+      if (e.seq == seq && e.has_token && on_token) on_token(e.token);
+    }
+    if (num_unfinished() == 0) break;
+  }
+}
+
 // Accessors
-// ---------------------------------------------------------------------------
 
 void LLMEngine::clear_prefix_cache() {
   if (num_unfinished() > 0) {

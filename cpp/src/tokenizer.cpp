@@ -13,7 +13,7 @@ namespace coffin {
 
 namespace {
 
-// ---------- UTF-8 helpers ----------
+// UTF-8 helpers
 
 void append_utf8(std::string& out, uint32_t cp) {
   if (cp <= 0x7F) {
@@ -64,7 +64,7 @@ DecodedUtf8 decode_utf8(const std::string& s) {
   return d;
 }
 
-// ---------- GPT-2 byte-level byte map ----------
+// GPT-2 byte-level byte map
 
 struct ByteMap {
   std::vector<std::string> enc;                    // byte -> utf8 (one codepoint)
@@ -99,7 +99,7 @@ const ByteMap& byte_map() {
   return m;
 }
 
-// ---------- classification ----------
+// classification
 
 bool is_digit(uint32_t cp) { return cp >= '0' && cp <= '9'; }
 
@@ -139,7 +139,7 @@ std::string config_token(const Json& v) {
   return "";
 }
 
-// ---------- pre-tokenization (GPT-2 approximation) ----------
+// pre-tokenization (GPT-2 approximation)
 
 std::vector<std::string> pretokenize(const std::string& frag) {
   DecodedUtf8 d = decode_utf8(frag);
@@ -276,7 +276,7 @@ std::string normalize_role(const std::string& role) {
 
 }  // namespace
 
-// ---------- construction ----------
+// construction
 
 Tokenizer Tokenizer::from_json(const Json& j) {
   Tokenizer t;
@@ -423,7 +423,7 @@ Tokenizer Tokenizer::load(const std::string& path) {
   return t;
 }
 
-// ---------- encoding ----------
+// encoding
 
 std::vector<int> Tokenizer::encode(const std::string& text, bool add_special) const {
   std::vector<int> out;
@@ -465,7 +465,7 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool add_special) co
   return out;
 }
 
-// ---------- decoding ----------
+// decoding
 
 std::string Tokenizer::decode(const std::vector<int>& ids, bool skip_special) const {
   std::string out;
@@ -483,7 +483,7 @@ std::string Tokenizer::decode_token(int id) const {
   return vocab_[id];
 }
 
-// ---------- lookups ----------
+// lookups
 
 int Tokenizer::token_to_id(const std::string& token) const {
   auto it = token_to_id_.find(token);
@@ -504,7 +504,7 @@ bool Tokenizer::is_special_id(int id) const {
   return special_tokens_.count(vocab_[id]) > 0;
 }
 
-// ---------- chat template ----------
+// chat template
 
 std::string Tokenizer::apply_chat_template(const std::vector<ChatMessage>& messages,
                                             bool add_generation_prompt,

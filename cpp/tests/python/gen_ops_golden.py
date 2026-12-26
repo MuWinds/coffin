@@ -28,16 +28,13 @@ VOCAB, HIDDEN = 8, 16
 # (name, torch dtype, flat values, shape)
 ARRAYS: list[tuple[str, torch.dtype, list, tuple[int, ...]]] = []
 
-
 def add(name: str, tensor: torch.Tensor) -> None:
     ARRAYS.append((name, tensor.dtype, tensor.reshape(-1).tolist(), tuple(tensor.shape)))
-
 
 def add_raw(name: str, vals: list, dtype: torch.dtype, shape: tuple[int, ...] = ()) -> None:
     ARRAYS.append((name, dtype, list(vals), shape))
 
-
-# ---- 线性投影（dense / int8-nk） -------------------------------------------
+# 线性投影（dense / int8-nk）
 
 x = torch.randn(R, C)
 w = torch.randn(C, C) * 0.5
@@ -58,7 +55,7 @@ add("g_linq_q", q)
 add("g_linq_s", scale)
 add("g_linq_out", out_q)
 
-# ---- RMSNorm / 加门归一化 / silu 乘积 --------------------------------------
+# RMSNorm / 加门归一化 / silu 乘积
 
 gain = 1.0 + torch.randn(C) * 0.2
 x = torch.randn(R, C)
@@ -93,7 +90,7 @@ add("g_silu_gate", gate_s)
 add("g_silu_up", up_s)
 add("g_silu_out", out_silu)
 
-# ---- RoPE / mRoPE ----------------------------------------------------------
+# RoPE / mRoPE
 
 q = torch.randn(R, NH, HD)
 k = torch.randn(R, NKV, HD)
@@ -117,7 +114,6 @@ sin_m = torch.randn(R, 3, ROT)
 qo_m = torch.empty_like(q)
 ko_m = torch.empty_like(k)
 
-
 def mrot(src: torch.Tensor, row_c: torch.Tensor, row_s: torch.Tensor) -> torch.Tensor:
     dst = src.clone()
     lo = 0
@@ -131,7 +127,6 @@ def mrot(src: torch.Tensor, row_c: torch.Tensor, row_s: torch.Tensor) -> torch.T
         lo = hi
     return dst
 
-
 for r in range(R):
     for h in range(NH):
         qo_m[r, h] = mrot(q[r, h], cos_m[r], sin_m[r])
@@ -144,7 +139,7 @@ add("g_mrope_sin", sin_m)
 add("g_mrope_qout", qo_m)
 add("g_mrope_kout", ko_m)
 
-# ---- KV 量化 ----------------------------------------------------------------
+# KV 量化
 
 xkv = torch.randn(R, HD)
 qkv = torch.empty(R, HD, dtype=torch.int8)
@@ -154,7 +149,7 @@ add("g_kv_x", xkv)
 add("g_kv_q", qkv)
 add("g_kv_s", skv)
 
-# ---- 分页注意力（GQA + sigmoid gate） --------------------------------------
+# 分页注意力（GQA + sigmoid gate）
 
 qa = torch.randn(NH, HD)
 gate_a = torch.randn(NH, HD)
@@ -179,7 +174,7 @@ add("g_attn_vs", vsc)
 add("g_attn_slots", slots)
 add("g_attn_out", out_attn)
 
-# ---- 深度因果卷积 + SiLU（单 token / 序列） ---------------------------------
+# 深度因果卷积 + SiLU（单 token / 序列）
 
 CC, K = 4, 3
 cw = torch.randn(CC, K) * 0.3
@@ -205,7 +200,7 @@ add("g_convs_state0", st0s)
 add("g_convs_out", out_cs)
 add("g_convs_state1", sts)
 
-# ---- gated delta 规则 -------------------------------------------------------
+# gated delta 规则
 
 NK, NV, DK, DV, REP = 2, 4, 4, 3, 2
 qdp = torch.randn(NK, DK)
@@ -276,7 +271,7 @@ add("g_dc_base", base)
 add("g_dc_record", record_c)
 add("g_dc_state", st_dc)
 
-# ---- 绑定嵌入（lookup + project） -------------------------------------------
+# 绑定嵌入（lookup + project）
 
 w_emb = torch.randn(VOCAB, HIDDEN) * 0.3
 x_emb = torch.randn(HIDDEN)
@@ -287,7 +282,7 @@ add("g_emb_x", x_emb)
 add("g_emb_lookup", lookup)
 add("g_emb_proj", proj)
 
-# ---- concat 融合权重（dense 参考） ------------------------------------------
+# concat 融合权重（dense 参考）
 
 N1, N2 = 6, 10
 w1 = torch.randn(N1, HIDDEN) * 0.3
@@ -299,7 +294,7 @@ add("g_cat_w2", w2)
 add("g_cat_x", xc)
 add("g_cat_out", out_cat)
 
-# ---- 写出 hpp --------------------------------------------------------------
+# 写出 hpp
 
 DTYPE_TO_CTYPE = {
     torch.float32: "float",

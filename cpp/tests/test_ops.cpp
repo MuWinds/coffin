@@ -39,7 +39,7 @@ std::vector<float> fvec(const float* p, size_t n) { return std::vector<float>(p,
 
 }  // namespace
 
-// ---- linear: dense F32 ------------------------------------------------------
+// linear: dense F32
 
 TEST(linear_dense) {
   Tensor w = make_f32({G_COLS, G_COLS}, g_lin_w);
@@ -54,7 +54,7 @@ TEST(linear_dense) {
   CHECK_VEC_NEAR(added, fvec(g_lin_out, added.size()), 1e-5);
 }
 
-// ---- linear: int8-nk 权重 ---------------------------------------------------
+// linear: int8-nk 权重
 
 TEST(linear_int8) {
   Tensor wq = make_i8({G_COLS, G_COLS}, g_linq_q);
@@ -65,7 +65,7 @@ TEST(linear_int8) {
   CHECK_VEC_NEAR(out, fvec(g_linq_out, out.size()), 3e-2);
 }
 
-// ---- RMSNorm ----------------------------------------------------------------
+// RMSNorm
 
 TEST(rms_norm) {
   Tensor w = make_f32({G_COLS}, g_norm_gain);
@@ -102,7 +102,7 @@ TEST(silu_mul) {
   CHECK_VEC_NEAR(out, fvec(g_silu_out, out.size()), 1e-5);
 }
 
-// ---- RoPE / mRoPE -----------------------------------------------------------
+// RoPE / mRoPE
 
 TEST(rope_apply) {
   std::vector<float> qo(static_cast<size_t>(G_ROWS * G_NH * G_HD));
@@ -123,7 +123,7 @@ TEST(mrope_apply) {
   CHECK_VEC_NEAR(ko, fvec(g_mrope_kout, ko.size()), 1e-5);
 }
 
-// ---- KV 量化 ----------------------------------------------------------------
+// KV 量化
 
 TEST(kv_quant) {
   std::vector<int8_t> q(static_cast<size_t>(G_ROWS * G_HD));
@@ -135,7 +135,7 @@ TEST(kv_quant) {
   }
 }
 
-// ---- 分页注意力（GQA + sigmoid gate） ---------------------------------------
+// 分页注意力（GQA + sigmoid gate）
 
 TEST(attn_paged) {
   std::vector<float> out(static_cast<size_t>(G_NH * G_HD));
@@ -145,7 +145,7 @@ TEST(attn_paged) {
   CHECK_VEC_NEAR(out, fvec(g_attn_out, out.size()), 3e-2);
 }
 
-// ---- depthwise causal conv1d + SiLU ----------------------------------------
+// depthwise causal conv1d + SiLU
 
 TEST(conv1d_silu) {
   std::vector<float> state(g_conv_state0, g_conv_state0 + G_CONV_C * (G_CONV_K - 1));
@@ -164,7 +164,7 @@ TEST(conv1d_silu_seq) {
   CHECK_VEC_NEAR(state, fvec(g_convs_state1, state.size()), 1e-6);
 }
 
-// ---- gated delta 规则 -------------------------------------------------------
+// gated delta 规则
 
 TEST(delta_prologue) {
   std::vector<float> qo(static_cast<size_t>(G_DP_NV * G_DP_DK));
@@ -211,7 +211,7 @@ TEST(delta_commit) {
   CHECK_VEC_NEAR(state, fvec(g_dc_state, state.size()), 1e-4);
 }
 
-// ---- 绑定嵌入 ---------------------------------------------------------------
+// 绑定嵌入
 
 TEST(tied_embedding) {
   Tensor w = make_f32({G_VOCAB, G_HIDDEN}, g_emb_w);
@@ -224,7 +224,7 @@ TEST(tied_embedding) {
   CHECK_VEC_NEAR(proj, fvec(g_emb_proj, proj.size()), 1e-5);
 }
 
-// ---- concat 融合权重：dense 对齐 + int8 GEMV 与 dense 对比 -------------------
+// concat 融合权重：dense 对齐 + int8 GEMV 与 dense 对比
 
 TEST(weight_concat) {
   Tensor w1 = make_f32({G_CAT_N1, G_HIDDEN}, g_cat_w1);

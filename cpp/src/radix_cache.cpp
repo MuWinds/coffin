@@ -99,7 +99,7 @@ void RadixCache::release_node(RadixNode* node) {
   node->children.clear();
 }
 
-// ---- matching ----
+// matching
 
 MatchResult RadixCache::match_prefix(const std::vector<int64_t>& tokens,
                                      bool require_states,
@@ -162,7 +162,7 @@ MatchResult RadixCache::match_prefix(const std::vector<int64_t>& tokens,
   return MatchResult{out, i, cp_states};
 }
 
-// ---- insertion ----
+// insertion
 
 std::vector<RadixKey> RadixCache::signatures(const std::vector<int64_t>* media,
                                               int start_token, int n_blocks) {
@@ -324,7 +324,7 @@ void RadixCache::insert(const std::vector<int64_t>& tokens,
   }
 }
 
-// ---- eviction ----
+// eviction
 
 RadixNode* RadixCache::evictable_leaf() {
   RadixNode* best = nullptr;
@@ -383,7 +383,7 @@ void RadixCache::clear() {
   root_ = RadixNode();
 }
 
-// ---- statistics ----
+// statistics
 
 int RadixCache::num_cached_blocks() const {
   int n = 0;

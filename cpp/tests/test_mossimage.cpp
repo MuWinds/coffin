@@ -12,10 +12,10 @@
 
 #include "test_util.hpp"
 
-#include "../src/mossimage_internal.hpp"
+#include "../src/models/mossimage/mossimage_internal.hpp"
 
 #include "coffin/json.hpp"
-#include "coffin/mossimage.hpp"
+#include "coffin/models/mossimage/mossimage.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -153,7 +153,7 @@ TEST(MossImagePipeline_TinyEndToEnd) {
   }
 
   // PNG round-trip: encode, read back, pixels match.
-  const std::string png_path = "mossimage_smoke.png";
+  const std::string png_path = (test::test_tmp_path("mossimage") / "smoke.png").string();
   CHECK(write_png(png_path, hwc));
   const Tensor back = read_png(png_path);
   CHECK_EQ(back.numel(), hwc.numel());

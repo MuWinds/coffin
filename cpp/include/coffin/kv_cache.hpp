@@ -36,7 +36,7 @@ class PagedKVCache {
   int num_free() const { return static_cast<int>(free_.size()); }
   int num_used() const { return num_blocks_ - num_free(); }
 
-  // ---- block bookkeeping ----
+  // block bookkeeping
   int alloc();                             // throws OutOfBlocks
   void incref(int block);
   void decref(int block);                  // frees at refcount 0
@@ -45,7 +45,7 @@ class PagedKVCache {
   void copy_block(int src, int dst);       // deep copy KV + scales for one block
   void init_block(int block);              // zero data + scales = 1.0 (optional helper)
 
-  // ---- per-sequence slot table ----
+  // per-sequence slot table
   int32_t* slot_row(int row);               // [max_seq]
   const int32_t* slot_row(int row) const;
   void reset_row_table(int row);            // fill with -1
@@ -54,7 +54,7 @@ class PagedKVCache {
   void assign(int block, int start_pos, int row = 0);
   int64_t slot_for(int row, int pos) const;  // -1 if unassigned
 
-  // ---- data access ----
+  // data access
   int8_t* k_data(int layer);
   const int8_t* k_data(int layer) const;
   int8_t* v_data(int layer);

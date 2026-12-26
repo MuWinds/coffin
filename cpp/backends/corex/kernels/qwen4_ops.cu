@@ -2026,9 +2026,7 @@ __global__ void moe_reduce_part_f32_kernel(const float* __restrict__ part,
   out[d] = s;
 }
 
-// ===========================================================================
 // 6. MoE W4G128 Routed Experts -- PREFILL (M>1, GPU-only counting sort + grouped)
-// ===========================================================================
 
 __global__ void moe_count_kernel(const int32_t* __restrict__ sel,
                                  int32_t* __restrict__ counts, int N) {
@@ -3325,7 +3323,7 @@ __global__ __launch_bounds__(256, 1) void hc_inj_read_16sm_decode_kernel(
   __shared__ uint16_t s_low_u16[256];
   __shared__ float s_act[2048];
 
-  // ---- Phase 1: Optional Inject + Grouped Zero-Centered RMSNorm (blocks 0..3 own streams 0..3) ----
+  // Phase 1: Optional Inject + Grouped Zero-Centered RMSNorm (blocks 0..3 own streams 0..3)
   if (do_rms) {
     if (bid < 4) {
       const size_t base = static_cast<size_t>(bid) * 2048;
@@ -3357,7 +3355,7 @@ __global__ __launch_bounds__(256, 1) void hc_inj_read_16sm_decode_kernel(
     q4_grid_bar16(bar_ctrs + 0, bar_target);
   }
 
-  // ---- Phase 2: Down (256 rows -> 16 rows/block) + Write (blocks 0..3 piggyback!) ----
+  // Phase 2: Down (256 rows -> 16 rows/block) + Write (blocks 0..3 piggyback!)
   // Each thread caches its 32 own halfs (16 __half2) ONCE in registers via volatile/L2 reads
   // and reuses them across ALL 16 down rows!
   {
@@ -3411,7 +3409,7 @@ __global__ __launch_bounds__(256, 1) void hc_inj_read_16sm_decode_kernel(
     q4_grid_bar16(bar_ctrs + 1, bar_target);
   }
 
-  // ---- Phase 3: Up + Mix (2048 dims -> 128 dims/block; 16x register reuse of low_f16!) ----
+  // Phase 3: Up + Mix (2048 dims -> 128 dims/block; 16x register reuse of low_f16!)
   {
     const volatile uint16_t* lv = reinterpret_cast<const volatile uint16_t*>(low_f16);
     s_low_u16[tid] = lv[tid];
@@ -3452,7 +3450,7 @@ __global__ __launch_bounds__(256, 1) void hc_inj_read_16sm_decode_kernel(
 
   if (!do_router) return;
 
-  // ---- Phase 4: Router Logits INT8 (16 experts/block) + Parallel Top-8 (Block 0) ----
+  // Phase 4: Router Logits INT8 (16 experts/block) + Parallel Top-8 (Block 0)
   q4_grid_bar16(bar_ctrs + 2, bar_target);
   {
     const volatile float* mv = mix_f32;

@@ -30,9 +30,7 @@ GOLD = os.path.join(GOLD_DIR, "qwenimage_tiny_golden.json")
 torch.manual_seed(0)
 np.random.seed(0)
 
-# ---------------------------------------------------------------------------
 # Tiny model configs
-# ---------------------------------------------------------------------------
 
 VAE_CFG = {
     "base_dim": 4,
@@ -64,10 +62,42 @@ TEXT_CFG = {
     "rope_theta": 10000.0,
     "rms_norm_eps": 1e-6,
     # Must match the row count of tests/fixtures/qwenimage_tiny/tokenizer.json
-    # (the copied tiny_tokenizer BPE vocab, ids 0..273).
-    "vocab_size": 274,
+    # (tiny_tokenizer 274 + 4 个图像专用特殊 token，ids 274..277)。
+    "vocab_size": 278,
     "intermediate_size": 12,
 }
+
+# 视觉塔迷你配置：2x2 patch 网格、merge 2，输出 1 个图像 token。
+VISION_CFG = {
+    "depth": 2,
+    "hidden_size": 8,
+    "intermediate_size": 12,
+    "num_heads": 2,
+    "in_channels": 3,
+    "patch_size": 2,
+    "temporal_patch_size": 1,
+    "spatial_merge_size": 2,
+    "num_position_embeddings": 16,
+    "out_hidden_size": 8,
+    "rope_theta": 10000.0,
+    "layer_norm_eps": 1e-6,
+    "deepstack_visual_indexes": [0],
+    "_grid": (1, 2, 2),
+    "_side": 4,
+}
+
+# 预处理器参数（与 tests/fixtures/qwenimage_tiny/preprocessor_config.json 对齐）。
+PREPROC_CFG = {
+    "patch_size": 2,
+    "merge_size": 2,
+    "temporal_patch_size": 1,
+    "in_channels": 3,
+    "image_mean": [0.5, 0.5, 0.5],
+    "image_std": [0.5, 0.5, 0.5],
+    "size": {"shortest_edge": 64, "longest_edge": 4096 * 4096},
+}
+
+IMAGE_TOKEN_ID = 151655
 
 SCHED_CFG = {
     "num_train_timesteps": 1000,
@@ -78,24 +108,18 @@ SCHED_CFG = {
     "max_shift": 0.9,
 }
 
-
 def w_rand(*shape):
     return (torch.randn(shape) * 0.05).contiguous()
-
 
 def w_bias(*shape):
     return torch.zeros(shape).contiguous()
 
-
-# ---------------------------------------------------------------------------
 # Scheduler reference (numpy, fp64 then cast f32)
-# ---------------------------------------------------------------------------
 
 def calculate_shift(seq_len, base=256.0, max_seq=4096.0, base_shift=0.5, max_shift=1.15):
     m = (max_shift - base_shift) / (max_seq - base)
     b = base_shift - m * base
     return seq_len * m + b
-
 
 def scheduler_timesteps(steps, seq_len, cfg=SCHED_CFG):
     raw = np.linspace(1.0, 1.0 / steps, steps)
@@ -110,13 +134,9 @@ def scheduler_timesteps(steps, seq_len, cfg=SCHED_CFG):
     sigmas = np.concatenate([z, np.array([0.0], dtype=np.float32)])
     return timesteps.tolist(), sigmas.tolist()
 
-
-# ---------------------------------------------------------------------------
 # VAE reference (layout [C, H, W], mirrors vae.py / C++ port)
-# ---------------------------------------------------------------------------
 
 EPS = 1e-12
-
 
 def rms(x, gain, eps=EPS):
     # RMS over the last (feature) dim.
@@ -124,17 +144,14 @@ def rms(x, gain, eps=EPS):
     inv = 1.0 / torch.sqrt(sq + eps)
     return x * inv * gain
 
-
 def rms_vae(x, gain, eps=EPS):
     # VAE: channel RMS per spatial position, layout [C,H,W], gain [C].
     sq = (x * x).mean(dim=0, keepdim=True)
     inv = 1.0 / torch.sqrt(sq + eps)
     return x * inv * gain
 
-
 def silu(x):
     return x * torch.sigmoid(x)
-
 
 def conv3(x, w, b):
     # x [C,H,W], w [Co,Ci,1,3,3] (5-D causal kernel, T squeezed)
@@ -159,7 +176,6 @@ def conv3(x, w, b):
                 out[o, i, j] = acc
     return out
 
-
 def conv1(x, w, b):
     ci, h, wd = x.shape
     co = w.shape[0]
@@ -170,7 +186,6 @@ def conv1(x, w, b):
         out[o] = acc + (w[o, :, None, None] * x).sum(dim=0)
     return out
 
-
 def resnet(x, n1g, n2g, c1, c2, short):
     h = conv1(x, short["w"], short["b"]) if short else x
     n1 = rms_vae(x, n1g[:, None, None])
@@ -178,7 +193,6 @@ def resnet(x, n1g, n2g, c1, c2, short):
     n2 = rms_vae(c1o, n2g[:, None, None])
     c2o = conv3(silu(n2), c2["w"], c2["b"])
     return h + c2o
-
 
 def spatial_attn(x, normg, qkv, proj):
     c, h, w = x.shape
@@ -197,7 +211,6 @@ def spatial_attn(x, normg, qkv, proj):
     res = conv1(oc, proj["w"], proj["b"])
     return x + res
 
-
 def avgdown(x, co, ft, fs, group):
     ci, h, w = x.shape
     gcin = group // (ft * fs * fs)
@@ -213,7 +226,6 @@ def avgdown(x, co, ft, fs, group):
                 out[o, i, j] = acc / ft
     return out
 
-
 def dupup(x, co, ft, fs):
     ci, h, w = x.shape
     repeats = co * ft * fs * fs // ci
@@ -226,7 +238,6 @@ def dupup(x, co, ft, fs):
                 out[o, i * fs:i * fs + fs, j * fs:j * fs + fs] = x[ch, i, j]
     return out
 
-
 def run_resnet(W, prefix, x):
     n1g = W[prefix + ".norm1.gamma"]
     n2g = W[prefix + ".norm2.gamma"]
@@ -238,12 +249,10 @@ def run_resnet(W, prefix, x):
         short = {"w": W[sk], "b": W.get(prefix + ".conv_shortcut.bias", w_bias(x.shape[0]))}
     return resnet(x, n1g, n2g, c1, c2, short)
 
-
 def run_attn(W, prefix, x):
     return spatial_attn(x, W[prefix + ".norm.gamma"],
                          {"w": W[prefix + ".to_qkv.weight"], "b": W[prefix + ".to_qkv.bias"]},
                          {"w": W[prefix + ".proj.weight"], "b": W[prefix + ".proj.bias"]})
-
 
 def vae_plan(dims, td, last):
     plan = []
@@ -253,7 +262,6 @@ def vae_plan(dims, td, last):
         fs = 2 if flag else 1
         plan.append((dims[i], dims[i + 1], ft, fs, 1 if flag else 0))
     return plan
-
 
 def vae_encode(W, pixels, cfg):
     base = cfg["base_dim"]
@@ -284,7 +292,6 @@ def vae_encode(W, pixels, cfg):
     std = torch.tensor(cfg["latents_std"])[:, None, None]
     return (z - mean) / std
 
-
 def vae_decode(W, lat, cfg):
     base = cfg["base_dim"]
     mult = cfg["dim_mult"]
@@ -314,10 +321,8 @@ def vae_decode(W, lat, cfg):
     x = conv3(silu(n), W["decoder.conv_out.weight"], W["decoder.conv_out.bias"])
     return x.clamp(-1, 1)
 
-
 def upsample2x(x):
     return x.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
-
 
 def stride2(x, s):
     ci, h, w = x.shape
@@ -342,10 +347,7 @@ def stride2(x, s):
                 out[o, i, j] = acc
     return out
 
-
-# ---------------------------------------------------------------------------
 # DiT reference
-# ---------------------------------------------------------------------------
 
 def dit_plan(shapes, mask, s_vlm, theta=10000.0):
     lens = [h * w for _, h, w in shapes]
@@ -430,7 +432,6 @@ def dit_plan(shapes, mask, s_vlm, theta=10000.0):
     return {"idx": idx, "bound": bound, "qcausal": qcausal, "cos": cos, "sin": sin,
             "seq": seq, "prefix": prefix, "n": n, "n_tgt": n_tgt, "s_vlm": s_vlm}
 
-
 def rope_int(q, k, plan, nh, hd):
     J = plan["seq"]
     half = hd // 2
@@ -447,7 +448,6 @@ def rope_int(q, k, plan, nh, hd):
                     t[j, h, 2 * f] = x0 * c - x1 * s
                     t[j, h, 2 * f + 1] = x0 * s + x1 * c
     return q.reshape(J, nh * hd), k.reshape(J, nh * hd)
-
 
 def dit_forward(W, x, ctx, t, plan):
     cfg = DIT_CFG
@@ -534,10 +534,7 @@ def dit_forward(W, x, ctx, t, plan):
     out = yt @ W["proj_out.weight"].t()
     return out
 
-
-# ---------------------------------------------------------------------------
 # Text reference (plain LLM tower)
-# ---------------------------------------------------------------------------
 
 def text_forward(W, ids, cfg):
     hidden = cfg["hidden_size"]
@@ -595,9 +592,219 @@ def text_forward(W, ids, cfg):
     return x
 
 
-# ---------------------------------------------------------------------------
+# Vision tower reference (mirrors C++ qwenimage_vision.cpp, fp32).
+
+def ln_t(x, w, b, eps=1e-6):
+    mean = x.mean(-1, keepdim=True)
+    var = x.var(-1, keepdim=True, unbiased=False)
+    return (x - mean) / torch.sqrt(var + eps) * w + b
+
+
+def _raster(k, gh, gw, m):
+    gwm = gw // m
+    br = k // (gwm * m * m)
+    rem = k % (gwm * m * m)
+    bc = rem // (m * m)
+    intra = rem % (m * m)
+    return (br * m + intra // m, bc * m + intra % m)
+
+
+def _merger_forward(M, x, n, H, m, out_dim, post, eps=1e-6):
+    wide = m * m * H
+    n_out = n // (m * m)
+    if post:
+        z = ln_t(x.reshape(n_out, wide), M["norm.weight"], M["norm.bias"], eps)
+    else:
+        z = ln_t(x, M["norm.weight"], M["norm.bias"], eps).reshape(n_out, wide)
+    h1 = z @ M["linear_fc1.weight"].t() + M["linear_fc1.bias"]
+    h1 = 0.5 * h1 * (1 + torch.erf(h1 / math.sqrt(2.0)))
+    return h1 @ M["linear_fc2.weight"].t() + M["linear_fc2.bias"]
+
+
+def vision_forward(W, patches, vcfg):
+    H = vcfg["hidden_size"]
+    heads = vcfg["num_heads"]
+    hd = H // heads
+    m = vcfg["spatial_merge_size"]
+    _, gh, gw = vcfg["_grid"]
+    n = gh * gw
+    inter = vcfg["intermediate_size"]
+    side = vcfg["_side"]
+    theta = vcfg["rope_theta"]
+
+    x = patches @ W["model.visual.patch_embed.proj.weight"].t() + \
+        W["model.visual.patch_embed.proj.bias"]
+
+    table = W["model.visual.pos_embed.weight"]
+    pe = torch.zeros(n, H)
+    for tok in range(n):
+        row, col = _raster(tok, gh, gw, m)
+        ys = row * (side - 1) / max(gh - 1, 1)
+        xs = col * (side - 1) / max(gw - 1, 1)
+        y0, x0 = int(math.floor(ys)), int(math.floor(xs))
+        y1, x1 = min(y0 + 1, side - 1), min(x0 + 1, side - 1)
+        wy, wx = ys - y0, xs - x0
+        wt = [(1 - wy) * (1 - wx), (1 - wy) * wx, wy * (1 - wx), wy * wx]
+        idx = [y0 * side + x0, y0 * side + x1, y1 * side + x0, y1 * side + x1]
+        pe[tok] = sum(wt[k] * table[idx[k]] for k in range(4))
+    x = x + pe
+
+    half = hd // 2
+    quarter = hd // 4
+    inv = [1.0 / theta ** (2 * j / half) for j in range(quarter)]
+    cos = torch.zeros(n, hd)
+    sin = torch.zeros(n, hd)
+    for tok in range(n):
+        row, col = _raster(tok, gh, gw, m)
+        ah = [row * f for f in inv]
+        aw = [col * f for f in inv]
+        ang = ah + aw + ah + aw
+        cos[tok] = torch.cos(torch.tensor(ang))
+        sin[tok] = torch.sin(torch.tensor(ang))
+
+    def rope(q, k):
+        for tok in range(n):
+            for h in range(heads):
+                for f in range(half):
+                    c, s = cos[tok, f], sin[tok, f]
+                    for t in (q, k):
+                        a = t[tok, h, f]
+                        b = t[tok, h, half + f]
+                        t[tok, h, f] = a * c - b * s
+                        t[tok, h, half + f] = a * s + b * c
+
+    deep_x = []
+    for li in range(vcfg["depth"]):
+        b = f"model.visual.blocks.{li}."
+        ln1 = ln_t(x, W[b + "norm1.weight"], W[b + "norm1.bias"])
+        qkv = ln1 @ W[b + "attn.qkv.weight"].t() + W[b + "attn.qkv.bias"]
+        q = qkv[:, :H].reshape(n, heads, hd)
+        k = qkv[:, H:2 * H].reshape(n, heads, hd)
+        v = qkv[:, 2 * H:].reshape(n, heads, hd)
+        rope(q, k)
+        scores = torch.softmax(q @ k.transpose(1, 2) / math.sqrt(hd), dim=-1)
+        o = (scores @ v).reshape(n, H)
+        x = x + (o @ W[b + "attn.proj.weight"].t() + W[b + "attn.proj.bias"])
+
+        ln2 = ln_t(x, W[b + "norm2.weight"], W[b + "norm2.bias"])
+        h1 = ln2 @ W[b + "mlp.linear_fc1.weight"].t() + W[b + "mlp.linear_fc1.bias"]
+        h1 = torch.nn.functional.gelu(h1, approximate="tanh")
+        x = x + (h1 @ W[b + "mlp.linear_fc2.weight"].t() +
+                 W[b + "mlp.linear_fc2.bias"])
+        if li in vcfg["deepstack_visual_indexes"]:
+            deep_x.append(x.clone())
+
+    def merger(prefix, post, xs):
+        M = {k.split(prefix)[1]: v for k, v in W.items() if k.startswith(prefix)}
+        return _merger_forward(M, xs, n, H, m, vcfg["out_hidden_size"], post)
+
+    merged = merger("model.visual.merger.", False, x)
+    deep = [merger(f"model.visual.deepstack_merger_list.{j}.", True, deep_x[j])
+            for j in range(len(vcfg["deepstack_visual_indexes"]))]
+    return merged, deep
+
+
+def text_forward_mm(W, ids, images, cfg, vcfg):
+    """带图像段的编码器前向；images 为 [(grid, patches)]，顺序对齐占位段。"""
+    hidden = cfg["hidden_size"]
+    nh = cfg["num_attention_heads"]
+    nkv = cfg["num_key_value_heads"]
+    hd = cfg["head_dim"]
+    inter = cfg["intermediate_size"]
+    eps = cfg["rms_norm_eps"]
+    theta = cfg["rope_theta"]
+    S = len(ids)
+
+    runs = []
+    i = 0
+    while i < S:
+        if ids[i] != IMAGE_TOKEN_ID:
+            i += 1
+            continue
+        j = i
+        while j < S and ids[j] == IMAGE_TOKEN_ID:
+            j += 1
+        runs.append((i, j))
+        i = j
+
+    pos = torch.zeros(3, S, dtype=torch.int64)
+    for s in range(S):
+        pos[:, s] = s
+    for gi, (a, b) in enumerate(runs):
+        _, gh, gw = images[gi][0]
+        mh = gh // vcfg["spatial_merge_size"]
+        mw = gw // vcfg["spatial_merge_size"]
+        for r in range(b - a):
+            pos[0, a + r] = a
+            pos[1, a + r] = a + r // mw
+            pos[2, a + r] = a + r % mw
+
+    half = hd // 2
+    inv = [1.0 / theta ** (2 * f / hd) for f in range(half)]
+    msec = [24, 20, 20]
+    axis = [0] * half
+    for dim in (1, 2):
+        for f in range(dim, min(msec[dim] * 3, half), 3):
+            axis[f] = dim
+    phase = pos[axis, :].t().double() * torch.tensor(inv).double()
+    cos = torch.cat([torch.cos(phase), torch.cos(phase)], -1).float()
+    sin = torch.cat([torch.sin(phase), torch.sin(phase)], -1).float()
+
+    x = torch.zeros(S, hidden)
+    for i, tok in enumerate(ids):
+        if tok != IMAGE_TOKEN_ID:
+            x[i] = W["model.language_model.embed_tokens.weight"][tok]
+    vis = [vision_forward(W, patches, vcfg) for _, patches in images]
+    for gi, (a, b) in enumerate(runs):
+        x[a:b] = vis[gi][0]
+
+    for li in range(cfg["num_hidden_layers"]):
+        b = f"model.language_model.layers.{li}."
+        n1 = rms(x, W[b + "input_layernorm.weight"][None, :], eps)
+        q = (n1 @ W[b + "self_attn.q_proj.weight"].t()).reshape(S, nh, hd)
+        k = (n1 @ W[b + "self_attn.k_proj.weight"].t()).reshape(S, nkv, hd)
+        v = (n1 @ W[b + "self_attn.v_proj.weight"].t()).reshape(S, nkv, hd)
+        q = rms(q.reshape(S * nh, hd), W[b + "self_attn.q_norm.weight"][None, :],
+                eps).reshape(S, nh, hd)
+        k = rms(k.reshape(S * nkv, hd), W[b + "self_attn.k_norm.weight"][None, :],
+                eps).reshape(S, nkv, hd)
+
+        for tok in range(S):
+            for h in range(nh):
+                for f in range(half):
+                    c, s = cos[tok, f], sin[tok, f]
+                    x0, x1 = q[tok, h, f], q[tok, h, f + half]
+                    q[tok, h, f] = x0 * c - x1 * s
+                    q[tok, h, f + half] = x0 * s + x1 * c
+            for h in range(nkv):
+                for f in range(half):
+                    c, s = cos[tok, f], sin[tok, f]
+                    x0, x1 = k[tok, h, f], k[tok, h, f + half]
+                    k[tok, h, f] = x0 * c - x1 * s
+                    k[tok, h, f + half] = x0 * s + x1 * c
+
+        att = torch.zeros(S, nh, hd)
+        for head in range(nh):
+            kv = head * nkv // nh
+            scores = (q[:, head, :] @ k[:, kv, :].t()) / math.sqrt(hd)
+            mask = torch.tril(torch.ones(S, S, dtype=torch.bool))
+            scores = scores.masked_fill(~mask, -float("inf"))
+            scores = torch.softmax(scores, dim=-1)
+            att[:, head, :] = scores @ v[:, kv, :]
+        o = att.reshape(S, hidden) @ W[b + "self_attn.o_proj.weight"].t()
+        x = x + o
+
+        n2 = rms(x, W[b + "post_attention_layernorm.weight"][None, :], eps)
+        g = torch.nn.functional.silu(n2 @ W[b + "mlp.gate_proj.weight"].t())
+        u = n2 @ W[b + "mlp.up_proj.weight"].t()
+        x = x + (g * u) @ W[b + "mlp.down_proj.weight"].t()
+
+        if li < len(vis[0][1]):
+            for gi, (a, b) in enumerate(runs):
+                x[a:b] = x[a:b] + vis[gi][1][li]
+    return x
+
 # Build fixture weights
-# ---------------------------------------------------------------------------
 
 def make_vae_weights():
     W = {}
@@ -661,7 +868,6 @@ def make_vae_weights():
     W["quant_conv.bias"] = w_bias(cfg["z_dim"])
     return W
 
-
 def make_dit_weights():
     cfg = DIT_CFG
     dim = cfg["num_attention_heads"] * cfg["attention_head_dim"]
@@ -688,6 +894,49 @@ def make_dit_weights():
         W[b + "img_mlp.out.weight"] = w_rand(dim, 12)
     return W
 
+def make_vision_weights(vcfg):
+    H = vcfg["hidden_size"]
+    heads = vcfg["num_heads"]
+    hd = H // heads
+    m = vcfg["spatial_merge_size"]
+    inter = vcfg["intermediate_size"]
+    merger_h = 16
+    wide = m * m * H
+    patch_dim = vcfg["in_channels"] * vcfg["temporal_patch_size"] * \
+        vcfg["patch_size"] ** 2
+    W = {}
+    W["model.visual.patch_embed.proj.weight"] = w_rand(H, patch_dim)
+    W["model.visual.patch_embed.proj.bias"] = w_bias(H)
+    W["model.visual.pos_embed.weight"] = w_rand(vcfg["_side"] ** 2, H)
+    for li in range(vcfg["depth"]):
+        b = f"model.visual.blocks.{li}."
+        W[b + "norm1.weight"] = w_rand(H)
+        W[b + "norm1.bias"] = w_rand(H)
+        W[b + "norm2.weight"] = w_rand(H)
+        W[b + "norm2.bias"] = w_rand(H)
+        W[b + "attn.qkv.weight"] = w_rand(3 * H, H)
+        W[b + "attn.qkv.bias"] = w_bias(3 * H)
+        W[b + "attn.proj.weight"] = w_rand(H, H)
+        W[b + "attn.proj.bias"] = w_bias(H)
+        W[b + "mlp.linear_fc1.weight"] = w_rand(inter, H)
+        W[b + "mlp.linear_fc1.bias"] = w_bias(inter)
+        W[b + "mlp.linear_fc2.weight"] = w_rand(H, inter)
+        W[b + "mlp.linear_fc2.bias"] = w_bias(H)
+
+    def merger(prefix, post):
+        nsize = wide if post else H
+        W[prefix + "norm.weight"] = w_rand(nsize)
+        W[prefix + "norm.bias"] = w_rand(nsize)
+        W[prefix + "linear_fc1.weight"] = w_rand(merger_h, wide)
+        W[prefix + "linear_fc1.bias"] = w_bias(merger_h)
+        W[prefix + "linear_fc2.weight"] = w_rand(H, merger_h)
+        W[prefix + "linear_fc2.bias"] = w_bias(H)
+
+    merger("model.visual.merger.", False)
+    for j in range(len(vcfg["deepstack_visual_indexes"])):
+        merger(f"model.visual.deepstack_merger_list.{j}.", True)
+    return W
+
 
 def make_text_weights():
     cfg = TEXT_CFG
@@ -707,8 +956,8 @@ def make_text_weights():
         W[b + "mlp.gate_proj.weight"] = w_rand(cfg["intermediate_size"], h)
         W[b + "mlp.up_proj.weight"] = w_rand(cfg["intermediate_size"], h)
         W[b + "mlp.down_proj.weight"] = w_rand(h, cfg["intermediate_size"])
+    W.update(make_vision_weights(VISION_CFG))
     return W
-
 
 def save_dir(sub, cfg, weights):
     d = os.path.join(FIX, sub)
@@ -717,19 +966,42 @@ def save_dir(sub, cfg, weights):
         json.dump(cfg, f, indent=2)
     save_file(weights, os.path.join(d, "model.safetensors"))
 
-
 def flat(t):
     return t.reshape(-1).tolist()
+
+def augment_tokenizer():
+    """把图像专用特殊 token 注入 tiny tokenizer（vocab 274 -> 278）。"""
+    src = os.path.join(ROOT, "tests", "fixtures", "tiny_tokenizer", "tokenizer.json")
+    with open(src) as f:
+        tok = json.load(f)
+    extra = [
+        # `<|image_pad|>` 用真实模型的占位 id（文本塔按此 id 识别图像行）。
+        ("<|image_pad|>", 151655),
+        ("<|vision_start|>", 275),
+        ("<|vision_end|>", 276),
+        ("<image1>", 277),
+    ]
+    for content, id_ in extra:
+        tok["model"]["vocab"][content] = id_
+        tok["added_tokens"].append({
+            "id": id_, "content": content, "special": True,
+            "rstrip": False, "lstrip": False, "normalized": False,
+            "single_word": False,
+        })
+    dst = os.path.join(FIX, "tokenizer.json")
+    with open(dst, "w") as f:
+        json.dump(tok, f, indent=2)
 
 
 def main():
     os.makedirs(FIX, exist_ok=True)
     os.makedirs(GOLD_DIR, exist_ok=True)
+    augment_tokenizer()
 
-    # ---- scheduler golden ----
+    # scheduler golden
     ts, sigmas = scheduler_timesteps(3, 16)
 
-    # ---- VAE fixture + golden ----
+    # VAE fixture + golden
     vae_w = make_vae_weights()
     save_dir("vae", VAE_CFG, vae_w)
 
@@ -737,7 +1009,7 @@ def main():
     lat_ref = vae_encode(vae_w, pixels, VAE_CFG)
     dec_ref = vae_decode(vae_w, lat_ref, VAE_CFG)
 
-    # ---- DiT fixture + golden ----
+    # DiT fixture + golden
     dit_w = make_dit_weights()
     save_dir("transformer", DIT_CFG, dit_w)
 
@@ -746,13 +1018,24 @@ def main():
     plan = dit_plan([(1, 2, 2)], [0, 0, 0, 0], 4, DIT_CFG["rope_theta"])
     dit_out = dit_forward(dit_w, x, ctx, 0.3, plan)
 
-    # ---- Text fixture + golden ----
+    # Text fixture + golden
     text_w = make_text_weights()
-    save_dir("text_encoder", TEXT_CFG, text_w)
+    vcfg_out = {k: v for k, v in VISION_CFG.items() if not k.startswith("_")}
+    save_dir("text_encoder", {"text_config": TEXT_CFG, "vision_config": vcfg_out},
+             text_w)
+    with open(os.path.join(FIX, "text_encoder", "preprocessor_config.json"), "w") as f:
+        json.dump(PREPROC_CFG, f, indent=2)
     ids = [1, 3, 5, 7, 9, 11]
     text_out = text_forward(text_w, ids, TEXT_CFG)
 
-    # ---- Scheduler fixture ----
+    # 视觉塔 + 图像条件编码 golden
+    vpatches = torch.randn(4, 12)
+    vmerged, vdeep = vision_forward(text_w, vpatches, VISION_CFG)
+    mm_ids = [1, IMAGE_TOKEN_ID, 3, 5]
+    mm_out = text_forward_mm(text_w, mm_ids,
+                             [((1, 2, 2), vpatches)], TEXT_CFG, VISION_CFG)
+
+    # Scheduler fixture
     os.makedirs(os.path.join(FIX, "scheduler"), exist_ok=True)
     with open(os.path.join(FIX, "scheduler", "scheduler_config.json"), "w") as f:
         json.dump(SCHED_CFG, f, indent=2)
@@ -777,6 +1060,19 @@ def main():
             "out_shape": list(dit_out.shape),
         },
         "text": {"ids": ids, "out": flat(text_out), "out_shape": list(text_out.shape)},
+        "vision": {
+            "patches": flat(vpatches),
+            "grid": list(VISION_CFG["_grid"]),
+            "merged": flat(vmerged),
+            "deepstack": [flat(d) for d in vdeep],
+        },
+        "text_image": {
+            "ids": mm_ids,
+            "grid": list(VISION_CFG["_grid"]),
+            "patches": flat(vpatches),
+            "out": flat(mm_out),
+            "out_shape": list(mm_out.shape),
+        },
         "e2e": {"height": 32, "width": 32, "steps": 2, "seed": 7,
                 "ctx": flat(ctx), "mask": [0, 0, 0, 0]},
     }
@@ -786,7 +1082,6 @@ def main():
 
     print("wrote", FIX)
     print("wrote", GOLD)
-
 
 if __name__ == "__main__":
     main()

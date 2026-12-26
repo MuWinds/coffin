@@ -12,8 +12,8 @@
 #include "test_util.hpp"
 
 #include "coffin/json.hpp"
-#include "coffin/mossimage.hpp"
-#include "coffin/qwenimage.hpp"
+#include "coffin/models/mossimage/mossimage.hpp"
+#include "coffin/models/qwenimage/qwenimage.hpp"
 #include "coffin/safetensors.hpp"
 #include "coffin/weights.hpp"
 

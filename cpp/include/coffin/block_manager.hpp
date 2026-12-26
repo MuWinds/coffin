@@ -20,9 +20,10 @@ constexpr int DEFAULT_BLOCK_SIZE = 64;
 class BlockManager {
  public:
   // Enables paging on `model` (model owns the pool), wraps it with a radix tree
-  // when `with_radix`, and returns the manager.
+  // when `with_radix`, and returns the manager. `rows` is the number of independent
+  // sequence state rows the model keeps (one per active sequence).
   static BlockManager attach(Model& model, int num_blocks, int block_size = DEFAULT_BLOCK_SIZE,
-                             int snapshots = 8, bool with_radix = true);
+                             int snapshots = 8, bool with_radix = true, int rows = 1);
 
   BlockManager(PagedKVCache& pool, std::unique_ptr<RadixCache> radix, int block_size);
   BlockManager(BlockManager&&) noexcept = default;

@@ -38,7 +38,7 @@ __device__ inline float clamp127(float v) {
   return v;
 }
 
-// ---- projection kernels ----------------------------------------------------
+// projection kernels
 
 __global__ void k_linear_dense(const float* W, const float* x, int64_t m, int64_t n,
                                int64_t k, float* out) {
@@ -66,7 +66,7 @@ __global__ void k_linear_i8(const int8_t* q, const float* scale, const float* x,
   out[idx] = acc * scale[o];
 }
 
-// ---- norm kernels -----------------------------------------------------------
+// norm kernels
 
 __global__ void k_rms_norm(const float* x, const float* gain, int64_t rows, int64_t cols,
                            float eps, float* out) {
@@ -121,7 +121,7 @@ __global__ void k_silu_mul(const float* gate, const float* up, int64_t n, float*
   out[idx] = silu_d(gate[idx]) * up[idx];
 }
 
-// ---- RoPE kernels ------------------------------------------------------------
+// RoPE kernels
 
 __global__ void k_rope(const float* src, const float* cos, const float* sin, int64_t rows,
                        int64_t heads, int64_t hd, int64_t rot, float* dst) {
@@ -167,7 +167,7 @@ __global__ void k_mrope(const float* src, const float* cos, const float* sin, in
   }
 }
 
-// ---- KV quantisation -----------------------------------------------------------
+// KV quantisation
 
 __global__ void k_kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* out_q,
                            float* out_s) {
@@ -187,7 +187,7 @@ __global__ void k_kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* o
   }
 }
 
-// ---- paged attention -------------------------------------------------------------
+// paged attention
 
 __global__ void k_attn_paged(const float* q, const float* gate, const int8_t* kc,
                              const int8_t* vc, const float* ksc, const float* vsc, int64_t n,
@@ -282,7 +282,7 @@ __global__ void k_attn_prefill(const float* q, const float* gate, const int8_t* 
   }
 }
 
-// ---- depthwise causal conv1d + SiLU ---------------------------------------------
+// depthwise causal conv1d + SiLU
 
 __global__ void k_conv1d_silu(const float* conv_w, const float* x, float* conv_state,
                               int64_t C, int64_t K, float* out) {
@@ -327,7 +327,7 @@ __global__ void k_conv_seq_state(float* conv_state, const float* x, int64_t T, i
   }
 }
 
-// ---- gated delta rule -------------------------------------------------------------
+// gated delta rule
 
 __global__ void k_delta_prologue(const float* q, const float* k, const float* v,
                                  const float* b, const float* a, const float* neg_expA,
@@ -437,7 +437,7 @@ __global__ void k_delta_commit(const float* base, const float* record, int64_t s
   }
 }
 
-// ---- launchers ------------------------------------------------------------------
+// launchers
 
 void hip_linear_dense(const float* W, const float* x, int64_t m, int64_t n, int64_t k,
                       float* out) {

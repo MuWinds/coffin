@@ -183,6 +183,92 @@ TEST(server_chat_completion_non_stream) {
   CHECK(j["usage"].contains("total_tokens"));
   CHECK(j["usage"]["prompt_tokens"].as_int() > 0);
   CHECK(j["usage"]["completion_tokens"].as_int() > 0);
+  CHECK(j["usage"].contains("reasoning_tokens"));
+}
+
+TEST(server_image_request_without_vision_is_503) {
+  TestFixture fx;
+  const std::string req =
+      R"({"messages":[{"role":"user","content":[
+        {"type":"text","text":"what"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]})";
+  int status = 0;
+  const std::string body = coffin::http_route_for_test("POST", "/v1/chat/completions", req,
+                                                       fx.engine.get(), fx.cfg, &status);
+  CHECK_EQ(status, 503);
+  const coffin::Json j = coffin::Json::parse(body);
+  CHECK(j["error"]["message"].as_string().find("vision") != std::string::npos);
+}
+
+TEST(server_image_request_with_no_vision_flag_is_503) {
+  TestFixture fx;
+  fx.cfg.vision = false;
+  const std::string req =
+      R"({"messages":[{"role":"user","content":[
+        {"type":"text","text":"what"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]})";
+  int status = 0;
+  const std::string body = coffin::http_route_for_test("POST", "/v1/chat/completions", req,
+                                                       fx.engine.get(), fx.cfg, &status);
+  CHECK_EQ(status, 503);
+  const coffin::Json j = coffin::Json::parse(body);
+  CHECK(j["error"]["message"].as_string().find("--no-vision") != std::string::npos);
+  CHECK(j["error"]["message"].as_string().find("disabled") != std::string::npos);
+}
+
+TEST(server_image_http_url_is_400) {
+  TestFixture fx;
+  const std::string req =
+      R"({"messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]})";
+  int status = 0;
+  const std::string body = coffin::http_route_for_test("POST", "/v1/chat/completions", req,
+                                                       fx.engine.get(), fx.cfg, &status);
+  CHECK_EQ(status, 400);
+  const coffin::Json j = coffin::Json::parse(body);
+  CHECK(j.contains("error"));
+}
+
+TEST(server_text_only_path_unchanged) {
+  TestFixture fx;
+  const std::string req =
+      R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":3})";
+  int status = 0;
+  const std::string body = coffin::http_route_for_test("POST", "/v1/chat/completions", req,
+                                                       fx.engine.get(), fx.cfg, &status);
+  CHECK_EQ(status, 200);
+  const coffin::Json j = coffin::Json::parse(body);
+  CHECK(j["usage"]["prompt_tokens"].as_int() > 0);
+}
+
+TEST(server_stream_include_usage_chunk) {
+  TestFixture fx;
+  const std::string req =
+      R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":3,
+         "stream":true,"stream_options":{"include_usage":true}})";
+  int status = 0;
+  const std::string body = coffin::http_route_for_test("POST", "/v1/chat/completions", req,
+                                                       fx.engine.get(), fx.cfg, &status);
+  CHECK_EQ(status, 200);
+
+  bool saw_usage_chunk = false;
+  size_t pos = 0;
+  while (true) {
+    size_t at = body.find("data: ", pos);
+    if (at == std::string::npos) break;
+    size_t end = body.find("\n\n", at);
+    std::string frame = body.substr(at + 6, (end == std::string::npos ? body.size() : end) - at - 6);
+    if (frame == "[DONE]") break;
+    const coffin::Json j = coffin::Json::parse(frame);
+    if (j.contains("usage") && j["usage"].is_object()) {
+      CHECK(j["choices"].is_array());
+      CHECK(j["choices"].items().empty());
+      CHECK(j["usage"].contains("reasoning_tokens"));
+      saw_usage_chunk = true;
+    }
+    pos = at + 6;
+  }
+  CHECK(saw_usage_chunk);
 }
 
 TEST(server_chat_bad_json) {

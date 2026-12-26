@@ -5,6 +5,8 @@
 #include "coffin/mm.hpp"
 #include "coffin/model.hpp"
 
+#include <cstdint>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -27,6 +29,7 @@ struct EngineConfig {
   int max_num_batched_tokens = 2048;
   bool graph = false;           // kept for config parity; CPU backend has no graph capture
   int spec_k = 0;               // 投机解码草稿宽度：每轮主模型校验 K+1 个 token；0 表示关闭
+  int spec_min_ctx = 0;         // 上下文达到该长度后才走投机步；0 表示总是允许（对齐 Python spec_min_ctx）
   double max_seconds = 0.0;     // per-request timeout (0 = none)
 
   // Resolves num_blocks and clamps derived fields.
@@ -42,6 +45,9 @@ struct SamplingParams {
   int top_k = 0;
   double presence_penalty = 0.0;
   double deadline = 0.0;      // absolute std::chrono::steady_clock seconds; 0 = none
+  // 确定性随机种子；0 表示用引擎级随机源播种。同一引擎内相同 seed 的两条序列各用
+  // 各自的 RNG 流，复跑同一 seed 可复现相同采样结果。
+  uint64_t seed = 0;
 };
 
 enum class SequenceStatus { WAITING, PREFILLING, RUNNING, PREEMPTED, FINISHED };
@@ -60,9 +66,15 @@ struct Sequence {
   double prefill_s = 0.0;
   SamplingParams params;
   std::vector<int> block_table;
-  int row = 0;                      // model state row assigned while active
+  // 模型状态行号；-1 表示尚未认领到行（准入时分配，结束/抢占后归还）。
+  int row = -1;
   bool has_stop_reason = false;
   std::string stop_reason;          // "length" | "eos" | "timeout"
+
+  // 调度器记账：最近一次被排进批里的步号、累计被抢占次数、最近一次被抢占的步号。
+  int last_scheduled_step = 0;
+  int preempt_count = 0;
+  int preempted_step = -1;
 
   int num_tokens() const { return static_cast<int>(token_ids.size()); }
   int num_generated() const { return static_cast<int>(token_ids.size()) - num_prompt_tokens; }
@@ -71,6 +83,9 @@ struct Sequence {
   // 该请求的多模态载荷；纯文本为 nullptr。随序列一起抢占/恢复，不跨请求共享可变状态。
   std::shared_ptr<const MMInput> mm;
 };
+
+// 采样惩罚回看窗口：最近 1024 个 token（对齐 Python Sequence.penalty_ids）。
+std::vector<int> penalty_window_ids(const Sequence& s);
 
 struct EngineEvent {
   Sequence* seq = nullptr;
@@ -112,6 +127,22 @@ class LLMEngine {
                             const SamplingParams& params,
                             std::shared_ptr<const MMInput> mm,
                             std::string* stop_reason = nullptr);
+
+  // 逐 token 回调便捷入口：每产出一个 token 就调用一次 ``on_token``；其余语义与
+  // 无回调的重载一致。回调为空时退化为普通 generate。
+  std::vector<int> generate(const std::vector<int>& prompt_tokens,
+                            const SamplingParams& params,
+                            std::function<void(int token)> on_token,
+                            std::string* stop_reason = nullptr);
+  std::vector<int> generate(const std::vector<int>& prompt_tokens,
+                            const SamplingParams& params,
+                            std::shared_ptr<const MMInput> mm,
+                            std::function<void(int token)> on_token,
+                            std::string* stop_reason = nullptr);
+
+  // 驱动引擎直到 ``seq`` 结束；只把属于该序列的 token 交给 ``on_token``，其他序列
+  // 的事件被滤掉。``seq`` 必须事先由 add_request 排入队列。
+  void stream(Sequence* seq, std::function<void(int token)> on_token);
 
   void clear_prefix_cache();
   void set_eos(const std::set<int>& eos);

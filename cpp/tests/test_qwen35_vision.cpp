@@ -7,7 +7,7 @@
 #include "test_util.hpp"
 
 #include "coffin/json.hpp"
-#include "coffin/qwen35_vision.hpp"
+#include "coffin/models/qwen35/qwen35_vision.hpp"
 #include "coffin/weights.hpp"
 
 #include <cmath>

@@ -21,7 +21,7 @@ namespace {
 constexpr float kRmsEps = 1e-6f;
 }
 
-// ---- LinearWeight ---------------------------------------------------------
+// LinearWeight
 
 LinearWeight LinearWeight::from_dense(Tensor w) {
   LinearWeight lw;
@@ -147,7 +147,7 @@ LinearWeight gemv_group(const std::vector<LinearWeight>& parts) {
   return LinearWeight::concat(parts);
 }
 
-// ---- RMSNorm --------------------------------------------------------------
+// RMSNorm
 
 RMSNorm RMSNorm::from_zero_centered(const Tensor& w) {
   RMSNorm r;
@@ -169,7 +169,7 @@ void RMSNorm::apply(const float* x, int64_t rows, float* out) const {
   backend().rms_norm(x, gain.data(), rows, width, kRmsEps, out);
 }
 
-// ---- RMSNormGated ---------------------------------------------------------
+// RMSNormGated
 
 RMSNormGated RMSNormGated::from_zero_centered(const Tensor& w) {
   RMSNormGated r;
@@ -184,7 +184,7 @@ void RMSNormGated::apply(const float* x, const float* gate, int64_t rows, float*
   backend().rms_norm_gated(x, gain.data(), gate, rows, width, kRmsEps, out);
 }
 
-// ---- TiedEmbedding --------------------------------------------------------
+// TiedEmbedding
 
 TiedEmbedding TiedEmbedding::from_weight(LinearWeight w) {
   TiedEmbedding t;

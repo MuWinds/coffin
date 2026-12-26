@@ -29,7 +29,7 @@ PagedKVCache::PagedKVCache(int n_layers, int nkv, int hd, int num_blocks,
   for (int b = num_blocks_ - 1; b >= 0; --b) free_.push_back(b);
 }
 
-// ---- block bookkeeping ----
+// block bookkeeping
 
 int PagedKVCache::alloc() {
   if (free_.empty()) throw OutOfBlocks();
@@ -94,7 +94,7 @@ void PagedKVCache::init_block(int block) {
   }
 }
 
-// ---- per-sequence slot table ----
+// per-sequence slot table
 
 int32_t* PagedKVCache::slot_row(int row) {
   return const_cast<int32_t*>(const_cast<const PagedKVCache*>(this)->slot_row(row));
@@ -135,7 +135,7 @@ int64_t PagedKVCache::slot_for(int row, int pos) const {
   return pos2slot_[static_cast<size_t>(row) * max_seq_ + pos];
 }
 
-// ---- data access ----
+// data access
 
 int8_t* PagedKVCache::k_data(int layer) {
   return const_cast<int8_t*>(const_cast<const PagedKVCache*>(this)->k_data(layer));

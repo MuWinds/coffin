@@ -18,11 +18,11 @@ class Backend {
   virtual ~Backend() = default;
   virtual const char* name() const = 0;
 
-  // ---- projection -------------------------------------------------------
+  // projection
   // out[m, N] = x[m, K] @ W^T. `w` may be dense F32 or int8-nk.
   virtual void linear(const LinearWeight& w, const float* x, int64_t m, float* out) = 0;
 
-  // ---- norms ------------------------------------------------------------
+  // norms
   // out[r, c] = x[r, c] / sqrt(mean(x[r,:]^2) + eps) * gain[c]
   virtual void rms_norm(const float* x, const float* gain, int64_t rows, int64_t cols,
                         float eps, float* out) = 0;
@@ -35,7 +35,7 @@ class Backend {
   // out[i] = silu(gate[i]) * up[i]
   virtual void silu_mul(const float* gate, const float* up, int64_t n, float* out) = 0;
 
-  // ---- RoPE -------------------------------------------------------------
+  // RoPE
   // q [rows, nh, hd], k [rows, nkv, hd]; cos/sin [rows, rotary_dim].
   // Full (non-interleaved) rotation over the first `rotary_dim` dimensions:
   // pairs (i, i + rotary_dim/2), matching coffin/ops/rope.py.
@@ -49,12 +49,12 @@ class Backend {
                            int64_t rotary_dim, const std::vector<int64_t>& sections,
                            float* q_out, float* k_out) = 0;
 
-  // ---- KV cache quantisation -------------------------------------------
+  // KV cache quantisation
   // Per-row symmetric int8: q[r, c] = round(x[r, c] / s[r]), s[r] = max(|row|)/127.
   virtual void kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* out_q,
                         float* out_s) = 0;
 
-  // ---- paged attention (single query token) -----------------------------
+  // paged attention (single query token)
   // q, gate: [nh, hd]; kpool/vpool: [num_slots, nkv, hd] int8 (slot-major);
   // kscale/vscale: [num_slots, nkv]; slots: [n] physical slots for positions
   // 0..n-1 (token n-1 is the query itself); out: [nh, hd].
@@ -67,7 +67,7 @@ class Backend {
                           int64_t nh, int64_t nkv, int64_t hd, float scale,
                           float* out) = 0;
 
-  // ---- linear-attention conv1d (causal depthwise) -----------------------
+  // linear-attention conv1d (causal depthwise)
   // conv_w: [C, K]; x: [C]; conv_state: [C, K-1] updated in place (shift left,
   // append x); out: [C] = silu(sum_j w[c, j] * window[j]) with window = state||x.
   virtual void conv1d_silu(const float* conv_w, const float* x, float* conv_state,
@@ -76,7 +76,7 @@ class Backend {
   virtual void conv1d_silu_seq(const float* conv_w, const float* x, int64_t T, int64_t C,
                                int64_t K, float* conv_state, float* out) = 0;
 
-  // ---- gated delta rule (linear attention) ------------------------------
+  // gated delta rule (linear attention)
   // Per-token head preparation (one token, T=1):
   //   q,k [num_k, dk] repeated to num_v heads; v [num_v, dv]; b,a [num_v] raw.
   //   q_out = l2norm(q) * qscale; k_out = l2norm(k); v_out = l2norm(v);
@@ -116,7 +116,7 @@ class Backend {
   virtual void delta_commit(const float* base, const float* record, int64_t steps,
                             int64_t num_v, int64_t dk, int64_t dv, float* state) = 0;
 
-  // ---- 批量 / 序列扩展（可选后端覆盖；默认回退到现有逐 token 路径）----
+  // 批量 / 序列扩展（可选后端覆盖；默认回退到现有逐 token 路径）
   // 多 token 线性投影：out[m,N] = x[m,K] @ W^T。默认直接委托 linear()，后端可在
   // 设备上走整批 GEMM 而不是逐行 GEMV。
   virtual void linear_seq(const LinearWeight& w, const float* x, int64_t m, float* out);

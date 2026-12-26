@@ -39,7 +39,7 @@ enum CxDType : int {
 extern "C" {
 #endif
 
-// ---- projection -----------------------------------------------------------
+// projection
 
 // W8A16 GEMV, int8-nk weights [N, K], fp32/bf16 activation, per-output fp32
 // scale. y = x @ W^T * scale.
@@ -52,7 +52,7 @@ int coffin_gemv_nk_dense(const void* wtn, const void* x, int x_code,
                          long long N, long long K, void* y, int threads,
                          void* stream, char* err, int errlen);
 
-// ---- 批量 GEMM（多 token prefill）-----------------------------------------
+// 批量 GEMM（多 token prefill）
 
 // 整批 GEMM：y [M, N] = x [M, K] @ W^T，int8-nk 权重，逐行 fp32 scale。
 // 与逐行 GEMV 同一数值口径，区别是一次启动覆盖 M 行，避免每 token 一次内核。
@@ -65,7 +65,7 @@ int coffin_gemm_seq_dense(const void* wtn, const void* x, int x_code,
                           long long M, long long N, long long K, void* y, int threads,
                           void* stream, char* err, int errlen);
 
-// ---- norms ---------------------------------------------------------------
+// norms
 
 int coffin_rms_norm(const void* xp, const void* wp, void* yp, int m, int n,
                     long long pitch, float eps, int code, void* stream,
@@ -79,7 +79,7 @@ int coffin_rms_norm_gated(const void* xp, const void* wp, const void* gatep,
                           void* yp, int m, int n, float eps, int code,
                           void* stream, char* errbuf, int errlen);
 
-// ---- elementwise / rope ---------------------------------------------------
+// elementwise / rope
 
 int coffin_silu_mul(const void* gatep, const void* upp, void* outp, long long rows,
                     long long width, long long g_pitch, long long u_pitch,
@@ -103,7 +103,7 @@ int coffin_kv_quant(const void* xp, void* out_qp, void* out_sp, long long m,
                     long long n, long long pitch, int code, void* stream,
                     char* errbuf, int errlen);
 
-// ---- paged attention (decode single token) --------------------------------
+// paged attention (decode single token)
 
 // Split-K style decode attention over an int8 K/V pool.
 // Pool layout: kc/vc [num_slots, nkv, hd] int8; ks/vs [num_slots, nkv] fp32;
@@ -121,7 +121,7 @@ int coffin_attn_prefill(const void* q, const void* gate, const void* kc, const v
                         const void* slots, int q_rows, int nh, int nkv, int hd,
                         int rep, float scale, void* stream, char* err, int errlen);
 
-// ---- depthwise causal conv1d + SiLU --------------------------------------
+// depthwise causal conv1d + SiLU
 
 int coffin_conv1d_silu(const void* w, const void* x, void* state, void* out,
                        int C, void* stream, char* err, int errlen);
@@ -130,7 +130,7 @@ int coffin_conv1d_silu_seq(const void* w, const void* x, void* state, void* out,
                           int T, int C, long long ldx, void* stream, char* err,
                           int errlen);
 
-// ---- gated delta rule -----------------------------------------------------
+// gated delta rule
 
 int coffin_delta_prologue(const void* q, const void* k, const void* v,
                          const void* b, const void* a, const void* neg_expA,
@@ -148,7 +148,7 @@ int coffin_delta_commit(const void* base, const void* record, void* st, int head
                        int dk, int dv, int steps, void* stream, char* err,
                        int errlen);
 
-// ---- W8A8 prefill (quant + libcublas TN + epilogue) ----------------------
+// W8A8 prefill (quant + libcublas TN + epilogue)
 
 // Per-token symmetric int8 activation quantisation (amax floor 1e-5, rn, [-127,127]).
 int coffin_quant_act_i8(const void* xp, void* out_qp, void* out_sp, long long m,
@@ -160,7 +160,7 @@ int coffin_w8a8_epilogue(const void* cp, const void* xsp, const void* wsp, void*
                          long long rows, long long cols, long long stride, int code,
                          void* stream, char* errbuf, int errlen);
 
-// ---- split-K paged decode attention --------------------------------------
+// split-K paged decode attention
 
 int coffin_attn_slice_split(const void* q, const void* kc, const void* vc,
                             const void* ks, const void* vs, const void* slots,
@@ -172,7 +172,7 @@ int coffin_attn_combine(const void* part_acc, const void* part_ml, const void* g
                         void* out, int nh, int hd, int split, void* stream, char* err,
                         int errlen);
 
-// ---- Qwen3.5 device-resident glue ops ------------------------------------
+// Qwen3.5 device-resident glue ops
 
 int coffin_embed_lookup_f32(const void* table, const void* token_ids, void* out,
                             int count, int hidden, int vocab, void* stream,
@@ -211,7 +211,7 @@ int coffin_delta_prologue_seq(const void* qkv, const void* b, const void* a,
                               int kdim, int conv_dim,
                               void* stream, char* err, int errlen);
 
-// ---- BI-V100 tuned bf16x GEMV & fused Qwen3.5 decode kernels -------------
+// BI-V100 tuned bf16x GEMV & fused Qwen3.5 decode kernels
 
 int coffin_gemv_nk_i8_bf16x(const void* wtn, const void* x_bf16, const void* scale,
                             long long N, long long K, void* y_f32, void* stream,
@@ -312,7 +312,7 @@ int coffin_attn_decode_gqa4_split(const void* q, const void* kc, const void* vc,
                                   int n, int nh, int nkv, int hd, int split,
                                   float scale, void* stream, char* err, int errlen);
 
-// ---- Prefill W8A8 / GDN / Flash-style libcublas FP16 helpers --------------
+// Prefill W8A8 / GDN / Flash-style libcublas FP16 helpers
 
 int coffin_w8a8_gu_silu_quant_i8(const void* c_i32, const void* xs_f32,
                                  const void* ws_f32, void* out_q, void* out_s,
@@ -355,7 +355,7 @@ int coffin_full_attn_prep_prefill_f16(
     const void* slots_i64, int T, int nh, int nkv, int hd, int rot,
     float eps, void* stream, char* err, int errlen);
 
-// ---- C=64 Block-Schur Tensor Core WY GDN prefill kernels ------------------
+// C=64 Block-Schur Tensor Core WY GDN prefill kernels
 
 int coffin_gdn_wy_prologue_pack_f16(
     const void* conv_out, const void* b_in, const void* a_in,
@@ -387,7 +387,7 @@ int coffin_gdn_wy_load_st_f16(const void* st, void* Sh, int n,
 int coffin_gdn_wy_store_st_f16(const void* Sh, void* st, int n,
                                void* stream, char* err, int errlen);
 
-// ---- Fused prefill norm + int8 activation quantization --------------------
+// Fused prefill norm + int8 activation quantization
 
 int coffin_rms_norm_quant_i8(const void* xp, const void* wp,
                              void* out_q, void* out_s,
@@ -410,7 +410,7 @@ int coffin_rms_norm_gated_oh_f16(
     int T, int H, int NC, int C, int D, long long gate_stride, float eps,
     void* stream, char* err, int errlen);
 
-// ---- Chunked prefill (start_pos > 0) FP16 attention helpers ---------------
+// Chunked prefill (start_pos > 0) FP16 attention helpers
 
 int coffin_softmax_causal_f16_rect(void* sc_f16, int batch, int q_rows,
                                    int k_len, int q_off,
@@ -449,7 +449,7 @@ int coffin_attn_prefill_unpack_gate_f16_pad(const void* o_f16,
                                             int T, int q_pad, int nh, int hd,
                                             void* stream, char* err, int errlen);
 
-// ---- ATG / BI-V100 NT+ldc32 prefill & zero-spin decode fusions ------------
+// ATG / BI-V100 NT+ldc32 prefill & zero-spin decode fusions
 
 int coffin_transpose_i8(const void* src, void* dst,
                         long long rows, long long cols,
@@ -477,7 +477,7 @@ int coffin_gemv_nk_i8_bf16x_add_rms(const void* wtn, const void* x_bf16,
                                     void* out_bf16, void* counter, float eps,
                                     void* stream, char* err, int errlen);
 
-// ---- ATG 4-bit dyadic group-128 decode kernels (__hfma2 FP16x2) -----------
+// ATG 4-bit dyadic group-128 decode kernels (__hfma2 FP16x2)
 
 int coffin_pack_i8_to_i4_g128(const void* w_i8, const void* row_scale,
                               void* out_w4, void* out_gs,
@@ -530,7 +530,7 @@ int coffin_add_rms_norm_to_f16(const void* addp, void* xp, const void* wp,
                                void* y_f16, int m, int n, long long pitch,
                                float eps, void* stream, char* errbuf, int errlen);
 
-// ---- Qwen4-Exp / Qwen4-35B-A3B kernels (sigmoid GDN, HC, MoE, GQA8, PLE) --
+// Qwen4-Exp / Qwen4-35B-A3B kernels (sigmoid GDN, HC, MoE, GQA8, PLE)
 
 int coffin_delta_rms_gated_sig_bf16(const void* q, const void* k, const void* v,
                                     const void* beta, const void* g, void* st,

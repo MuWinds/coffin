@@ -23,6 +23,9 @@
 
 namespace coffin {
 
+// Qwen3.5 图像占位 token（``<|image_pad|>``），与 Python 常量对齐。
+constexpr int kImageTokenId = 248056;
+
 // 一张图像在 prompt 里的绝对 ``[start, end)`` 占位 token 区间。
 using ImageSpan = std::pair<int, int>;
 
@@ -137,7 +140,7 @@ void mrope_cos_sin(int64_t t, int64_t h, int64_t w, const float* inv_freq, int h
                    const std::vector<int64_t>& sections, float* cos_out,
                    float* sin_out);
 
-// ---- 最小图像前端（可选；调用方也可直接传入 embeddings） --------------------
+// 最小图像前端（可选；调用方也可直接传入 embeddings）
 
 // 由解码后的 RGB 像素切 patch 并按 Qwen 视觉标准归一化，返回 ``[n_patches, patch_dim]``
 // 行优先，顺序与视觉塔 ``forward(pixel_values, grid_thw)`` 期望一致。
@@ -159,5 +162,13 @@ std::vector<float> pixel_values_from_rgb(const unsigned char* rgb, int width, in
 // 由图像尺寸得到单帧网格 ``(t, h, w)``，t 恒为 1；h/w 为 patch 网格行列数。
 std::vector<int> grid_from_image(int width, int height, int patch_size,
                                  int temporal_patch_size);
+
+// 把每个占位符段按对应网格展开成合并后 patch 数目的图像 token。
+//
+// 对齐 Python 处理器：单张图一个 ``<|image_pad|>`` 占位符替换成 ``t*h*w/(merge^2)``
+// 个重复占位 token。``grid_thw`` 顺序与占位段顺序一致；返回展开后的 id 序列。
+std::vector<int> expand_image_tokens(const std::vector<int>& tokens,
+                                     const std::vector<int>& grid_thw,
+                                     int image_token_id, int spatial_merge);
 
 }  // namespace coffin

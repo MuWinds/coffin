@@ -1,6 +1,7 @@
 #include "test_util.hpp"
 
 #include "coffin/protocol.hpp"
+#include "coffin/image_io.hpp"
 
 #include <string>
 #include <vector>
@@ -228,3 +229,174 @@ TEST(protocol_random_id) {
   CHECK(id.rfind("chatcmpl-", 0) == 0);
   CHECK_EQ(id.size(), std::string("chatcmpl-").size() + 24);
 }
+
+namespace {
+}  // namespace
+
+TEST(protocol_parse_text_only_untouched) {
+  Json body = Json::parse(R"({"messages":[{"role":"user","content":"hi"}]})");
+  ServerLimits limits;
+  ParsedRequest r = parse_request(body, limits);
+  CHECK(r.error.empty());
+  CHECK(r.images.empty());
+  CHECK_EQ(r.messages.size(), size_t(1));
+  CHECK_EQ(r.messages[0].content, std::string("hi"));
+}
+
+TEST(protocol_parse_image_extracted_in_order) {
+  Json body = Json::parse(
+      R"({"messages":[{"role":"user","content":[
+        {"type":"text","text":"first"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+        {"type":"text","text":"second"}]}]})");
+  ServerLimits limits;
+  ParsedRequest r = parse_request(body, limits);
+  CHECK(r.error.empty());
+  CHECK_EQ(r.images.size(), size_t(1));
+  CHECK_EQ(r.images[0].mime, std::string("image/png"));
+  CHECK(r.messages[0].content.find("first") != std::string::npos);
+  CHECK(r.messages[0].content.find("second") != std::string::npos);
+}
+
+TEST(protocol_parse_http_url_rejected) {
+  Json body = Json::parse(
+      R"({"messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]})");
+  ServerLimits limits;
+  ParsedRequest r = parse_request(body, limits);
+  CHECK(!r.error.empty());
+  CHECK(r.error.find("data:") != std::string::npos);
+  CHECK(r.images.empty());
+}
+
+TEST(protocol_parse_video_rejected) {
+  Json body = Json::parse(
+      R"({"messages":[{"role":"user","content":[
+        {"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}]}]})");
+  ServerLimits limits;
+  ParsedRequest r = parse_request(body, limits);
+  CHECK(!r.error.empty());
+  CHECK(r.error.find("video") != std::string::npos);
+}
+
+TEST(protocol_parse_system_and_assistant_image_rejected) {
+  ServerLimits limits;
+  ParsedRequest sys = parse_request(Json::parse(R"({"messages":[
+    {"role":"system","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]})"), limits);
+  CHECK(!sys.error.empty());
+  CHECK(sys.error.find("system") != std::string::npos);
+
+  ParsedRequest asst = parse_request(Json::parse(R"({"messages":[
+    {"role":"assistant","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]})"), limits);
+  CHECK(!asst.error.empty());
+  CHECK(asst.error.find("assistant") != std::string::npos);
+}
+
+TEST(protocol_parse_tool_role_image_accepted) {
+  Json body = Json::parse(R"({"messages":[
+    {"role":"tool","tool_call_id":"c1","content":[
+      {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]})");
+  ServerLimits limits;
+  ParsedRequest r = parse_request(body, limits);
+  CHECK(r.error.empty());
+  CHECK_EQ(r.images.size(), size_t(1));
+}
+
+TEST(protocol_parse_too_many_images) {
+  Json content = Json::array();
+  for (int i = 0; i < 5; ++i) {
+    Json part = Json::object();
+    part["type"] = "image_url";
+    Json iu = Json::object();
+    iu["url"] = "data:image/png;base64,AAAA";
+    part["image_url"] = iu;
+    content.push_back(part);
+  }
+  Json msg = Json::object();
+  msg["role"] = "user";
+  msg["content"] = content;
+  Json body = Json::object();
+  body["messages"] = Json::array();
+  body["messages"].push_back(msg);
+
+  ServerLimits limits;
+  ParsedRequest r = parse_request(body, limits);
+  CHECK(!r.error.empty());
+  CHECK(r.error.find("too many images") != std::string::npos);
+}
+
+TEST(protocol_plan_tool_choice_none_required_named) {
+  Json tools = Json::parse(R"([{"type":"function","function":{"name":"lookup","parameters":{}}}])");
+
+  Json none = Json::object();
+  none["tools"] = tools;
+  none["tool_choice"] = "none";
+  ToolPlan p1 = plan_tools(none);
+  CHECK(p1.tools.empty());
+  CHECK(p1.opener.empty());
+
+  Json req = Json::object();
+  req["tools"] = tools;
+  req["tool_choice"] = "required";
+  ToolPlan p2 = plan_tools(req);
+  CHECK_EQ(p2.tools.size(), size_t(1));
+  CHECK_EQ(p2.opener, std::string("<tool_call>\n"));
+
+  Json named = Json::object();
+  named["tools"] = tools;
+  Json choice = Json::object();
+  choice["type"] = "function";
+  Json fn = Json::object();
+  fn["name"] = "lookup";
+  choice["function"] = fn;
+  named["tool_choice"] = choice;
+  ToolPlan p3 = plan_tools(named);
+  CHECK_EQ(p3.tools.size(), size_t(1));
+  CHECK_EQ(p3.opener, std::string("<tool_call>\n<function=lookup>\n"));
+}
+
+TEST(protocol_plan_legacy_functions_mapping) {
+  Json body = Json::parse(R"({
+    "functions": [{"name":"lookup","parameters":{"type":"object"}}],
+    "function_call": "required"
+  })");
+  ToolPlan p = plan_tools(body);
+  CHECK_EQ(p.tools.size(), size_t(1));
+  CHECK_EQ(p.opener, std::string("<tool_call>\n"));
+}
+
+TEST(protocol_request_field_parity) {
+  Json body = Json::parse(R"({
+    "parallel_tool_calls": false,
+    "stream_options": {"include_usage": true},
+    "stop": ["\n", "STOP"],
+    "max_tokens": 32
+  })");
+  ChatCompletionRequest r = ChatCompletionRequest::from_json(body);
+  CHECK(!r.parallel_tool_calls);
+  CHECK(r.include_usage);
+  CHECK_EQ(r.stop.size(), size_t(2));
+  CHECK_EQ(r.max_tokens, 32);
+}
+
+TEST(protocol_answer_filter_think_routing_and_holdback) {
+  AnswerFilter f(true);  // prompt 已打开推理段，首段即推理
+  StreamEvent e1 = f.push("We need ");
+  StreamEvent e2 = f.push("</think>");
+  StreamEvent e3 = f.push("Paris.");
+  StreamEvent e4 = f.finish();
+  CHECK_EQ(e1.reasoning, std::string("We need "));
+  CHECK_EQ(e2.reasoning, std::string(""));
+  CHECK_EQ(e3.content, std::string("Paris."));
+  CHECK(e4.content.empty());
+
+  // 被拆开的工具标记不能漏进答案。
+  AnswerFilter g;
+  StreamEvent a = g.push("Let me check.");
+  StreamEvent b = g.push("<tool_ca");
+  StreamEvent c = g.push("ll>");
+  StreamEvent d = g.finish();
+  CHECK(a.content.find("<tool_call>") == std::string::npos);
+  CHECK((b.content + c.content + d.content).find("<tool_call>") == std::string::npos);
+}
+

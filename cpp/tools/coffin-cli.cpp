@@ -4,14 +4,19 @@
 // Mirrors entrypoints/cli/runtime.py (generate / chat / info / stream modes).
 
 #include "coffin/engine.hpp"
+#include "coffin/image_io.hpp"
+#include "coffin/mm_prep.hpp"
 #include "coffin/model.hpp"
 #include "coffin/protocol.hpp"
+#include "coffin/models/qwen35/qwen35.hpp"
 #include "coffin/server.hpp"
 #include "coffin/tokenizer.hpp"
 #include "coffin/backend_registry.hpp"
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -45,6 +50,9 @@ struct CliArgs {
   long long seed = 0;
   bool has_seed = false;
   bool help = false;
+  std::vector<std::string> images;  // --image 可重复：本地文件路径或 data URL
+  bool vision = true;               // --no-vision 关闭视觉塔，带图请求直接报错
+  bool vision_int8 = false;         // --vision-int8：视觉塔 2D 权重保留 int8
   // 并行拓扑（TP / EP / PP）；缺省全 1 即单卡。
   int tp = 1;
   int ep = 1;
@@ -66,7 +74,10 @@ void print_usage(const char* prog) {
       << "      --top-p <f>           nucleus sampling threshold (default: 1.0)\n"
       << "      --top-k <n>           top-k sampling (0 = off)\n"
       << "      --presence-penalty <f> presence penalty (default: 0.0)\n"
-      << "      --seed <n>            RNG seed (accepted; engine greedy by default)\n"
+      << "      --seed <n>            RNG seed for sampling (default 0 = random)\n"
+      << "      --image <file|data-url>  attach an image (repeatable; PNG/PPM)\n"
+      << "      --no-vision          do not load the vision tower; images are rejected\n"
+      << "      --vision-int8        keep the vision tower weights int8\n"
       << "      --system <text>       system message (chat mode)\n"
       << "      --chat                multi-turn chat: read one prompt per stdin line\n"
       << "      --stream              print tokens as they are generated\n"
@@ -183,6 +194,12 @@ int parse_args(int argc, char** argv, CliArgs& a) {
       if (!parse_int(need_value("--world"), a.world)) { std::cerr << "error: invalid --world\n"; return 2; }
     } else if (key == "--backend") {
       a.backend = need_value("--backend");
+    } else if (key == "--image" || key == "-i") {
+      a.images.push_back(need_value("--image"));
+    } else if (key == "--no-vision") {
+      a.vision = false;
+    } else if (key == "--vision-int8") {
+      a.vision_int8 = true;
     } else if (key == "-p" || key == "--prompt") {
       a.prompt = need_value("--prompt");
     } else if (key == "--system") {
@@ -274,9 +291,57 @@ coffin::SamplingParams make_sampling(const coffin::Tokenizer& tok, const CliArgs
   sp.presence_penalty = a.presence_penalty;
   sp.eos = std::set<int>(tok.eos_ids().begin(), tok.eos_ids().end());
   sp.ignore_eos = false;
-  // a.seed / a.has_seed are accepted for CLI parity; the v0.1 engine samples
-  // greedily when temperature == 0, so the seed is not wired to a sampler.
+  sp.seed = (a.has_seed && a.seed > 0) ? static_cast<uint64_t>(a.seed) : 0;
   return sp;
+}
+
+std::string mime_for_path(const std::string& path) {
+  std::string ext = std::filesystem::path(path).extension().string();
+  if (ext == ".png") return "image/png";
+  if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+  if (ext == ".ppm") return "image/x-portable-pixmap";
+  return "image/png";
+}
+
+// 把 --image 参数（本地路径或 data URL）统一成 base64 + mime 片段。
+std::vector<coffin::ImagePart> load_image_args(const std::vector<std::string>& args) {
+  std::vector<coffin::ImagePart> out;
+  for (const std::string& arg : args) {
+    if (arg.rfind("data:", 0) == 0) {
+      coffin::DataUrlMeta meta = coffin::parse_data_url(arg, 8 * 1024 * 1024);
+      out.push_back({meta.b64, meta.mime});
+      continue;
+    }
+    std::ifstream f(arg, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open image: " + arg);
+    std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(f)),
+                                     std::istreambuf_iterator<char>());
+    coffin::ImagePart img;
+    img.b64 = coffin::base64_encode(bytes);
+    img.mime = mime_for_path(arg);
+    out.push_back(std::move(img));
+  }
+  return out;
+}
+
+// 为当前 prompt 准备多模态输入；无图时返回空 mm、原样 ids。
+coffin::PreparedMM prepare_cli_mm(const std::vector<coffin::ImagePart>& images,
+                                   coffin::LLMEngine& engine, const coffin::Tokenizer& tok,
+                                   std::vector<int> ids, bool vision_enabled,
+                                   bool vision_int8) {
+  coffin::PreparedMM prepared;
+  prepared.prompt_ids = std::move(ids);
+  if (images.empty()) return prepared;
+
+  if (!vision_enabled) {
+    throw std::runtime_error("this server was started with --no-vision: image inputs are disabled");
+  }
+  coffin::Qwen35* q = dynamic_cast<coffin::Qwen35*>(&engine.model_ref());
+  if (!q || !q->has_vision()) {
+    throw std::runtime_error("this server cannot serve images (no vision tower was loaded; see --no-vision)");
+  }
+  coffin::ServerLimits limits;
+  return coffin::prepare_request_mm(images, *q, tok, prepared.prompt_ids, limits, vision_int8);
 }
 
 }  // namespace
@@ -370,6 +435,15 @@ int main(int argc, char** argv) {
 
   const coffin::SamplingParams sp = make_sampling(tok, args);
 
+  std::vector<coffin::ImagePart> images;
+  try {
+    images = load_image_args(args.images);
+  } catch (const std::exception& e) {
+    std::cerr << "error: " << e.what() << "\n";
+    return 1;
+  }
+  const std::string kImageMarker = "<|vision_start|><|image_pad|><|vision_end|>";
+
   if (args.chat) {
     std::vector<coffin::ChatMessage> msgs;
     if (!args.system.empty()) {
@@ -383,15 +457,24 @@ int main(int argc, char** argv) {
       if (line.empty()) continue;
       coffin::ChatMessage user;
       user.role = "user";
-      user.content = line;
+      user.content = images.empty() ? line : kImageMarker + line;
       msgs.push_back(user);
 
       const std::string prompt = tok.apply_chat_template(msgs, true, sc.enable_thinking, {});
-      const std::vector<int> ids = tok.encode(prompt, true);
+      std::vector<int> ids = tok.encode(prompt, true);
+
+      coffin::PreparedMM prepared;
+      try {
+        prepared = prepare_cli_mm(images, engine, tok, ids, args.vision, args.vision_int8);
+      } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 1;
+      }
+      ids = prepared.prompt_ids;
 
       std::string stop_reason;
       auto t0 = std::chrono::steady_clock::now();
-      std::vector<int> gen = engine.generate(ids, sp, &stop_reason);
+      std::vector<int> gen = engine.generate(ids, sp, prepared.mm, &stop_reason);
       auto t1 = std::chrono::steady_clock::now();
 
       const std::string text = tok.decode(gen, true);
@@ -423,10 +506,20 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  const std::vector<int> ids = tok.encode(prompt, true);
+  std::string mm_prompt = prompt;
+  if (!images.empty()) mm_prompt = kImageMarker + prompt;
+  std::vector<int> ids = tok.encode(mm_prompt, true);
+  coffin::PreparedMM prepared;
+  try {
+    prepared = prepare_cli_mm(images, engine, tok, ids, args.vision, args.vision_int8);
+  } catch (const std::exception& e) {
+    std::cerr << "error: " << e.what() << "\n";
+    return 1;
+  }
+  ids = prepared.prompt_ids;
 
   if (args.stream) {
-    coffin::Sequence* seq = engine.add_request(ids, sp);
+    coffin::Sequence* seq = engine.add_request(ids, sp, prepared.mm);
     size_t generated = 0;
     const auto t0 = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point t_first{};
@@ -459,7 +552,7 @@ int main(int argc, char** argv) {
 
   std::string stop_reason;
   auto t0 = std::chrono::steady_clock::now();
-  std::vector<int> gen = engine.generate(ids, sp, &stop_reason);
+  std::vector<int> gen = engine.generate(ids, sp, prepared.mm, &stop_reason);
   auto t1 = std::chrono::steady_clock::now();
 
   const std::string text = tok.decode(gen, true);

@@ -56,7 +56,7 @@ Backend& backend() { return g_backend != nullptr ? *g_backend : g_cpu_backend; }
 
 void set_backend(Backend* b) { g_backend = b; }
 
-// ---- projection -----------------------------------------------------------
+// projection
 
 void CpuBackend::linear(const LinearWeight& w, const float* x, int64_t m, float* out) {
   if (w.n <= 0 || w.k <= 0) return;
@@ -113,7 +113,7 @@ void CpuBackend::linear(const LinearWeight& w, const float* x, int64_t m, float*
   }
 }
 
-// ---- norms ----------------------------------------------------------------
+// norms
 
 void CpuBackend::rms_norm(const float* x, const float* gain, int64_t rows, int64_t cols,
                            float eps, float* out) {
@@ -157,7 +157,7 @@ void CpuBackend::silu_mul(const float* gate, const float* up, int64_t n, float* 
   for (int64_t i = 0; i < n; ++i) out[i] = silu_f32(gate[i]) * up[i];
 }
 
-// ---- RoPE -----------------------------------------------------------------
+// RoPE
 
 void CpuBackend::rope_apply(const float* q, const float* k, const float* cos,
                             const float* sin, int64_t rows, int64_t nh, int64_t nkv,
@@ -209,7 +209,7 @@ void CpuBackend::mrope_apply(const float* q, const float* k, const float* cos,
   }
 }
 
-// ---- KV cache quantisation ------------------------------------------------
+// KV cache quantisation
 
 void CpuBackend::kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* out_q,
                           float* out_s) {
@@ -230,7 +230,7 @@ void CpuBackend::kv_quant(const float* x, int64_t rows, int64_t cols, int8_t* ou
   }
 }
 
-// ---- paged attention ------------------------------------------------------
+// paged attention
 
 void CpuBackend::attn_paged(const float* q, const float* gate, const int8_t* kpool,
                             const int8_t* vpool, const float* kscale, const float* vscale,
@@ -272,7 +272,7 @@ void CpuBackend::attn_paged(const float* q, const float* gate, const int8_t* kpo
   }
 }
 
-// ---- depthwise causal conv1d + SiLU ---------------------------------------
+// depthwise causal conv1d + SiLU
 
 void CpuBackend::conv1d_silu(const float* conv_w, const float* x, float* conv_state,
                              int64_t C, int64_t K, float* out) {
@@ -310,7 +310,7 @@ void CpuBackend::conv1d_silu_seq(const float* conv_w, const float* x, int64_t T,
   }
 }
 
-// ---- gated delta rule -----------------------------------------------------
+// gated delta rule
 
 void CpuBackend::delta_prologue(const float* q, const float* k, const float* v,
                                 const float* b, const float* a, const float* neg_expA,

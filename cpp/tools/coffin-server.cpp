@@ -30,6 +30,15 @@ struct ServerArgs {
   int default_max_tokens = 1024;
   bool enable_thinking = false;
   bool verbose = false;
+  bool vision = true;
+  bool vision_int8 = false;
+  int max_images = 4;
+  int max_image_bytes = 8 * 1024 * 1024;
+  int max_image_total_bytes = 16 * 1024 * 1024;
+  int max_decode_pixels = 16 * 1024 * 1024;
+  int image_min_pixels = 65536;
+  int image_max_pixels = 1048576;
+  double max_seconds = 0.0;
   bool help = false;
   int tp = 1;
   int ep = 1;
@@ -61,6 +70,17 @@ void print_usage(const char* prog) {
       << "                            default completion tokens (default: 1024)\n"
       << "      --enable-thinking     enable the model reasoning segment\n"
       << "      --verbose             verbose logging\n"
+      << "      --no-vision           disable image input handling\n"
+      << "      --vision-int8         request int8 vision tower weights when available\n"
+      << "      --max-images <n>      max images per request (default: 4)\n"
+      << "      --max-image-bytes <n> max decoded bytes per image (default: 8 MiB)\n"
+      << "      --max-image-total-bytes <n>\n"
+      << "                            max total base64 bytes per request (default: 16 MiB)\n"
+      << "      --max-decode-pixels <n>\n"
+      << "                            max decoded pixels per image (default: 16M)\n"
+      << "      --image-min-pixels <n> / --image-max-pixels <n>\n"
+      << "                            Qwen3-VL image resize bounds (default: 65536 / 1048576)\n"
+      << "      --max-seconds <f>     per-request timeout (0 = none)\n"
       << "Parallelism (TP / EP / PP; env COFFIN_TP/COFFIN_EP/COFFIN_PP/COFFIN_RANK/COFFIN_WORLD):\n"
       << "      --tp <n>              tensor parallel degree (default: 1)\n"
       << "      --ep <n>              expert parallel degree (default: 1)\n"
@@ -205,6 +225,31 @@ int parse_args(int argc, char** argv, ServerArgs& a) {
       a.enable_thinking = true;
     } else if (key == "--verbose") {
       a.verbose = true;
+    } else if (key == "--no-vision") {
+      a.vision = false;
+    } else if (key == "--vision-int8") {
+      a.vision_int8 = true;
+    } else if (key == "--max-images") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--max-images");
+      if (!parse_int(value, a.max_images)) { std::cerr << "error: invalid --max-images\n"; return 2; }
+    } else if (key == "--max-image-bytes") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--max-image-bytes");
+      if (!parse_int(value, a.max_image_bytes)) { std::cerr << "error: invalid --max-image-bytes\n"; return 2; }
+    } else if (key == "--max-image-total-bytes") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--max-image-total-bytes");
+      if (!parse_int(value, a.max_image_total_bytes)) { std::cerr << "error: invalid --max-image-total-bytes\n"; return 2; }
+    } else if (key == "--max-decode-pixels") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--max-decode-pixels");
+      if (!parse_int(value, a.max_decode_pixels)) { std::cerr << "error: invalid --max-decode-pixels\n"; return 2; }
+    } else if (key == "--image-min-pixels") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--image-min-pixels");
+      if (!parse_int(value, a.image_min_pixels)) { std::cerr << "error: invalid --image-min-pixels\n"; return 2; }
+    } else if (key == "--image-max-pixels") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--image-max-pixels");
+      if (!parse_int(value, a.image_max_pixels)) { std::cerr << "error: invalid --image-max-pixels\n"; return 2; }
+    } else if (key == "--max-seconds") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--max-seconds");
+      try { a.max_seconds = std::stod(value); } catch (...) { std::cerr << "error: invalid --max-seconds\n"; return 2; }
     } else if (key == "--tp") {
       if (value.empty()) value = next_arg(argc, argv, i, "--tp");
       if (!parse_int(value, a.tp)) { std::cerr << "error: invalid --tp\n"; return 2; }
@@ -267,6 +312,15 @@ int main(int argc, char** argv) {
   cfg.default_max_tokens = args.default_max_tokens;
   cfg.enable_thinking = args.enable_thinking;
   cfg.verbose = args.verbose;
+  cfg.vision = args.vision;
+  cfg.vision_int8 = args.vision_int8;
+  cfg.max_images = args.max_images;
+  cfg.max_image_bytes = args.max_image_bytes;
+  cfg.max_image_total_bytes = args.max_image_total_bytes;
+  cfg.max_decode_pixels = args.max_decode_pixels;
+  cfg.image_min_pixels = args.image_min_pixels;
+  cfg.image_max_pixels = args.image_max_pixels;
+  cfg.max_seconds = args.max_seconds;
   cfg.parallel.tp = args.tp;
   cfg.parallel.ep = args.ep;
   cfg.parallel.pp = args.pp;

@@ -33,6 +33,16 @@ struct ServerConfig {
   int default_max_tokens = 1024;
   bool verbose = false;
 
+  // 多模态图像开关与限额（对齐 Python serving 默认值）。
+  bool vision = true;
+  bool vision_int8 = false;
+  int max_images = 4;
+  int max_image_bytes = 8 * 1024 * 1024;
+  int max_image_total_bytes = 16 * 1024 * 1024;
+  int max_decode_pixels = 16 * 1024 * 1024;
+  int image_min_pixels = 65536;
+  int image_max_pixels = 1048576;
+
   // 并行拓扑（TP / EP / PP）；默认单卡。缺省路径会再读环境变量。
   ParallelConfig parallel;
 

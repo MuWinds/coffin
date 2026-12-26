@@ -36,19 +36,19 @@ cpp/build/bin/bench_backend                                         # 后端性�
   * 选择方式：CLI/server 的 `--backend cpu|hip|corex`，或环境变量 `COFFIN_BACKEND`（默认 `cpu`）。
     未编入的加速后端会返回清晰报错并列出可用后端。
 * **模型族**（`coffin/models/` 全部四族均已移植到 C++）：
-  * **Qwen3.5**（`qwen35.hpp` / `qwen35.cpp`）：GDN 线性注意力 + GQA 全注意力 + partial RoPE + output gate；
+  * **Qwen3.5**（`include/coffin/models/qwen35/qwen35.hpp` / `src/models/qwen35/qwen35.cpp`）：GDN 线性注意力 + GQA 全注意力 + partial RoPE + output gate；
     稠密与 **MoE**（router top-k、shared expert、routed experts）前向、tied/untied `lm_head`；
     模型侧 **MTP**（`has_mtp()` / `mtp_step()` / 校验多 token logits 与 hidden）+ 引擎单流
-    **投机解码**闭环（`--spec-k`）与独立 **VisionTower**（`qwen35_vision.hpp`）。
-  * **Qwen4-Exp**（`qwen4exp.hpp` / `qwen4exp.cpp`，架构键 `qwen4exp`）：config、GatedResidual 多流残差、
+    **投机解码**闭环（`--spec-k`）与独立 **VisionTower**（`include/coffin/models/qwen35/qwen35_vision.hpp`）。
+  * **Qwen4-Exp**（`include/coffin/models/qwen4exp/qwen4exp.hpp` / `src/models/qwen4exp/qwen4exp.cpp`，架构键 `qwen4exp`）：config、GatedResidual 多流残差、
     分组零中心 RMSNorm、GDN、全注意力、MoE、RoPE、PagedKVCache、线性状态 snapshot/restore；已注册到
     `create_model()`。现状：主链路完成并通过 tiny golden；带 MTP 草稿头装载（稠密 GQA 回退，缺权重清晰报错）；
     QSA 稀疏 indexer、ngram/PLE、vision 未实现（注意力走稠密 GQA 回退）。
-  * **Qwen-Image-2.1**（`qwenimage.hpp` + `qwenimage/*.hpp`）：FlowMatch 调度器、文本塔（纯文本）、
+  * **Qwen-Image-2.1**（`include/coffin/models/qwenimage/qwenimage.hpp` + 同目录 `*.hpp`）：FlowMatch 调度器、文本塔（纯文本）、
     32 层 single-stream DiT、VAE 编解码、`Pipeline::t2i()` 端到端（含内置 BPE 分词）、`i2i` 简化路径、
     最小 PNG/PPM 图像 IO；`coffin-qwenimage` CLI。已支持多分片 safetensors（`index.json` + glob）、
     `model.` 前缀别名、tokenizer 多路径回退、负向提示/CFG 双分支。缺口：Qwen3-VL 视觉塔/patch merger/图像槽位。
-  * **MOSS-Image**（`mossimage*.hpp`）：FlowMatch V2 调度器、TextTower、adaLN DiT、FLUX.2 VAE 解码器、
+  * **MOSS-Image**（`include/coffin/models/mossimage/mossimage*.hpp`）：FlowMatch V2 调度器、TextTower、adaLN DiT、FLUX.2 VAE 解码器、
     `Pipeline` 出图与 PNG/PPM 图像 IO；`coffin-mossimage` CLI。已支持多分片加载、`model.` 前缀别名、
     `skip_layer` 真跳过（uncond 分支跳块）、`multistep2` 二阶采样器、tokenizer 多路径回退。
 * **权重**：直接读 BF16/F16/F32 safetensors；`int8-nk`（每输出行一个 fp32 scale 的对称 int8）
@@ -125,10 +125,14 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
   '{"model":"qwen","messages":[{"role":"user","content":"你好"}],"stream":true}'
 ```
 
-路由：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（`stream: true` 走 SSE）。
+路由：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（`stream: true` 走 SSE，
+支持 `image_url` data URL 多模态输入、tool_calls 流式增量、`stream_options.include_usage`、
+`tool_choice`、legacy `functions`、思考段分离与 reasoning_tokens 统计）。
 其它参数：`--backend`、`--quant/--no-quant`、`--prefix-cache/--no-prefix-cache`、`--num-blocks`、
 `--block-size`、`--max-num-seqs`、`--spec-k`、`--tp/--ep/--pp/--rank/--world`、
-`--default-max-tokens`、`--enable-thinking`、`--verbose`。
+`--default-max-tokens`、`--enable-thinking`、`--verbose`、`--no-vision`、`--vision-int8`、
+`--max-images`、`--max-image-bytes`、`--max-image-total-bytes`、`--max-decode-pixels`、
+`--image-min-pixels`、`--image-max-pixels`、`--max-seconds`。
 
 ### coffin-quantize
 
@@ -149,7 +153,9 @@ cpp/build/bin/coffin-qwenimage -m .\Qwen-Image-2.1 --prompt "a red fox in snow" 
     [--negative "blurry"] [--guidance 3.0]
 cpp/build/bin/coffin-mossimage -m .\MOSS-Image --prompt "a cat" `
     --height 512 --width 512 --steps 20 --seed 7 --guidance 3.0 `
-    [--solver euler|multistep2] [--skip-layer 22] --out cat.png
+    [--solver euler|multistep2] [--skip-layer 22] [--no-cfg-cache] `
+    [--no-vae] [--fake-text] `
+    [--verbose] [--device cpu] --out cat.png
 ```
 
 输出格式按 `--out` 扩展名选择 `.png`（内置 zlib stored 块 + CRC32/Adler32）或 `.ppm`。
@@ -192,16 +198,20 @@ std::string text = tok.decode(out, /*skip_special=*/true);
 
 ### 多模态（图像）接入
 
-C++ 侧的图像输入值类型在 `include/coffin/mm.hpp`（实现 `src/mm.cpp`），与 Python
-`utils/mm_input.py` 对齐。一个带图请求由以下部分描述：
+C++ 侧的图像输入值类型在 `include/coffin/mm.hpp` / `include/coffin/mm_prep.hpp` / `include/coffin/image_io.hpp`
+（实现 `src/mm.cpp` / `src/mm_prep.cpp` / `src/image_io.cpp`），与 Python `utils/mm_input.py` 对齐。一个带图请求由以下部分描述：
 
 * `MMInput::embeds`：`[n_image_tokens, hidden]` 视觉塔嵌入（行主序），按 prompt 绝对位置排列；
 * `MMInput::positions`：`[3, prompt_len]` 三维 mRoPE 位置（T/H/W 三轴）；
 * `MMInput::rope_delta`：`max(pos)+1-prompt_len`，解码阶段旋转表下标叠加该偏移；
 * `MMInput::digest` / `MMInput::spans`：内容 digest 与每张图的绝对占位区间；
 * 辅助函数：`find_image_spans`、`mrope_positions`、`image_digest`、`media_id_for`、
-  `media_ids`、`make_mm`、`slice_embeds`、`mrope_cos_sin`；可选前端
-  `pixel_values_from_rgb` / `grid_from_image`。
+  `media_ids`、`make_mm`、`slice_embeds`、`mrope_cos_sin`、`expand_image_tokens`；
+  `pixel_values_from_rgb` / `grid_from_image` 与 `mm_prep` 请求级编排（data URL/Png/PPM 解码、
+  min/max pixels 缩放补边、归一化、Qwen35 视觉塔权重懒加载 → `MMInput`）。
+
+`coffin-cli --image <path|data-url>`（可重复）与 `coffin-server` 的 OpenAI `image_url` data URL
+（数量/字节/像素限额校验，无视觉塔模型返回 503）均走同一预处理链路。
 
 调度语义：
 
@@ -211,9 +221,14 @@ C++ 侧的图像输入值类型在 `include/coffin/mm.hpp`（实现 `src/mm.cpp`
   跨块边界的图像 token 注入、mRoPE 位置、rope_delta 与线性状态快照保持一致。
 * 前缀缓存键用 digest 派生的媒体 id 给块键加盐：两张占位 token 相同但内容不同的图片不会命中同一前缀。
 * `Qwen35` 前向在占位位置覆盖文本嵌入，全注意力层按三轴 mRoPE 旋转；无 mm 时走原一维 RoPE 路径，
-  逐位/数值不变。`Qwen4Exp` 收到 mm 输入会抛出清晰的“尚未移植”错误。
+  逐位/数值不变。模型自带 `has_vision()` / `enable_vision()` / `image_embeds()`，可从 checkpoint 懒加载
+  `model.visual.*` 权重。`Qwen4Exp` 已接通 MM 文本侧占位注入、三维 mRoPE 与图像嵌入；视觉塔前向见
+  `Qwen4Exp` 的视觉塔接口。
+* 引擎支持 `max_num_seqs>1` 的按序列行隔离（`BlockManager::attach(..., rows)` + `Sequence.row`），
+  采样支持 `SamplingParams.seed`（0 为随机）与最近 1024 token 的 presence penalty 窗口；
+  投机解码仅在贪心采样（temperature<=0）且上下文长度满足阈值时启用。
 * 投机解码（`spec_k>0`）需要单流与带 `mtp.*` 的 checkpoint；带图请求在投机开启时自动退回普通解码。
-  批量投机、MTP 与 TP/EP/PP 叠加、MTP prompt 预填暂未实现。
+  批量投机、MTP 与 TP/EP/PP 叠加、多 microbatch 流水暂未实现。
 
 ### 分布式并行（TP / EP / PP）
 
@@ -232,10 +247,9 @@ PP 按层区间切 stage 并在前向用 `relay_send/relay_recv` 接力激活。
 
 已知限制：
 
-* 文本模型暂不自带 ViT 权重加载；调用方先用 `VisionTower` 跑出嵌入（或直接构造嵌入），再通过
-  `MMInput` 传入。内置的 `pixel_values_from_rgb` 只做整图切片 + 归一化，不含按长宽比 resize、
-  补边、多帧堆叠等 processor 预处理；CLI/server 尚未开放图片输入字段。
-* mRoPE 频率分段取默认 `(11,11,10)`；如 checkpoint 配置了自定义 `mrope_section`，需在模型侧读取。
+* 图像解码仅支持 PNG（stored deflate）与 PPM P6；WebP/JPEG/BMP 在协议校验层会报
+  `unsupported image format`。图像缩放在 C++ 侧用双线性（Python 参考用 PIL BICUBIC）。
+* mRoPE 频率分段取配置值或默认 `(11,11,10)`；checkpoint 的自定义 `mrope_section` 会被模型读取。
 
 ## 与 Python 实现的数值口径差异
 
@@ -249,10 +263,12 @@ PP 按层区间切 stage 并在前向用 `relay_send/relay_recv` 接力激活。
 
 ## 测试
 
-`cpp/build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **178** 条用例：
+`cpp/build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **225** 条用例：
 核心/JSON/dtype/tensor、全部 CPU 算子（对照 Python golden）、safetensors/int8 量化/权重加载（含多分片
-`index.json` 与前缀别名）、分页 KV 缓存/基数树/块管理、LLMEngine 调度与采样、Qwen3.5 稠密/MoE/Vision/MTP（golden）、
-多模态输入辅助函数与引擎端到端（注入区分、分块/整段一致、digest 前缀隔离、重复一致、纯文本回归）、
-投机解码校验闭环（Qwen3.5/Qwen4-Exp 调度，贪心一致性）、TP/EP/PP 配置/集合通信/单维与组合数值等价、
-Qwen4-Exp（golden）、Qwen-Image 与 MOSS-Image 各模块（golden + 端到端小图 + 层跳过/二阶采样/CFG 路径）、
-分词/对话协议/OpenAI 路由、后端选择。
+`index.json` 与前缀别名）、分页 KV 缓存/基数树/块管理、LLMEngine 调度与采样（含多行隔离、seed、1024 惩罚窗口、
+调度公平性/抢占）、Qwen3.5 稠密/MoE/Vision（独立塔 + 模型内集成）/MTP（golden）、
+多模态输入辅助函数与图像 IO/预处理/占位展开、引擎端到端（注入区分、分块/整段一致、digest 前缀隔离、重复一致、纯文本回归）、
+投机解码校验闭环（Qwen3.5/Qwen4-Exp 调度，贪心一致性、温度守卫）、TP/EP/PP 配置/集合通信/单维与组合数值等价、
+Qwen4-Exp（golden + PLE/QSA/视觉塔冒烟）、Qwen-Image（视觉塔/i2i/文本/VAE/DiT golden）与 MOSS-Image
+（golden + 端到端小图 + 层跳过/二阶采样/CFG 路径 + fake-text/no-vae 等新特性）、
+分词/对话协议/OpenAI 路由（流式分片/工具调用/多模态）、后端选择。

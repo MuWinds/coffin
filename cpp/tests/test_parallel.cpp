@@ -9,7 +9,7 @@
 #include "coffin/engine.hpp"
 #include "coffin/model.hpp"
 #include "coffin/parallel.hpp"
-#include "coffin/qwen35.hpp"
+#include "coffin/models/qwen35/qwen35.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -119,9 +119,7 @@ constexpr int kSteps = 12;
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
 // 配置校验
-// ---------------------------------------------------------------------------
 
 TEST(parallel_config_default_is_single) {
   ParallelConfig c;
@@ -148,9 +146,7 @@ TEST(parallel_config_rejects_bad_composition) {
   CHECK(make_cfgs(2, 1, 1, 2)[0].valid(nullptr));
 }
 
-// ---------------------------------------------------------------------------
 // 集合通信
-// ---------------------------------------------------------------------------
 
 TEST(collectives_all_reduce_sum) {
   auto cfgs = make_cfgs(2, 2, 1, 1);
@@ -210,9 +206,7 @@ TEST(collectives_barrier_rendezvous) {
   });
 }
 
-// ---------------------------------------------------------------------------
 // TP：张量并行数值等价
-// ---------------------------------------------------------------------------
 
 TEST(tp_dense_equivalence) {
   const std::string dir = fixture_dir("tiny_qwen35");
@@ -248,9 +242,7 @@ TEST(tp_moe_equivalence) {
   CHECK_VEC_NEAR(out[0].logits, ref_res.logits, 1e-4f);
 }
 
-// ---------------------------------------------------------------------------
 // EP：专家并行数值等价（含空选区 / 负载不均不崩）
-// ---------------------------------------------------------------------------
 
 TEST(ep_moe_equivalence) {
   const std::string dir = fixture_dir("tiny_qwen35_moe");
@@ -268,9 +260,7 @@ TEST(ep_moe_equivalence) {
   CHECK_VEC_NEAR(out[1].logits, ref_res.logits, 1e-2f);
 }
 
-// ---------------------------------------------------------------------------
 // PP：流水线并行数值等价
-// ---------------------------------------------------------------------------
 
 TEST(pp_dense_equivalence) {
   const std::string dir = fixture_dir("tiny_qwen35");
@@ -361,9 +351,7 @@ TEST(tp_ep_pp_combo_equivalence) {
   }
 }
 
-// ---------------------------------------------------------------------------
 // 与 LLMEngine 生成流程接通（TP=2 世界内各 rank 引擎锁步生成）
-// ---------------------------------------------------------------------------
 
 TEST(engine_tp_integration) {
   const std::string dir = fixture_dir("tiny_qwen35");

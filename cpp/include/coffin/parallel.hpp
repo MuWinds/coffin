@@ -123,9 +123,7 @@ class CommWorld {
 CommContext* current_comm();
 void set_current_comm(CommContext* ctx);
 
-// ---------------------------------------------------------------------------
 // 权重切分辅助（供模型构建在加载后按拓扑切分）
-// ---------------------------------------------------------------------------
 
 class LinearWeight;
 class Tensor;

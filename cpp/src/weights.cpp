@@ -23,10 +23,8 @@ namespace coffin {
 
 namespace {
 
-// ---------------------------------------------------------------------------
 // Minimal SHA-256 (FIPS 180-4), used only for the config.json digest recorded
 // in quant_index.json. No third-party crypto dependency.
-// ---------------------------------------------------------------------------
 
 const uint32_t SHA256_K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
@@ -144,9 +142,7 @@ bool matches_any_prefix(const std::string& key, const std::vector<std::string>& 
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
 // Quantisation policy
-// ---------------------------------------------------------------------------
 
 bool should_quantize_tensor(const std::string& key, const std::vector<int64_t>& shape,
                             DType dtype) {
@@ -171,9 +167,7 @@ bool should_quantize_tensor(const std::string& key, const std::vector<int64_t>& 
   return true;
 }
 
-// ---------------------------------------------------------------------------
 // Quant index
-// ---------------------------------------------------------------------------
 
 bool is_quantized_dir(const std::string& model_dir) {
   std::error_code ec;
@@ -251,9 +245,7 @@ QuantIndex read_quant_index(const std::string& model_dir) {
   return idx;
 }
 
-// ---------------------------------------------------------------------------
 // WeightStore
-// ---------------------------------------------------------------------------
 
 bool WeightStore::has(const std::string& name) const {
   return dense_.count(name) > 0 || quant_.count(name) > 0;
@@ -343,9 +335,7 @@ std::vector<std::string> WeightStore::keys() const {
 
 size_t WeightStore::size() const { return dense_.size() + quant_.size(); }
 
-// ---------------------------------------------------------------------------
 // Loading
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -489,9 +479,7 @@ WeightStore load_weights(const std::string& model_dir, bool quantize,
   return store;
 }
 
-// ---------------------------------------------------------------------------
 // Offline pre-quantisation
-// ---------------------------------------------------------------------------
 
 int quantize_checkpoint_dir(const std::string& src_dir, const std::string& out_dir,
                             bool include_vision, int shard_bytes) {

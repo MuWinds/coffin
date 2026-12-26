@@ -33,7 +33,7 @@ import sys as _sys
 _sys.path.insert(0, os.path.abspath(os.path.join(CPP_ROOT, "..")))
 import backends.reference as _ref
 
-# ---- tiny dimensions ---------------------------------------------------------
+# tiny dimensions
 TEXT = dict(
     hidden=16, nh=2, nkv=2, hd=8, nk=2, nv=2, dk=8, dv=8, inter=32,
     partial=0.5, theta=10000.0, eps=1e-6,
@@ -48,10 +48,8 @@ VAE = dict(groups=4, z_ch=16, mid=16, out_ch=3)
 
 rng = torch.Generator().manual_seed(SEED)
 
-
 def randn(shape, scale=0.05):
     return (torch.randn(shape, generator=rng) * scale).to(torch.float32)
-
 
 def save_safetensors(path, weights):
     """weights: {name: (torch tensor, dtype)}. Dtype f32 or u8."""
@@ -74,20 +72,17 @@ def save_safetensors(path, weights):
     with open(path, "wb") as f:
         f.write(out)
 
-
-# ---- reference ops ----------------------------------------------------------
+# reference ops
 
 def rms(x, gain, eps=1e-6):
     var = x.pow(2).mean(-1, keepdim=True)
     return x * torch.rsqrt(var + eps) * gain
-
 
 def situ(gate, up):
     """Native MOSS ``situ`` (moss.cu): a(g)=4*tanh(g/4)*σ(g), b(u)=25*tanh(u/25)."""
     a = 4.0 * torch.tanh(gate * 0.25) * torch.sigmoid(gate)
     b = 25.0 * torch.tanh(up * 0.04)
     return a * b
-
 
 def groupnorm(x, gamma, beta, groups, eps=1e-6, silu=False):
     C, H, W = x.shape
@@ -102,19 +97,16 @@ def groupnorm(x, gamma, beta, groups, eps=1e-6, silu=False):
         y = y * torch.sigmoid(y)
     return y
 
-
 def conv2d(x, w, b, stride=1, pad=1):
     # x [C,H,W], w [cout,C,kh,kw]
     x4 = x.unsqueeze(0)
     y = torch.nn.functional.conv2d(x4, w, bias=b, stride=stride, padding=pad)
     return y.squeeze(0)
 
-
 def upsample2x(x):
     return torch.nn.functional.interpolate(x.unsqueeze(0), scale_factor=2.0, mode="nearest").squeeze(0)
 
-
-# ---- text tower reference ---------------------------------------------------
+# text tower reference
 
 def text_reference(ids, weights, cfg):
     S = len(ids)
@@ -200,8 +192,7 @@ def text_reference(ids, weights, cfg):
 
     return _ref._rms_norm(x, zc(weights["final"]), 0, cfg["eps"])
 
-
-# ---- DiT reference ----------------------------------------------------------
+# DiT reference
 
 def dit_reference(latent, sigma, ctx, weights, cfg):
     dim, ffn = cfg["dim"], cfg["ffn"]
@@ -324,8 +315,7 @@ def dit_reference(latent, sigma, ctx, weights, cfg):
     vel = yh @ weights["fl"].T
     return vel.T.reshape(ch, H, W)
 
-
-# ---- VAE reference ------------------------------------------------------------
+# VAE reference
 
 def vae_reference(z, weights, cfg):
     # pipeline.decode denorms the latent (BN running mean/var) BEFORE unpatch,
@@ -381,8 +371,7 @@ def vae_reference(z, weights, cfg):
     out = conv2d(gn, weights["out"]["w"], weights["out"]["b"], pad=1)
     return out.unsqueeze(0)
 
-
-# ---- fixture builders ---------------------------------------------------------
+# fixture builders
 
 def build_text_fixture():
     layers = []
@@ -480,7 +469,6 @@ def build_text_fixture():
     with open(os.path.join(FIX_ROOT, "text_encoder", "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
     return weights
-
 
 def build_dit_fixture():
     W = {}
@@ -584,10 +572,8 @@ def build_dit_fixture():
         json.dump(cfg, f, indent=2)
     return W
 
-
 def convpair(cin, cout, k=3):
     return dict(w=randn((cout, cin, k, k)), b=randn((cout,)))
-
 
 def build_vae_fixture():
     W = {}
@@ -659,8 +645,7 @@ def build_vae_fixture():
         json.dump(cfg, f, indent=2)
     return W
 
-
-# ---- main --------------------------------------------------------------------
+# main
 
 def build_schedule(count, total=1000, shift=5.0, training_shift=1.0):
     """Nearest-grid FlowMatch sigmas, mirroring models/mossimage/sample.py Scheduler.
@@ -684,7 +669,6 @@ def build_schedule(count, total=1000, shift=5.0, training_shift=1.0):
     sigmas = np.concatenate((picked[keep], np.zeros(1))).astype(np.float32)
     timesteps = (sigmas[:-1] * np.float32(total)).astype(np.float32)
     return sigmas.tolist(), timesteps.tolist()
-
 
 def main():
     tw = build_text_fixture()
@@ -754,7 +738,6 @@ def main():
     with open(os.path.join(GOLDEN_DIR, "mossimage_tiny_golden.json"), "w") as f:
         json.dump(golden, f)
     print("wrote", os.path.join(GOLDEN_DIR, "mossimage_tiny_golden.json"))
-
 
 if __name__ == "__main__":
     main()

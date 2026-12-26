@@ -9,7 +9,7 @@
 
 #include "coffin/json.hpp"
 #include "coffin/model.hpp"
-#include "coffin/qwen4exp.hpp"
+#include "coffin/models/qwen4exp/qwen4exp.hpp"
 
 #include <cmath>
 #include <memory>
