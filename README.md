@@ -272,3 +272,7 @@ PP 按层区间切 stage 并在前向用 `relay_send/relay_recv` 接力激活。
 Qwen4-Exp（golden + PLE/QSA/视觉塔冒烟）、Qwen-Image（视觉塔/i2i/文本/VAE/DiT golden）与 MOSS-Image
 （golden + 端到端小图 + 层跳过/二阶采样/CFG 路径 + fake-text/no-vae 等新特性）、
 分词/对话协议/OpenAI 路由（流式分片/工具调用/多模态）、后端选择。
+
+## 许可证
+
+本项目以 [MIT License](LICENSE) 开源，Copyright (c) 2026 MuWinds。
