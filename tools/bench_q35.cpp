@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   coffin::Tokenizer tok = coffin::Tokenizer::load(dir);
-  std::vector<int> ids = tok.encode(prompt, true);
+  std::vector<int> ids = tok.encode(prompt, false);
 
   if (mode == "engine") {
     coffin::EngineConfig ec;

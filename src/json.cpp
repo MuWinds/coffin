@@ -353,7 +353,12 @@ const Json& Json::operator[](const std::string& key) const { return at(key); }
 Json& Json::operator[](const std::string& key) {
   if (type_ == Type::Null) type_ = Type::Object;
   if (type_ != Type::Object) throw std::runtime_error("JSON value is not an object");
-  return obj_[key];
+  auto it = obj_.find(key);
+  if (it == obj_.end()) {
+    order_.push_back(key);
+    return obj_[key];
+  }
+  return it->second;
 }
 
 std::string Json::dump(int indent) const {

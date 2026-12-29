@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -171,6 +172,81 @@ TEST(qwen4exp_snapshot_restore_consistent) {
   CHECK_EQ(first.size(), second.size());
   for (size_t i = 0; i < first.size(); ++i) CHECK_EQ(first[i], second[i]);
   CHECK_NEAR(max_abs_diff(final_logits, logits), 0.0f, 1e-4f);
+}
+
+TEST(qwen4exp_registry_detects_moe_aliases) {
+  // Qwen4 MoE multimodal wrappers map onto the qwen4exp family, ahead of the
+  // hc_count / linear-attention geometric fallbacks.
+  Json arch = Json::parse(
+      R"({"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]})");
+  CHECK_EQ(detect_architecture(arch), std::string("qwen4exp"));
+
+  Json mt = Json::parse(R"({"model_type": "qwen4_moe_text"})");
+  CHECK_EQ(detect_architecture(mt), std::string("qwen4exp"));
+
+  Json legacy = Json::parse(R"({"model_type": "qwen4exp"})");
+  CHECK_EQ(detect_architecture(legacy), std::string("qwen4exp"));
+
+  bool found = false;
+  for (const std::string& s : registered_architectures()) {
+    if (s == "qwen4exp") found = true;
+  }
+  CHECK(found);
+}
+
+// Minimal valid text_config for Qwen4ExpConfig::from_json (no vision / PLE / MTP).
+Json minimal_text_config() {
+  return Json::parse(
+      R"({
+        "hidden_size": 16, "vocab_size": 32, "num_hidden_layers": 2,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 4,
+        "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+        "linear_key_head_dim": 4, "linear_value_head_dim": 4,
+        "moe_intermediate_size": 12, "shared_expert_intermediate_size": 12,
+        "num_experts": 4, "num_experts_per_tok": 2,
+        "layer_types": ["linear_attention", "linear_attention"]
+      })");
+}
+
+TEST(qwen4exp_config_defaults) {
+  Qwen4ExpConfig c = Qwen4ExpConfig::from_json(minimal_text_config());
+  // n-gram defaults aligned with the real Qwen4 checkpoint.
+  CHECK_EQ(c.ngram_vocab_size_base, 10000000);
+  CHECK_EQ(c.make_ngram_vocab_size_divisible_by, 512);
+  CHECK_EQ(c.split_ngram_parts, 128);
+  // Top-k routing keeps the official vLLM/SGLang default: renormalize on.
+  CHECK(c.norm_topk_prob);
+}
+
+TEST(qwen4exp_config_qsa_all_or_nothing) {
+  // All five absent -> indexer off.
+  Qwen4ExpConfig off = Qwen4ExpConfig::from_json(minimal_text_config());
+  CHECK_EQ(off.indexer_n_heads, 0);
+  CHECK_EQ(off.indexer_budget, 0);
+  CHECK_EQ(off.indexer_block_topk, 0);
+
+  // Five fields all present and consistent -> indexer on, topk = budget / ratio.
+  Json full = minimal_text_config();
+  full["indexer_n_heads"] = 2;
+  full["indexer_kv_heads"] = 1;
+  full["indexer_head_dim"] = 4;
+  full["indexer_budget"] = 4;
+  full["indexer_compress_ratio"] = 2;
+  Qwen4ExpConfig on = Qwen4ExpConfig::from_json(full);
+  CHECK_EQ(on.indexer_n_heads, 2);
+  CHECK_EQ(on.indexer_block_topk, 2);
+
+  // Partially given -> hard error (no half-open indexer).
+  Json partial = minimal_text_config();
+  partial["indexer_n_heads"] = 2;
+  partial["indexer_head_dim"] = 4;
+  bool threw = false;
+  try {
+    (void)Qwen4ExpConfig::from_json(partial);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw);
 }
 
 }  // namespace coffin

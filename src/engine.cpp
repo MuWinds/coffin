@@ -7,19 +7,25 @@
 
 #include "coffin/engine.hpp"
 
+#include "coffin/disk_cache.hpp"
 #include "coffin/mm.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace coffin {
@@ -82,6 +88,10 @@ struct LLMEngine::Impl {
   int n_generated = 0;
   int n_preempted = 0;
   int last_matched = 0;
+  // Set when any sequence did real work this step even though no token event
+  // was emitted yet (e.g. a chunked prefill step). Reset at the top of step().
+  bool made_progress = false;
+
   int stalled_steps = 0;
   // 单调步计数器，供抢占评分与准入冷却读最近调度/抢占时间。
   int step_idx = 0;
@@ -96,6 +106,11 @@ struct LLMEngine::Impl {
   std::map<int, std::mt19937_64> seq_rng;
 
   std::mt19937_64 rng{std::random_device{}()};
+
+  // 持久化前缀缓存（disk_cache_dir 非空且模型支持 KV 块导出时启用）。
+  std::unique_ptr<DiskCache> disk;
+  double last_disk_maintain = 0.0;
+  static constexpr double kDiskMaintainIntervalS = 600.0;
 
   static constexpr int kNoProgressLimit = 200;
   // 被抢占的序列本步不再准入，避免刚让出块又占回去造成淘汰乒乓（对齐 PREEMPT_COOLDOWN）。
@@ -115,6 +130,12 @@ struct LLMEngine::Impl {
   void preempt(Sequence& v);
   bool ensure_capacity(Sequence& s, int num_tokens);
   void record_snapshot(Sequence& s, int done);
+  // Persistent prefix cache (disk).
+  void load_disk_cache();
+  void persist_prefix(Sequence& s, int full, const std::vector<int64_t>& key,
+                      const std::vector<int>& blocks,
+                      const std::map<int, std::shared_ptr<const LinearStateSnapshot>>& states);
+  void maybe_disk_maintain(bool force);
 
   int sample(const std::vector<float>& logits, const Sequence& s);
   void commit_token(Sequence& s, int tok, std::vector<EngineEvent>& events);
@@ -208,6 +229,11 @@ void LLMEngine::Impl::begin_prefill(Sequence& s) {
       s.block_table = m.blocks;
       s.matched = m.matched_len;
       if (m.states) model->restore_linear_state(s.row, *m.states);
+      if (const char* v = std::getenv("COFFIN_Q4_STATE_DEBUG"); v && *v && *v != '0') {
+        std::fprintf(stderr, "[adopt] seq=%d matched=%d blocks=%zu snap=%p\n", s.id,
+                     s.matched, s.block_table.size(),
+                     static_cast<const void*>(m.states.get()));
+      }
     } else {
       s.block_table.clear();
       s.matched = 0;
@@ -244,6 +270,255 @@ void LLMEngine::Impl::insert_prefix(Sequence& s) {
           : it->second;
   const std::vector<std::int64_t> media = media_key_for(s, full);
   bm->insert(key, blocks, states, &media);
+  // 纯文本请求同时落盘（多模态键含图片 digest，本持久化格式只存 token 序列）。
+  if (disk && (!s.mm || !s.mm->has_image())) {
+    try {
+      persist_prefix(s, full, key, blocks, states);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "[diskcache] persist failed: %s\n", e.what());
+    }
+  }
+}
+
+// ---- Persistent prefix cache (disk) ----------------------------------------
+
+void LLMEngine::Impl::maybe_disk_maintain(bool force) {
+  if (!disk) return;
+  const double now = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+  if (!force && now - last_disk_maintain < kDiskMaintainIntervalS) return;
+  last_disk_maintain = now;
+  try {
+    disk->maintain();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[diskcache] maintain failed: %s\n", e.what());
+  }
+}
+
+void LLMEngine::Impl::persist_prefix(
+    Sequence& s, int full, const std::vector<int64_t>& key, const std::vector<int>& blocks,
+    const std::map<int, std::shared_ptr<const LinearStateSnapshot>>& states) {
+  if (!disk || !model || blocks.empty()) return;
+  const size_t kvb = model->kv_block_bytes();
+  if (kvb == 0) return;
+  const int bs = cfg.block_size;
+  // Deepest linear-state checkpoint at a block boundary inside [0, full].
+  int P = 0;
+  std::shared_ptr<const LinearStateSnapshot> snap;
+  for (const auto& kv : states) {
+    if (kv.second && kv.first <= full && kv.first > P && kv.first % bs == 0) {
+      P = kv.first;
+      snap = kv.second;
+    }
+  }
+  if (P <= 0 || !snap || P > static_cast<int>(key.size())) return;
+  const int n_blocks = P / bs;
+  if (n_blocks > static_cast<int>(blocks.size())) return;
+
+  // Also keep the deepest checkpoint at least one block below P: an exact repeat
+  // of this prompt matches "prompt minus last token", so the checkpoint at P
+  // itself is outside the matched range.
+  int P2 = 0;
+  std::shared_ptr<const LinearStateSnapshot> snap2;
+  for (const auto& kv : states) {
+    if (kv.second && kv.first <= P - bs && kv.first > P2 && kv.first % bs == 0) {
+      P2 = kv.first;
+      snap2 = kv.second;
+    }
+  }
+
+  std::vector<uint64_t> bh(static_cast<size_t>(n_blocks));
+  for (int k = 0; k < n_blocks; ++k) {
+    bh[k] = disk->hash_tokens_scoped(key.data() + static_cast<size_t>(k) * bs, bs);
+  }
+  const uint64_t ch = disk->hash_tokens_scoped(key.data(), static_cast<size_t>(P));
+  const uint64_t ch2 =
+      P2 > 0 ? disk->hash_tokens_scoped(key.data(), static_cast<size_t>(P2)) : 0;
+
+  // 1) Export missing KV block images (batched; canonical image = blocks*per-block bytes).
+  std::vector<int> todo_blocks, todo_idx;
+  for (int k = 0; k < n_blocks; ++k) {
+    if (!disk->has_block(bh[k])) {
+      todo_blocks.push_back(blocks[k]);
+      todo_idx.push_back(k);
+    }
+  }
+  const size_t batch = 16;
+  size_t newly = 0;
+  for (size_t off = 0; off < todo_blocks.size(); off += batch) {
+    const size_t n = std::min(batch, todo_blocks.size() - off);
+    std::vector<int> bb(todo_blocks.begin() + off, todo_blocks.begin() + off + n);
+    std::vector<uint8_t> buf(n * kvb);
+    if (!model->export_kv_blocks(bb, buf.data())) {
+      std::fprintf(stderr, "[diskcache] export_kv_blocks failed (P=%d, blocks=%zu) — skip\n", P,
+                   n);
+      return;
+    }
+    for (size_t j = 0; j < n; ++j) {
+      disk->write_block(bh[todo_idx[off + j]], buf.data() + j * kvb, kvb);
+    }
+    newly += n;
+  }
+  // Earlier checkpoints for this manifest: deepest one below P found in this
+// run's states, plus any previously persisted for the same prefix (a repeat
+// request that started from the previous checkpoint only produces the deepest
+// state this time, and must not erase the earlier one).
+  std::vector<std::pair<int, uint64_t>> earlier;
+  if (P2 > 0 && snap2) earlier.push_back({P2, ch2});
+  {
+    disk->flush();
+    DiskCache::Entry prev;
+    if (disk->read_entry(ch, &prev)) {
+      for (const auto& c : prev.earlier_checkpoints) {
+        if (c.first <= 0 || c.first >= P || c.first > P - bs || c.first % bs != 0) continue;
+        bool dup = false;
+        for (const auto& x : earlier) {
+          if (x.first == c.first) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup && disk->has_checkpoint(c.second)) earlier.push_back(c);
+      }
+    }
+  }
+  std::sort(earlier.begin(), earlier.end());
+
+  // 2) Linear-state checkpoint(s): deepest + one block below it.
+  if (!disk->has_checkpoint(ch)) disk->write_checkpoint(ch, *snap);
+  if (P2 > 0 && snap2 && !disk->has_checkpoint(ch2)) disk->write_checkpoint(ch2, *snap2);
+  // 3) Manifest — enqueued after its blocks/checkpoint (writer FIFO).
+  DiskCache::Entry e;
+  e.tokens.assign(key.begin(), key.begin() + P);
+  e.checkpoint_pos = P;
+  e.checkpoint_hash = ch;
+  e.block_hashes = bh;
+  e.earlier_checkpoints = earlier;
+  e.saved_unix = static_cast<int64_t>(
+      std::chrono::duration_cast<std::chrono::seconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  disk->write_entry(e);
+  std::fprintf(stderr, "[diskcache] saved seq=%d P=%d (prev=%d) blocks=%d new=%zu chk=%016llx\n",
+               s.id, P, P2, n_blocks, newly, static_cast<unsigned long long>(ch));
+  maybe_disk_maintain(false);
+}
+
+void LLMEngine::Impl::load_disk_cache() {
+  if (!disk) return;
+  const size_t kvb = model ? model->kv_block_bytes() : 0;
+  if (!bm || !bm->has_radix() || kvb == 0) {
+    std::fprintf(stderr, "[diskcache] disabled: model has no exportable KV blocks\n");
+    disk.reset();
+    return;
+  }
+  const int bs = cfg.block_size;
+  const auto entries = disk->scan_entries();
+  int loaded = 0, loaded_blocks = 0, loaded_states = 0, skipped = 0;
+  for (const auto& e : entries) {
+    const int P = e.checkpoint_pos;
+    if (P <= 0 || P % bs != 0) {
+      ++skipped;
+      continue;
+    }
+    const int n_blocks = P / bs;
+    if (static_cast<int>(e.block_hashes.size()) != n_blocks || n_blocks > cfg.num_blocks) {
+      ++skipped;
+      continue;
+    }
+    // Fingerprint check: recompute the entry / block fingerprints from the stored
+    // tokens; reject manifests whose hashes drifted (corruption or a foreign
+    // checkpoint reusing this directory).
+    const std::vector<int64_t> key(e.tokens.begin(), e.tokens.end());
+    bool fingerprint_ok = disk->hash_tokens_scoped(key.data(), P) == e.checkpoint_hash;
+    for (int k = 0; fingerprint_ok && k < n_blocks; ++k) {
+      if (disk->hash_tokens_scoped(key.data() + static_cast<size_t>(k) * bs, bs) !=
+          e.block_hashes[k]) {
+        fingerprint_ok = false;
+      }
+    }
+    if (!fingerprint_ok) {
+      ++skipped;
+      continue;
+    }
+    LinearStateSnapshot snap_cpu;
+    if (!disk->read_checkpoint(e.checkpoint_hash, &snap_cpu)) {
+      ++skipped;
+      continue;
+    }
+    auto snap = std::make_shared<const LinearStateSnapshot>(std::move(snap_cpu));
+
+    // States attached to this entry: deepest checkpoint + any earlier ones kept
+    // with it (needed when the match key stops short of checkpoint_pos).
+    std::map<int, std::shared_ptr<const LinearStateSnapshot>> st;
+    st[P] = snap;
+    for (const auto& c : e.earlier_checkpoints) {
+      if (c.first <= 0 || c.first >= P || c.first % bs != 0) continue;
+      auto s2 = std::make_shared<LinearStateSnapshot>();
+      if (disk->read_checkpoint(c.second, s2.get())) st[c.first] = s2;
+    }
+
+    // Blocks already resident in the radix tree can be reused (match_prefix
+    // hands back +1 refs); the rest are allocated + filled from disk.
+    MatchResult m = bm->match_prefix(key, false, nullptr);
+    const int have = static_cast<int>(m.blocks.size());
+    if (have > n_blocks) {
+      bm->free(m.blocks);  // cannot happen (walk is bounded by key length); be safe
+      ++skipped;
+      continue;
+    }
+    if (have == n_blocks) {
+      // Whole prefix already cached in memory: only attach the state snapshot.
+      bm->insert(key, m.blocks, st, nullptr);
+      bm->free(m.blocks);
+      ++loaded;
+      ++loaded_states;
+      continue;
+    }
+    const int need = n_blocks - have;
+    std::vector<int> extra;
+    try {
+      bm->reserve(need);
+      for (int k = 0; k < need; ++k) extra.push_back(bm->pool().alloc());
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "[diskcache] load skipped (blocks unavailable): %s\n", ex.what());
+      for (int b : extra) bm->pool().decref(b);
+      bm->free(m.blocks);
+      ++skipped;
+      continue;
+    }
+    std::vector<uint8_t> buf(static_cast<size_t>(need) * kvb);
+    bool ok = true;
+    for (int k = 0; k < need && ok; ++k) {
+      const uint64_t h = e.block_hashes[have + k];
+      if (!disk->read_block(h, buf.data() + static_cast<size_t>(k) * kvb, kvb)) {
+        std::fprintf(stderr, "[diskcache] block %016llx unreadable/size mismatch — entry skipped\n",
+                     static_cast<unsigned long long>(h));
+        ok = false;
+      }
+    }
+    if (ok) ok = model->import_kv_blocks(extra, buf.data());
+    if (!ok) {
+      for (int b : extra) bm->pool().decref(b);
+      bm->free(m.blocks);
+      ++skipped;
+      continue;
+    }
+    std::vector<int> all = m.blocks;
+    all.insert(all.end(), extra.begin(), extra.end());
+    bm->insert(key, all, st, nullptr);
+    // Drop our holds: radix tree now owns its own refs on every block.
+    bm->free(all);
+    ++loaded;
+    ++loaded_states;
+    loaded_blocks += need;
+  }
+  std::fprintf(stderr,
+               "[diskcache] dir=%s entries=%zu loaded=%d (new_blocks=%d states=%d skipped=%d)\n",
+               cfg.disk_cache_dir.c_str(), entries.size(), loaded, loaded_blocks, loaded_states,
+               skipped);
+  maybe_disk_maintain(true);
 }
 
 void LLMEngine::Impl::preempt(Sequence& v) {
@@ -300,11 +575,25 @@ bool LLMEngine::Impl::ensure_capacity(Sequence& s, int num_tokens) {
         victim_id = v.id;
       }
     }
-    if (!victim) return false;
+    if (!victim) {
+      std::fprintf(stderr,
+                   "[kvdbg] ensure_capacity(no-victim) seq=%d status=%d need_tokens=%d "
+                   "held=%d need_blocks=%d free=%d blocks=%d bt=%zu\n",
+                   s.id, static_cast<int>(s.status), num_tokens, held, need,
+                   b.num_free(), b.num_blocks(), s.block_table.size());
+      return false;
+    }
     preempt(*victim);
     b.reserve(need);
   }
-  if (b.num_free() < need) return false;
+  if (b.num_free() < need) {
+    std::fprintf(stderr,
+                 "[kvdbg] ensure_capacity(free) seq=%d status=%d need_tokens=%d held=%d "
+                 "need_blocks=%d free=%d blocks=%d bt=%zu\n",
+                 s.id, static_cast<int>(s.status), num_tokens, held, need,
+                 b.num_free(), b.num_blocks(), s.block_table.size());
+    return false;
+  }
   b.ensure_blocks(s.block_table, num_tokens);
   return true;
 }
@@ -318,6 +607,10 @@ void LLMEngine::Impl::record_snapshot(Sequence& s, int done) {
   auto snap = std::make_shared<LinearStateSnapshot>(model->snapshot_linear_state(s.row));
   auto& states = states_by_seq[s.id];
   states[done] = snap;
+  if (const char* v = std::getenv("COFFIN_Q4_STATE_DEBUG"); v && *v && *v != '0') {
+    std::fprintf(stderr, "[snaprec] seq=%d done=%d snap=%p\n", s.id, done,
+                 static_cast<const void*>(snap.get()));
+  }
 
   // Trim to the snapshot budget; the matched endpoint snapshot is kept.
   while (static_cast<int>(states.size()) > cfg.snapshots) {
@@ -332,14 +625,52 @@ int LLMEngine::Impl::sample(const std::vector<float>& logits, const Sequence& s)
   const SamplingParams& p = s.params;
   std::vector<float> x = logits;
 
-  // 出现惩罚只回看最近 1024 个 token（对齐 Sequence.penalty_ids）：循环几乎只由
+  // 重复惩罚只回看最近 1024 个 token（对齐 Sequence.penalty_ids）：循环几乎只由
   // 最近几十 token 造成，整段历史每步重建集合在长上下文下是纯开销。
-  if (p.presence_penalty > 0.0) {
-    std::set<int> history;
-    for (int id : penalty_window_ids(s)) history.insert(id);
-    for (int id : history) {
-      if (id >= 0 && id < static_cast<int>(x.size())) {
-        x[id] -= static_cast<float>(p.presence_penalty);
+  //   presence_penalty   : 出现过一次就减 p（OpenAI / vLLM）
+  //   frequency_penalty  : 每出现一次减 p（OpenAI / vLLM）
+  //   repetition_penalty : 乘性惩罚，logit>0 除以 rp、logit<0 乘以 rp（llama.cpp / vLLM）
+  //   no_repeat_ngram    : 禁止生成会复现已出现 n-gram 的 token（llama.cpp）
+  if (p.presence_penalty != 0.0 || p.frequency_penalty != 0.0 || p.repetition_penalty != 1.0) {
+    std::unordered_map<int, int> counts;
+    for (int id : penalty_window_ids(s)) counts[id]++;
+    for (const auto& kv : counts) {
+      const int id = kv.first;
+      if (id < 0 || id >= static_cast<int>(x.size())) continue;
+      float& v = x[id];
+      if (p.presence_penalty != 0.0) v -= static_cast<float>(p.presence_penalty);
+      if (p.frequency_penalty != 0.0) {
+        v -= static_cast<float>(p.frequency_penalty) * static_cast<float>(kv.second);
+      }
+      if (p.repetition_penalty != 1.0) {
+        const float rp = static_cast<float>(p.repetition_penalty);
+        v = (v > 0.0f) ? (v / rp) : (v * rp);
+      }
+    }
+  }
+  if (p.no_repeat_ngram_size > 1) {
+    // Ban the token that would extend the current (n-1)-token suffix into an n-gram
+    // that already occurred earlier in the (windowed) history (llama.cpp style).
+    const int n = p.no_repeat_ngram_size;
+    const int L = s.num_tokens();
+    const auto& t = s.token_ids;
+    if (L >= n) {
+      const int suf = L - (n - 1);  // start of the trailing (n-1)-token suffix
+      const int win = std::min(L, 4096);
+      for (int j = L - win; j + n <= L; ++j) {
+        bool match = true;
+        for (int k = 0; k < n - 1; ++k) {
+          if (t[j + k] != t[suf + k]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          const int banned = t[j + n - 1];
+          if (banned >= 0 && banned < static_cast<int>(x.size())) {
+            x[banned] = -std::numeric_limits<float>::infinity();
+          }
+        }
       }
     }
   }
@@ -383,6 +714,25 @@ int LLMEngine::Impl::sample(const std::vector<float>& logits, const Sequence& s)
     sum += e;
   }
   for (auto& c : cand) c.first = static_cast<float>(c.first / sum);
+
+  // Min-p nucleus: drop candidates whose probability is below min_p * p(max).
+  // Candidates are already in descending order, so the front entry is the max.
+  if (p.min_p > 0.0 && p.min_p < 1.0 && !cand.empty()) {
+    const float pmax = cand.front().first;
+    const float thr = static_cast<float>(p.min_p) * pmax;
+    std::vector<std::pair<float, int>> filtered;
+    double fsum = 0.0;
+    for (const auto& c : cand) {
+      if (c.first >= thr) {
+        filtered.push_back(c);
+        fsum += c.first;
+      }
+    }
+    if (!filtered.empty() && fsum > 0.0) {
+      for (auto& c : filtered) c.first = static_cast<float>(c.first / fsum);
+      cand.swap(filtered);
+    }
+  }
 
   // Top-p nucleus (probabilities already in descending order).
   const bool nucleus = p.top_p > 0.0 && p.top_p < 1.0;
@@ -432,6 +782,15 @@ void LLMEngine::Impl::commit_token(Sequence& s, int tok,
 }
 
 void LLMEngine::Impl::run_decode(Sequence& s, std::vector<EngineEvent>& events) {
+  // 上下文窗口 / KV 池已到顶：正常按 length 收尾。否则 ensure_capacity 永远
+  // 抢不到块、序列空转，最后 200 步无进展把整个引擎抛异常拖垮。
+  const int cap_total = std::min(cfg.max_seq, cfg.num_blocks * cfg.block_size);
+  if (s.num_cached_tokens + 1 > cap_total) {
+    finish_seq(s, "length");
+    release_seq(s);
+    events.push_back(EngineEvent{&s, -1, false, true});
+    return;
+  }
   if (!ensure_capacity(s, s.num_cached_tokens + 1)) return;
   bm->assign(s.block_table, s.row);
 
@@ -551,11 +910,32 @@ void LLMEngine::Impl::run_prefill(Sequence& s, int budget,
   const int total = s.num_tokens();
   const int remaining = total - s.prefill_cursor;
   if (remaining <= 0) return;
+  // prompt 本身就超过上下文窗口 / KV 池容量：按 length 收尾而不是一直分不到块。
+  const int cap_total = std::min(cfg.max_seq, cfg.num_blocks * cfg.block_size);
+  if (total > cap_total) {
+    finish_seq(s, "length");
+    release_seq(s);
+    events.push_back(EngineEvent{&s, -1, false, true});
+    return;
+  }
 
-  const int chunk = std::min({cfg.prefill_quantum, remaining, budget});
-  if (chunk <= 0) return;
+  // Chunk endpoints are steered onto snapshot grid points (hi-mamba style
+  // checkpointing) and onto the last full-block boundary of the prompt: the
+  // recurrent/GDN state is only valid at the position where a forward ended,
+  // so a checkpoint at b must be taken right after processing exactly [0, b).
+  const int bs = cfg.block_size;
+  const int snap_step = std::max(bs, (cfg.snapshot_interval / bs) * bs);
+  const int last_full = (total / bs) * bs;
   const int start_cursor = s.prefill_cursor;
-  const int end = std::min(total, start_cursor + chunk);
+  int target;
+  if (start_cursor < last_full) {
+    const int next_grid = ((start_cursor / snap_step) + 1) * snap_step;
+    target = next_grid <= last_full ? next_grid : last_full;
+  } else {
+    target = total;
+  }
+  const int cap = std::max(1, std::min(cfg.prefill_quantum, budget));
+  const int end = std::min(target, start_cursor + cap);
   if (!ensure_capacity(s, end)) return;  // leave for a later step
   bm->assign(s.block_table, s.row);
 
@@ -576,13 +956,10 @@ req.mm = s.mm;
 
   s.prefill_cursor = end;
   s.num_cached_tokens = end;
-  // Snapshot at block-aligned boundaries crossed by this chunk; the interval
-  // is rounded up to whole blocks (mirrors the Python prefix runner).
-  const int bs = cfg.block_size;
-  const int snap_step = std::max(bs, (cfg.snapshot_interval / bs) * bs);
-  for (int b = ((start_cursor / bs) + 1) * bs; b <= end; b += snap_step) {
-    record_snapshot(s, b);
-  }
+  made_progress = true;
+  // The linear state now sits exactly at `end`; checkpoint it whenever `end`
+  // is a block boundary (chunk ends are steered there above).
+  if (end % bs == 0) record_snapshot(s, end);
 
   if (end < total) return;  // prompt not finished: no event this step
 
@@ -634,8 +1011,49 @@ void LLMEngine::build() {
   impl_->bm = std::make_unique<BlockManager>(
       BlockManager::attach(*impl_->model, impl_->cfg.num_blocks,
                            impl_->cfg.block_size, impl_->cfg.snapshots,
-                           impl_->cfg.prefix_cache, impl_->cfg.max_num_seqs));
+                           impl_->cfg.prefix_cache, impl_->cfg.max_num_seqs,
+                           impl_->cfg.max_state_snapshots));
   impl_->model->reset();
+
+  // Persistent prefix cache: open the disk store, reload entries (KV blocks are
+  // imported into the device pools after reset()) and run TTL/size GC.
+  if (!impl_->cfg.disk_cache_dir.empty() && impl_->cfg.prefix_cache) {
+    DiskCacheConfig dc;
+    dc.dir = impl_->cfg.disk_cache_dir;
+    dc.ttl_hours = impl_->cfg.disk_cache_ttl_hours;
+    dc.max_gb = impl_->cfg.disk_cache_max_gb;
+    // Scope every disk-cache key to model identity + quantization + KV/state
+    // layout ABI (plus config.json content when readable), so sharing a cache
+    // directory across models/quants/ABI revisions is always a clean miss.
+    const Model& m = *impl_->model;
+    std::string cfg_hex = "none";
+    const std::string mdir = m.model_dir();
+    if (!mdir.empty()) {
+      std::ifstream cf(mdir + "/config.json", std::ios::binary);
+      if (cf) {
+        std::string bytes((std::istreambuf_iterator<char>(cf)),
+                          std::istreambuf_iterator<char>());
+        if (!bytes.empty()) {
+          char hex[32];
+          std::snprintf(hex, sizeof(hex), "%016llx",
+                        static_cast<unsigned long long>(
+                            DiskCache::hash_bytes(bytes.data(), bytes.size())));
+          cfg_hex = hex;
+        }
+      }
+    }
+    char meta[512];
+    std::snprintf(meta, sizeof(meta),
+                  "|arch=%s|vocab=%d|layers=%d|max_seq=%d|kv_block_bytes=%zu"
+                  "|quant=%d|block_size=%d|config=%s",
+                  m.architecture().c_str(), m.vocab_size(), m.num_layers(), m.max_seq(),
+                  m.kv_block_bytes(), impl_->cfg.quant ? 1 : 0, impl_->cfg.block_size,
+                  cfg_hex.c_str());
+    dc.fingerprint = std::string("coffin-diskcache-v2|kv-layout=1|state-layout=1|model_dir=") +
+                     mdir + meta;
+    impl_->disk = std::make_unique<DiskCache>(dc);
+    impl_->load_disk_cache();
+  }
   impl_->built = true;
 }
 
@@ -682,6 +1100,7 @@ std::vector<EngineEvent> LLMEngine::step() {
   Impl& d = *impl_;
   std::vector<EngineEvent> events;
   d.preempted_step.clear();
+  d.made_progress = false;
   ++d.step_idx;
 
   const double now = std::chrono::duration<double>(
@@ -752,9 +1171,18 @@ std::vector<EngineEvent> LLMEngine::step() {
     budget -= d.cfg.prefill_quantum;
   }
 
-  if (events.empty()) {
+  if (events.empty() && !d.made_progress) {
     ++d.stalled_steps;
     if (d.stalled_steps >= Impl::kNoProgressLimit) {
+      for (auto& s : d.seqs) {
+        if (s.finished()) continue;
+        std::fprintf(stderr,
+                     "[kvdbg] stalled seq=%d status=%d num_cached=%d num_tokens=%d "
+                     "bt=%zu free=%d blocks=%d\n",
+                     s.id, static_cast<int>(s.status), s.num_cached_tokens,
+                     s.num_tokens(), s.block_table.size(), d.bm->num_free(),
+                     d.bm->num_blocks());
+      }
       throw std::runtime_error(
           "KV pool too small: no progress for 200 steps; raise num_blocks or "
           "lower max_num_seqs");
@@ -813,6 +1241,15 @@ void LLMEngine::stream(Sequence* seq, std::function<void(int)> on_token) {
     }
     if (num_unfinished() == 0) break;
   }
+}
+
+void LLMEngine::abort(Sequence* seq) {
+  if (seq == nullptr || seq->finished()) return;
+  // 中止前把已经算过的整块前缀插进 radix cache（与抢占同一套逻辑），这样客户端
+  // 重试同一个 30k 上下文时仍然能命中 prefix cache。
+  impl_->insert_prefix(*seq);
+  impl_->finish_seq(*seq, "abort");
+  impl_->release_seq(*seq);
 }
 
 // Accessors

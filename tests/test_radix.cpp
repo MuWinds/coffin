@@ -131,27 +131,57 @@ TEST(radix_require_states_hit_and_miss) {
   CHECK(!miss.states);
 }
 
-TEST(radix_snapshot_budget_trims_lru) {
+TEST(radix_snapshot_per_path_cap_keeps_deepest) {
   PagedKVCache pool = make_pool(8, 4);
-  RadixCache radix(pool, 1);
+  RadixCache radix(pool, /*max_states_per_path=*/1, /*max_state_snapshots=*/8);
 
+  // One 8-token prompt with checkpoints at 4 and 8: the per-path cap keeps the
+  // deepest (tail) checkpoint and drops the shallow interior one.
   std::vector<int64_t> tokA = {1, 2, 3, 4, 5, 6, 7, 8};
   int a0 = pool.alloc();
   int a1 = pool.alloc();
   SnapshotMap sa;
   sa[4] = make_snapshot(1);
+  sa[8] = make_snapshot(2);
   radix.insert(tokA, {a0, a1}, sa);
   pool.free_blocks({a0, a1});
+  CHECK_EQ(radix.num_snapshots(), 1);
+  MatchResult hit = radix.match_prefix(tokA, true);
+  CHECK_EQ(hit.matched_len, 8);
+  pool.free_blocks(hit.blocks);
 
+  // An unrelated prompt keeps its own tail checkpoint: caps are per path.
   std::vector<int64_t> tokB = {9, 9, 9, 9, 8, 8, 8, 8};
   int b0 = pool.alloc();
   int b1 = pool.alloc();
   SnapshotMap sb;
-  sb[4] = make_snapshot(2);
+  sb[4] = make_snapshot(3);
   radix.insert(tokB, {b0, b1}, sb);
   pool.free_blocks({b0, b1});
+  CHECK_EQ(radix.num_snapshots(), 2);
+}
 
-  CHECK_EQ(radix.num_snapshots(), 1);
+TEST(radix_snapshot_global_budget_trims_lru) {
+  PagedKVCache pool = make_pool(16, 4);
+  RadixCache radix(pool, /*max_states_per_path=*/-1, /*max_state_snapshots=*/2);
+
+  std::vector<int64_t> tok;
+  for (int i = 0; i < 40; ++i) tok.push_back(i + 1);
+  std::vector<int> blocks;
+  for (int k = 0; k < 10; ++k) blocks.push_back(pool.alloc());
+  SnapshotMap st;
+  st[4] = make_snapshot(1);
+  st[8] = make_snapshot(2);
+  st[12] = make_snapshot(3);
+  st[16] = make_snapshot(4);
+  radix.insert(tok, blocks, st);
+  pool.free_blocks(blocks);
+
+  // Global cap 2: the protected tail (16) plus one older checkpoint survive.
+  CHECK_EQ(radix.num_snapshots(), 2);
+  MatchResult hit = radix.match_prefix(tok, true);
+  CHECK_EQ(hit.matched_len, 16);
+  pool.free_blocks(hit.blocks);
 }
 
 TEST(radix_lru_eviction_order) {

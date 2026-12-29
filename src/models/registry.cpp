@@ -107,6 +107,13 @@ std::string detect_architecture(const Json& config) {
     text += s;
   }
 
+  // Qwen4 MoE multimodal checkpoints: model_type qwen4_moe / qwen4_moe_text or the
+  // architecture class Qwen4MoeForConditionalGeneration all map onto the qwen4exp family.
+  if (text.find("qwen4_moe") != std::string::npos ||
+      text.find("qwen4moe") != std::string::npos) {
+    return "qwen4exp";
+  }
+
   for (const std::string& key : registered_keys()) {
     if (text.find(key) != std::string::npos) return key;
   }

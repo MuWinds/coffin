@@ -47,7 +47,11 @@ struct MatchResult {
 // the whole leaf subtree. `reserve(n)` evicts until `n` blocks are free.
 class RadixCache {
  public:
-  RadixCache(PagedKVCache& pool, int max_state_snapshots = 8);
+  // max_states_per_path: soft cap on linear-state checkpoints kept on any
+  // root->leaf path (SGLang mamba_max_states_per_path; the deepest/tail and fork
+  // checkpoints are always kept). max_state_snapshots: global LRU cap of all
+  // checkpoints held by the tree (soft: never drops protected checkpoints).
+  RadixCache(PagedKVCache& pool, int max_states_per_path = 8, int max_state_snapshots = 32);
 
   // Longest block-aligned prefix of `tokens` cached in the tree. `require_states`
   // asks for the snapshot at the match endpoint to exist (hybrid models).
@@ -103,6 +107,7 @@ class RadixCache {
   RadixKey make_edge_key(const RadixNode& node) const;
 
   PagedKVCache* pool_;
+  int max_states_per_path_;
   int max_state_snapshots_;
   uint64_t last_access_ = 0;
   int num_cached_blocks_ = 0;

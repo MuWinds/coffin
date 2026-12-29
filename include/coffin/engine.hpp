@@ -21,7 +21,8 @@ struct EngineConfig {
   bool prefix_cache = true;
   int block_size = 64;
   int num_blocks = -1;          // -1 -> ceil(max_seq / block_size) (single sequence's worth)
-  int snapshots = 8;
+  int snapshots = 8;            // per-path cap on linear-state checkpoints
+  int max_state_snapshots = 32; // global LRU cap of checkpoints held by the radix tree
   int snapshot_interval = 2048; // token interval between linear-state snapshots (rounded up to whole blocks)
   int chunk = 2048;             // prefill chunk size for the dense path
   int prefill_quantum = 2048;   // per-step token budget for paged prefill
@@ -31,6 +32,13 @@ struct EngineConfig {
   int spec_k = 0;               // 投机解码草稿宽度：每轮主模型校验 K+1 个 token；0 表示关闭
   int spec_min_ctx = 0;         // 上下文达到该长度后才走投机步；0 表示总是允许（对齐 Python spec_min_ctx）
   double max_seconds = 0.0;     // per-request timeout (0 = none)
+
+  // 持久化前缀缓存：把 KV 块镜像 + 线性状态检查点 + 前缀清单落盘（跨重启命中）。
+  // disk_cache_dir 为空则关闭；disk_cache_ttl_hours 是条目存活上限（默认 72h，
+  // <=0 不过期）；disk_cache_max_gb 是磁盘占用上限（<=0 不限，超出按最旧条目淘汰）。
+  std::string disk_cache_dir;
+  double disk_cache_ttl_hours = 72.0;
+  double disk_cache_max_gb = 16.0;
 
   // Resolves num_blocks and clamps derived fields.
   void finalize();
@@ -43,7 +51,12 @@ struct SamplingParams {
   std::set<int> eos;          // empty -> engine eos set
   double top_p = 1.0;
   int top_k = 0;
+  double min_p = 0.0;          // vLLM min-p nucleus floor; 0 = disabled
   double presence_penalty = 0.0;
+  double frequency_penalty = 0.0;  // OpenAI/vLLM: subtract p * count(x) over the penalty window
+  double repetition_penalty = 1.0;  // OpenAI/vLLM/llama.cpp: >1 divides positive logits / multiplies negative
+  int no_repeat_ngram_size = 0;     // llama.cpp style: forbid tokens completing a repeated n-gram; 0 = off
+  std::vector<std::string> stop;    // OpenAI stop strings (server layer truncates on match)
   double deadline = 0.0;      // absolute std::chrono::steady_clock seconds; 0 = none
   // 确定性随机种子；0 表示用引擎级随机源播种。同一引擎内相同 seed 的两条序列各用
   // 各自的 RNG 流，复跑同一 seed 可复现相同采样结果。
@@ -143,6 +156,10 @@ class LLMEngine {
   // 驱动引擎直到 ``seq`` 结束；只把属于该序列的 token 交给 ``on_token``，其他序列
   // 的事件被滤掉。``seq`` 必须事先由 add_request 排入队列。
   void stream(Sequence* seq, std::function<void(int token)> on_token);
+
+  // 中止一条在跑的序列（比如 HTTP 客户端中途断开）：把已算好的前缀尽量留在
+  // prefix cache，归还 KV 块与解码行，stop_reason 记为 "abort"。
+  void abort(Sequence* seq);
 
   void clear_prefix_cache();
   void set_eos(const std::set<int>& eos);

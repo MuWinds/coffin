@@ -167,7 +167,7 @@ TEST(server_chat_completion_non_stream) {
   TestFixture fx;
   const std::string req =
       "{\"model\":\"fake-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],"
-      "\"max_tokens\":4,\"temperature\":0}";
+      "\"max_tokens\":4,\"temperature\":0,\"enable_thinking\":false}";
   int status = 0;
   const std::string body = coffin::http_route_for_test("POST", "/v1/chat/completions", req,
                                                        fx.engine.get(), fx.cfg, &status);
@@ -271,8 +271,58 @@ TEST(server_stream_include_usage_chunk) {
   CHECK(saw_usage_chunk);
 }
 
-TEST(server_chat_bad_json) {
+TEST(server_stop_sequence_truncates_non_stream) {
   TestFixture fx;
+  const std::string req =
+      R"({"model":"fake-model","messages":[{"role":"user","content":"hello"}],
+          "max_tokens":4,"temperature":0,"enable_thinking":false,"stop":["c"]})";
+  int status = 0;
+  const std::string body = coffin::http_route_for_test("POST", "/v1/chat/completions", req,
+                                                       fx.engine.get(), fx.cfg, &status);
+  CHECK_EQ(status, 200);
+  const coffin::Json j = coffin::Json::parse(body);
+  const auto& choices = j["choices"].items();
+  CHECK(!choices.empty());
+  CHECK_EQ(choices[0]["message"]["content"].as_string(), std::string("b"));
+  CHECK_EQ(choices[0]["finish_reason"].as_string(), std::string("stop"));
+}
+
+TEST(server_stop_sequence_holds_back_prefix_in_stream) {
+  TestFixture fx;
+  const std::string req =
+      R"({"model":"fake-model","messages":[{"role":"user","content":"hello"}],
+          "max_tokens":4,"temperature":0,"enable_thinking":false,"stop":"cd","stream":true})";
+  int status = 0;
+  const std::string body = coffin::http_route_for_test("POST", "/v1/chat/completions", req,
+                                                       fx.engine.get(), fx.cfg, &status);
+  CHECK_EQ(status, 200);
+  std::string content;
+  bool saw_stop = false;
+  size_t pos = 0;
+  while (true) {
+    size_t at = body.find("data: ", pos);
+    if (at == std::string::npos) break;
+    size_t end = body.find("\n\n", at);
+    std::string frame = body.substr(at + 6, (end == std::string::npos ? body.size() : end) - at - 6);
+    if (frame == "[DONE]") break;
+    const coffin::Json j = coffin::Json::parse(frame);
+    if (j.contains("choices") && !j["choices"].items().empty()) {
+      const auto& c = j["choices"].items()[0];
+      if (c.contains("delta") && c["delta"].contains("content")) {
+        content += c["delta"]["content"].as_string();
+      }
+      if (c.contains("finish_reason") && c["finish_reason"].is_string() &&
+          c["finish_reason"].as_string() == "stop") {
+        saw_stop = true;
+      }
+    }
+    pos = at + 6;
+  }
+  CHECK_EQ(content, std::string("b"));
+  CHECK(saw_stop);
+}
+
+TEST(server_chat_bad_json) {  TestFixture fx;
   int status = 0;
   const std::string body = coffin::http_route_for_test("POST", "/v1/chat/completions",
                                                        "{not-json", fx.engine.get(), fx.cfg, &status);

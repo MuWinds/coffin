@@ -206,13 +206,15 @@ __global__ void attn_prefill_kernel(const float* __restrict__ q,
                                     float* __restrict__ out,
                                     const int64_t* __restrict__ slots,
                                     int ctx_len, int nh, int nkv, int hd, int rep,
-                                    float scale, int aligned16, int causal) {
+                                    float scale, int aligned16, int q_off, int causal) {
   const int h = blockIdx.x;
   const int row = blockIdx.y;
   const int kh = h / rep;
   const int t = threadIdx.x;
   const int nt = blockDim.x;
-  const int n = causal ? (row + 1) : ctx_len;
+  // q_off = query row's position offset in the sequence (start_pos for chunked prefill);
+  // `slots` always covers positions [0, q_off + rows) and causal row r attends [0, q_off + r].
+  const int n = causal ? (q_off + row + 1) : ctx_len;
 
   extern __shared__ float sh[];
   float* w = sh;                                          // [CX_PREFILL_KEY_BLOCK]

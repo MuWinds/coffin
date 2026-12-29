@@ -46,8 +46,9 @@ bool signature_ok(const RadixNode& node, int k, const RadixKey& seg,
 
 }  // namespace
 
-RadixCache::RadixCache(PagedKVCache& pool, int max_state_snapshots)
-    : pool_(&pool), max_state_snapshots_(max_state_snapshots) {
+RadixCache::RadixCache(PagedKVCache& pool, int max_states_per_path, int max_state_snapshots)
+    : pool_(&pool), max_states_per_path_(max_states_per_path),
+      max_state_snapshots_(max_state_snapshots) {
   root_.parent = nullptr;
 }
 
@@ -200,6 +201,9 @@ RadixNode* RadixCache::new_leaf(RadixNode* parent, const RadixKey& key,
   }
   node->sigs = signatures(media, start_token, static_cast<int>(node->blocks.size()));
   node->is_terminal = true;
+  // A fresh node is the most recently used one: without this its checkpoints
+  // would carry last_access == 0 and be the first trimmed.
+  node->last_access = ++last_access_;
   RadixNode* raw = node.get();
   parent->children[make_edge_key(*raw)] = std::move(node);
   trim_states();
@@ -437,28 +441,100 @@ double RadixCache::hit_rate() const {
 }
 
 void RadixCache::trim_states() {
-  if (max_state_snapshots_ <= 0) return;
+  if (max_state_snapshots_ <= 0 && max_states_per_path_ <= 0) return;
+  if (root_.children.empty()) return;
+  const int bs = block_size();
+
   struct Holder {
-    uint64_t at;
-    RadixNode* node;
-    int k;
+    RadixNode* node = nullptr;
+    int k = -1;
+    int pos = 0;   // token position of the checkpoint along its root->leaf path
+    uint64_t at = 0;
+    bool keep = false;
   };
-  std::vector<Holder> holders;
+  std::vector<Holder> hs;
+  auto node_base = [&](const RadixNode* n) {
+    int base = 0;
+    for (const RadixNode* p = n->parent; p != nullptr; p = p->parent) {
+      base += static_cast<int>(p->blocks.size()) * bs;
+    }
+    return base;
+  };
+  std::vector<RadixNode*> leaves;
+  std::vector<RadixNode*> forks;
   std::vector<RadixNode*> stack{&root_};
   while (!stack.empty()) {
     RadixNode* n = stack.back();
     stack.pop_back();
+    if (n->children.empty()) leaves.push_back(n);
+    else if (n->children.size() > 1) forks.push_back(n);
+    const int base = node_base(n);
     for (int k = 0; k < static_cast<int>(n->block_states.size()); ++k) {
-      if (n->block_states[k]) holders.push_back({n->last_access, n, k});
+      if (n->block_states[k]) hs.push_back({n, k, base + (k + 1) * bs, n->last_access, false});
     }
     for (const auto& kv : n->children) stack.push_back(kv.second.get());
   }
-  if (static_cast<int>(holders.size()) <= max_state_snapshots_) return;
-  std::sort(holders.begin(), holders.end(),
-            [](const Holder& a, const Holder& b) { return a.at < b.at; });
-  const int drop = static_cast<int>(holders.size()) - max_state_snapshots_;
-  for (int i = 0; i < drop; ++i) {
-    holders[i].node->block_states[holders[i].k].reset();
+  if (hs.empty()) return;
+
+  // Checkpoints on the root->tail path, shallowest first.
+  auto path_of = [&](RadixNode* tail) {
+    std::vector<int> out;
+    for (RadixNode* n = tail; n != nullptr; n = n->parent) {
+      for (int i = 0; i < static_cast<int>(hs.size()); ++i) {
+        if (hs[i].node == n) out.push_back(i);
+      }
+    }
+    std::sort(out.begin(), out.end(), [&](int a, int b) { return hs[a].pos < hs[b].pos; });
+    return out;
+  };
+
+  // Protected: the deepest checkpoint of every tail path and of every fork
+  // (SGLang keeps tail / fork checkpoints; only shallow interior ones go).
+  auto protect_deepest = [&](RadixNode* end) {
+    auto path = path_of(end);
+    for (int i = static_cast<int>(path.size()) - 1; i >= 0; --i) {
+      if (hs[path[i]].node != nullptr) {
+        hs[path[i]].keep = true;
+        return;
+      }
+    }
+  };
+  for (RadixNode* n : leaves) protect_deepest(n);
+  for (RadixNode* n : forks) protect_deepest(n);
+
+  // Per-path soft cap: drop the shallowest unprotected checkpoints beyond it.
+  if (max_states_per_path_ > 0) {
+    for (RadixNode* leaf : leaves) {
+      auto path = path_of(leaf);
+      int live = 0;
+      for (int idx : path) if (hs[idx].node != nullptr) ++live;
+      for (int idx : path) {
+        if (live <= max_states_per_path_) break;
+        if (hs[idx].keep || hs[idx].node == nullptr) continue;
+        hs[idx].node->block_states[hs[idx].k].reset();
+        hs[idx].node = nullptr;
+        --live;
+      }
+    }
+  }
+  // Global soft cap: LRU over the remaining unprotected checkpoints.
+  if (max_state_snapshots_ > 0) {
+    int live = 0;
+    std::vector<int> cand;
+    for (int i = 0; i < static_cast<int>(hs.size()); ++i) {
+      if (hs[i].node == nullptr) continue;
+      ++live;
+      if (!hs[i].keep) cand.push_back(i);
+    }
+    if (live > max_state_snapshots_) {
+      std::sort(cand.begin(), cand.end(), [&](int a, int b) { return hs[a].at < hs[b].at; });
+      for (int idx : cand) {
+        if (live <= max_state_snapshots_) break;
+        hs[idx].node->block_states[hs[idx].k].reset();
+        hs[idx].node = nullptr;
+        --live;
+      }
+    }
   }
 }
 

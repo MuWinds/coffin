@@ -461,7 +461,7 @@ int main(int argc, char** argv) {
       msgs.push_back(user);
 
       const std::string prompt = tok.apply_chat_template(msgs, true, sc.enable_thinking, {});
-      std::vector<int> ids = tok.encode(prompt, true);
+      std::vector<int> ids = tok.encode(prompt, false);
 
       coffin::PreparedMM prepared;
       try {
@@ -508,7 +508,7 @@ int main(int argc, char** argv) {
 
   std::string mm_prompt = prompt;
   if (!images.empty()) mm_prompt = kImageMarker + prompt;
-  std::vector<int> ids = tok.encode(mm_prompt, true);
+  std::vector<int> ids = tok.encode(mm_prompt, false);
   coffin::PreparedMM prepared;
   try {
     prepared = prepare_cli_mm(images, engine, tok, ids, args.vision, args.vision_int8);

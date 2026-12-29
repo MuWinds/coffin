@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -497,14 +499,17 @@ struct Q4Layer {
 };
 
 // MTP 草稿头（对应 models/qwen4exp/mtp.py）：一层草稿 decoder + 两条投影分支
-// + 末端收口 mixer。草稿层注意力走与主干相同的稠密 GQA 回退，单独一块 KV 池。
+// + 末端收口 mixer。草稿层 QSA/indexed-attention 与主干同一套索引器 + GQA 算术，
+// 草稿层单独一块 KV 池和一份独立索引器 key 历史。
 struct Q4Mtp {
   LinearWeight fc_embedding;  // [H, H]，投影归一化后的 token 嵌入
   LinearWeight fc_hidden;      // [H, H]，按 H 分支投影 4 路残差流
   std::vector<float> pre_emb_gain;  // [H] plain RMSNorm 增益
   std::vector<float> pre_hid_gain;   // [hcH] 按 H 分组的 plain RMSNorm 增益
   Q4Hyper terminal;  // 末端收口，use_combine=False，没有写门
-  Q4Layer layer;     // 草稿 decoder 层（稠密 GQA 回退 + MoE）
+  Q4Layer layer;     // 草稿 decoder 层（QSA/indexed-attention 或 MoE）
+  // MTP 自己的 QSA 索引器 key 历史：独立于主干 idx_state，不回写主干状态。
+  std::vector<float> idx_hist;
   std::unique_ptr<PagedKVCache> kv;
   int seq_len = 0;
 };
@@ -555,6 +560,9 @@ Qwen4ExpConfig Qwen4ExpConfig::from_json(const Json& tc) {
       for (const Json& t : mtp["layer_types"].items()) {
         std::string s = t.as_string("");
         if (s == "full_attention") s = "indexed_attention";
+        if (s != "linear_attention" && s != "indexed_attention") {
+          throw std::runtime_error("Qwen4ExpConfig: unknown MTP layer type '" + s + "'");
+        }
         c.mtp_layer_types.push_back(s);
       }
     }
@@ -577,10 +585,10 @@ Qwen4ExpConfig Qwen4ExpConfig::from_json(const Json& tc) {
   c.ple_conv_kernel_size = tc.get_int("ple_conv_kernel_size", 4);
   c.ngram_size = tc.get_int("ngram_size", 3);
   c.heads_per_ngram = tc.get_int("heads_per_ngram", 8);
-  c.ngram_vocab_size_base = tc.get_int("ngram_vocab_size_base", 20000000);
-  c.make_ngram_vocab_size_divisible_by = tc.get_int("make_ngram_vocab_size_divisible_by", 128);
+  c.ngram_vocab_size_base = tc.get_int("ngram_vocab_size_base", 10000000);
+  c.make_ngram_vocab_size_divisible_by = tc.get_int("make_ngram_vocab_size_divisible_by", 512);
   c.seed = tc.get_int("seed", 1234);
-  c.split_ngram_parts = tc.get_int("split_ngram_parts", 512);
+  c.split_ngram_parts = tc.get_int("split_ngram_parts", 128);
   if (tc.contains("ple_layer_ids") && tc["ple_layer_ids"].is_array()) {
     std::set<int> seen;
     for (const Json& v : tc["ple_layer_ids"].items()) seen.insert(v.as_int());
@@ -588,22 +596,36 @@ Qwen4ExpConfig Qwen4ExpConfig::from_json(const Json& tc) {
   }
   c.ple_embed_dim = tc.get_int("ple_embed_dim", 0);
 
-  // QSA 索引器：五个字段全给才启用，全缺则回退稠密 GQA。
+  // QSA 索引器：五字段全 0 关闭；全 >0 开启并校验；部分给出报错（不得半开半关）。
   c.indexer_n_heads = tc.get_int("indexer_n_heads", 0);
   c.indexer_kv_heads = tc.get_int("indexer_kv_heads", 0);
   c.indexer_head_dim = tc.get_int("indexer_head_dim", 0);
   c.indexer_budget = tc.get_int("indexer_budget", 0);
   c.indexer_compress_ratio = tc.get_int("indexer_compress_ratio", 0);
-  const bool qsa_present = c.indexer_n_heads || c.indexer_kv_heads || c.indexer_head_dim ||
-                           c.indexer_budget || c.indexer_compress_ratio;
-  if (!qsa_present) {
+  const int qsa_set = static_cast<int>(c.indexer_n_heads > 0) +
+                      static_cast<int>(c.indexer_kv_heads > 0) +
+                      static_cast<int>(c.indexer_head_dim > 0) +
+                      static_cast<int>(c.indexer_budget > 0) +
+                      static_cast<int>(c.indexer_compress_ratio > 0);
+  if (qsa_set == 0) {
     c.indexer_n_heads = c.indexer_kv_heads = c.indexer_head_dim = 0;
     c.indexer_budget = c.indexer_compress_ratio = 0;
-  } else if (c.indexer_kv_heads != 1) {
-    throw std::runtime_error("Qwen4ExpConfig: QSA indexer_kv_heads must be 1");
-  } else if (c.indexer_budget % c.indexer_compress_ratio != 0) {
-    throw std::runtime_error("Qwen4ExpConfig: indexer_budget must be divisible by compress_ratio");
+    c.indexer_block_topk = 0;
+  } else if (qsa_set != 5) {
+    throw std::runtime_error(
+        "Qwen4ExpConfig: QSA indexer fields are partially set "
+        "(indexer_n_heads/kv_heads/head_dim/budget/compress_ratio must all be present or all absent)");
   } else {
+    if (c.indexer_n_heads <= 0)
+      throw std::runtime_error("Qwen4ExpConfig: indexer_n_heads must be > 0");
+    if (c.indexer_head_dim <= 0)
+      throw std::runtime_error("Qwen4ExpConfig: indexer_head_dim must be > 0");
+    if (c.indexer_budget <= 0 || c.indexer_compress_ratio <= 0)
+      throw std::runtime_error("Qwen4ExpConfig: indexer_budget/compress_ratio must be > 0");
+    if (c.indexer_kv_heads != 1)
+      throw std::runtime_error("Qwen4ExpConfig: QSA indexer_kv_heads must be 1");
+    if (c.indexer_budget % c.indexer_compress_ratio != 0)
+      throw std::runtime_error("Qwen4ExpConfig: indexer_budget must be divisible by compress_ratio");
     c.indexer_block_topk = c.indexer_budget / c.indexer_compress_ratio;
   }
 
@@ -1098,12 +1120,14 @@ Q4Hyper build_hyper(const WeightStore& ws, const std::string& prefix, int hc, in
 }
 
 // Read gate: collapse hc streams to one mixed vector.
-//   x [hcH] -> mixed [H]; hyper_out [hcH] = normed stream; inject [hc] (optional).
+//   x [hcH] -> mixed [H]; xn [hcH] = normed stream; hyper_base [hcH] = un-normalized
+//   residual stream (x_d) used as the apply_injection write-back base; inject [hc].
 void hyper_read(const Q4Hyper& h, const float* x, int hc, int H, int R,
                 std::vector<float>& xn, std::vector<float>& mixed,
-                std::vector<float>& inject) {
+                std::vector<float>& inject, std::vector<float>& hyper_base) {
   xn.assign(static_cast<size_t>(hc) * H, 0.0f);
   grouped_rms_zero(x, hc, H, h.gain.data(), kRmsEps, xn.data());
+  hyper_base.assign(x, x + static_cast<size_t>(hc) * H);
 
   std::vector<float> low(R);
   h.down.project(xn.data(), 1, low.data());
@@ -1447,7 +1471,7 @@ void Qwen4Exp::build(Impl& im, const Qwen4ExpConfig& cfg, WeightStore weights,
     dl.attn.o_proj = lw(weights, mp + "self_attn.o_proj.weight");
     dl.attn.q_norm = RMSNorm::from_zero_centered(wt(weights, mp + "self_attn.q_norm.weight"));
     dl.attn.k_norm = RMSNorm::from_zero_centered(wt(weights, mp + "self_attn.k_norm.weight"));
-    if (cfg.indexer_n_heads > 0 &&
+    if (dl.type == "indexed_attention" && cfg.indexer_n_heads > 0 &&
         weights.has(mp + "self_attn.indexer.index_qk_proj.weight")) {
       const std::string ip = mp + "self_attn.indexer.";
       dl.attn.idx_qk = lw(weights, ip + "index_qk_proj.weight");
@@ -1565,6 +1589,7 @@ void Qwen4Exp::enable_paging(int num_blocks, int block_size, int rows) {
     im.mtp->kv.reset(new PagedKVCache(1, im.cfg.num_key_value_heads, im.cfg.head_dim,
                                       num_blocks, block_size, im.max_seq, im.rows));
     im.mtp->seq_len = 0;
+    im.mtp->idx_hist.clear();
   }
 
   if (!im.is_q4pack) {
@@ -1634,6 +1659,12 @@ void Qwen4Exp::enable_paging(int num_blocks, int block_size, int rows) {
     im.dev_spec.cos_table = im.cos_table.data();
     im.dev_spec.sin_table = im.sin_table.data();
     im.dev_spec.kv = im.kv.get();
+    // Three-axis mRoPE for multimodal CoreX requests: shared frequency axis
+    // (kept alive in Impl::inv_freq for the runner's lifetime) + T/H/W section
+    // split; pure-text requests keep using cos_table/sin_table.
+    im.dev_spec.inv_freq = im.inv_freq.empty() ? nullptr : im.inv_freq.data();
+    im.dev_spec.mrope_section = im.cfg.mrope_section;
+    im.dev_spec.mrope_interleaved = im.cfg.mrope_interleaved;
     im.dev_runner.reset();
     im.dev_runner_tried = true;
     std::string err;
@@ -1674,7 +1705,7 @@ void Qwen4Exp::reset() {
     }
   }
   if (im.dev_runner) im.dev_runner->reset_all();
-  if (im.mtp) im.mtp->seq_len = 0;
+  if (im.mtp) { im.mtp->seq_len = 0; im.mtp->idx_hist.clear(); }
 }
 
 void Qwen4Exp::reset_row(int row) {
@@ -1703,13 +1734,85 @@ void Qwen4Exp::reset_row(int row) {
     }
   }
   if (im.dev_runner) im.dev_runner->reset_row(row);
-  if (im.mtp) im.mtp->seq_len = 0;
+  if (im.mtp) { im.mtp->seq_len = 0; im.mtp->idx_hist.clear(); }
 }
+
+namespace {
+bool q4_state_debug() {
+  static const bool on = [] {
+    const char* v = std::getenv("COFFIN_Q4_STATE_DEBUG");
+    return v && *v && *v != '0';
+  }();
+  return on;
+}
+void q4_state_digest(const std::vector<float>& v, double* sum, double* wsum, double* sq) {
+  double a = 0.0, b = 0.0, c = 0.0;
+  for (size_t i = 0; i < v.size(); ++i) {
+    const double x = static_cast<double>(v[i]);
+    a += x;
+    b += x * static_cast<double>(i & 1023);
+    c += x * x;
+  }
+  *sum = a; *wsum = b; *sq = c;
+}
+}  // namespace
 
 LinearStateSnapshot Qwen4Exp::snapshot_linear_state(int row) {
   Impl& im = *impl_;
   if (row < 0 || row >= im.rows) throw std::out_of_range("Qwen4Exp::snapshot: row out of range");
   LinearStateSnapshot snap;
+  // q4pack(CoreX) 路径：GDN conv/recurrent 与 PLE 卷积窗口只存在于设备侧显存，
+  // 逐层 D2H 拷回主机；TP 时由 runner 负责把各 rank 的分片拼回全量布局。
+  if (im.is_q4pack) {
+    if (!im.dev_runner) return snap;
+    // q4pack 模式下 im.layers 为空，GDN 规格在 im.dev_spec.layers 里。
+    const auto& dl_layers = im.dev_spec.layers;
+    for (int li = 0; li < static_cast<int>(dl_layers.size()); ++li) {
+      const Qwen4DeviceLayer& dl = dl_layers[li];
+      if (!dl.is_linear || dl.state_idx < 0) continue;
+      LinearLayerState ls;
+      ls.layer = li;
+      ls.conv.assign(static_cast<size_t>(dl.conv_dim) * (dl.kernel - 1), 0.0f);
+      ls.recurrent.assign(static_cast<size_t>(dl.num_v) * dl.dk * dl.dv, 0.0f);
+      im.dev_runner->sync_state_to_host(row, li, ls.conv.data(), ls.recurrent.data());
+      snap.layers[li] = std::move(ls);
+    }
+    if (im.ple.enabled) {
+      const int hcH = im.cfg.hc_count * im.cfg.hidden_size;
+      const int state_len = im.dev_spec.ple.conv_kernel > 0
+                                ? (im.dev_spec.ple.conv_kernel - 1) * im.dev_spec.ple.conv_dilation
+                                : im.cfg.ple_conv_state_len;
+      LinearLayerState ls;
+      ls.layer = im.ple.layer_idx + 1000000;
+      for (int64_t v : im.ple.contexts[row]) ls.conv.push_back(static_cast<float>(v));
+      ls.recurrent.assign(static_cast<size_t>(hcH) * state_len, 0.0f);
+      im.dev_runner->sync_ple_state_to_host(row, ls.recurrent.data());
+      snap.layers[ls.layer] = std::move(ls);
+    }
+    if (q4_state_debug()) {
+      const LinearLayerState* l0 = nullptr;
+      const LinearLayerState* lp = nullptr;
+      for (const auto& kv : snap.layers) {
+        if (kv.first < 1000000 && !l0) l0 = &kv.second;
+        if (kv.first >= 1000000) lp = &kv.second;
+      }
+      if (l0) {
+        double a, b, c, d, e, f;
+        q4_state_digest(l0->conv, &a, &b, &c);
+        q4_state_digest(l0->recurrent, &d, &e, &f);
+        std::fprintf(stderr,
+                     "[snapchk] layers=%zu first_li layer_conv=%.7g/%.7g/%.7g rec=%.7g/%.7g/%.7g\n",
+                     snap.layers.size(), a, b, c, d, e, f);
+      }
+      if (lp) {
+        double d, e, f;
+        q4_state_digest(lp->recurrent, &d, &e, &f);
+        std::fprintf(stderr, "[snapchk] ple rec=%.7g/%.7g/%.7g ctxsz=%zu\n", d, e, f,
+                     lp->conv.size());
+      }
+    }
+    return snap;
+  }
   for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
     const Q4Layer& layer = im.layers[li];
     if (layer.type != "linear_attention") continue;
@@ -1731,18 +1834,127 @@ LinearStateSnapshot Qwen4Exp::snapshot_linear_state(int row) {
     ls.recurrent = rowp.conv;
     snap.layers[ls.layer] = std::move(ls);
   }
+  // QSA 索引器 key 历史：conv = 扁平化历史；key = 2000000 + 索引器层序号。
+  int idx_order = 0;
+  for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
+    if (im.layers[li].attn.idx_n_heads <= 0) continue;
+    if (row < static_cast<int>(im.idx_state.size()) &&
+        idx_order < static_cast<int>(im.idx_state[row].size())) {
+      LinearLayerState ls;
+      ls.layer = 2000000 + idx_order;
+      ls.conv = im.idx_state[row][idx_order];
+      snap.layers[ls.layer] = std::move(ls);
+    }
+    ++idx_order;
+  }
   return snap;
 }
 
 void Qwen4Exp::restore_linear_state(int row, const LinearStateSnapshot& snapshot) {
   Impl& im = *impl_;
   if (row < 0 || row >= im.rows) throw std::out_of_range("Qwen4Exp::restore: row out of range");
+  // q4pack(CoreX) 路径：把快照里的 GDN 状态与 PLE 状态拷回设备；KV 不需要搬运——
+  // 复用的块仍在设备 KV 池里占据原槽位（radix 树持有其引用，槽位不会被重分配）。
+  if (im.is_q4pack) {
+    if (!im.dev_runner) return;
+    for (const auto& kv : snapshot.layers) {
+      const int key = kv.first;
+      if (key >= 1000000) {
+        if (!im.ple.enabled || key - 1000000 != im.ple.layer_idx) continue;
+        const int hcH = im.cfg.hc_count * im.cfg.hidden_size;
+        const int state_len = im.dev_spec.ple.conv_kernel > 0
+                                  ? (im.dev_spec.ple.conv_kernel - 1) * im.dev_spec.ple.conv_dilation
+                                  : im.cfg.ple_conv_state_len;
+        if (kv.second.recurrent.size() != static_cast<size_t>(hcH) * state_len) continue;
+        std::vector<int64_t>& ctx = im.ple.contexts[row];
+        ctx.assign(kv.second.conv.size(), 0);
+        for (size_t k = 0; k < kv.second.conv.size(); ++k) {
+          ctx[k] = static_cast<int64_t>(kv.second.conv[k]);
+        }
+        im.dev_runner->upload_ple_state_from_host(row, kv.second.recurrent.data());
+        continue;
+      }
+      if (key < 0 || key >= static_cast<int>(im.dev_spec.layers.size())) continue;
+      const Qwen4DeviceLayer& dl = im.dev_spec.layers[key];
+      if (!dl.is_linear || dl.state_idx < 0) continue;
+      if (kv.second.conv.size() != static_cast<size_t>(dl.conv_dim) * (dl.kernel - 1)) continue;
+      if (kv.second.recurrent.size() != static_cast<size_t>(dl.num_v) * dl.dk * dl.dv) continue;
+      im.dev_runner->upload_state_from_host(row, key, kv.second.conv.data(),
+                                            kv.second.recurrent.data());
+    }
+    if (q4_state_debug()) {
+      static const bool verify = [] {
+        const char* v = std::getenv("COFFIN_Q4_STATE_DEBUG");
+        return v && v[0] == '2';
+      }();
+      const LinearLayerState* l0 = nullptr;
+      const LinearLayerState* lp = nullptr;
+      for (const auto& kv : snapshot.layers) {
+        if (kv.first < 1000000 && !l0) l0 = &kv.second;
+        if (kv.first >= 1000000) lp = &kv.second;
+      }
+      if (l0) {
+        double a, b, c, d, e, f;
+        q4_state_digest(l0->conv, &a, &b, &c);
+        q4_state_digest(l0->recurrent, &d, &e, &f);
+        std::fprintf(stderr,
+                     "[restchk] layers=%zu snap_conv=%.7g/%.7g/%.7g snap_rec=%.7g/%.7g/%.7g\n",
+                     snapshot.layers.size(), a, b, c, d, e, f);
+      }
+      if (lp) {
+        double d, e, f;
+        q4_state_digest(lp->recurrent, &d, &e, &f);
+        std::fprintf(stderr, "[restchk] snap_ple=%.7g/%.7g/%.7g ctxsz=%zu\n", d, e, f,
+                     lp->conv.size());
+      }
+      if (verify) {
+        // Round-trip: read the GDN state back from device and diff against the snapshot.
+        for (const auto& kv : snapshot.layers) {
+          const int key = kv.first;
+          if (key < 0 || key >= static_cast<int>(im.dev_spec.layers.size())) continue;
+          const Qwen4DeviceLayer& dl = im.dev_spec.layers[key];
+          if (!dl.is_linear || dl.state_idx < 0) continue;
+          std::vector<float> c(kv.second.conv.size(), 0.0f);
+          std::vector<float> r(kv.second.recurrent.size(), 0.0f);
+          im.dev_runner->sync_state_to_host(row, key, c.data(), r.data());
+          double mc = 0.0, mr = 0.0;
+          size_t nc = 0, nr = 0;
+          for (size_t i = 0; i < c.size(); ++i) {
+            const double d = std::fabs(static_cast<double>(c[i]) - kv.second.conv[i]);
+            if (d > 1e-9) ++nc;
+            if (d > mc) mc = d;
+          }
+          for (size_t i = 0; i < r.size(); ++i) {
+            const double d = std::fabs(static_cast<double>(r[i]) - kv.second.recurrent[i]);
+            if (d > 1e-9) ++nr;
+            if (d > mr) mr = d;
+          }
+          if (mc > 0.0 || mr > 0.0) {
+            std::fprintf(stderr,
+                         "[restchk] MISMATCH layer=%d conv_max=%.6g (%zu) rec_max=%.6g (%zu)\n",
+                         key, mc, nc, mr, nr);
+          }
+        }
+        std::fprintf(stderr, "[restchk] roundtrip done\n");
+      }
+    }
+    return;
+  }
   int ple_order = 0;
   for (int li = 0; li < static_cast<int>(im.layers.size()); ++li) {
     if (im.layers[li].ple) ++ple_order;
   }
   for (const auto& kv : snapshot.layers) {
     const int key = kv.first;
+    if (key >= 2000000) {
+      // QSA 索引器历史恢复（conv = 扁平化历史）。
+      const int idx_order = key - 2000000;
+      if (row < static_cast<int>(im.idx_state.size()) &&
+          idx_order < static_cast<int>(im.idx_state[row].size())) {
+        im.idx_state[row][idx_order] = kv.second.conv;
+      }
+      continue;
+    }
     if (key >= 1000000) {
       const int li = key - 1000000;
       int order = 0;
@@ -1766,6 +1978,38 @@ void Qwen4Exp::restore_linear_state(int row, const LinearStateSnapshot& snapshot
     st.conv = kv.second.conv;
     st.recurrent = kv.second.recurrent;
   }
+}
+
+// 持久化前缀缓存：KV 常驻设备池（q4pack/CoreX），导出/导入一块 KV 的规范主机
+// 镜像由 dev_runner 完成（TP 时各 rank 分片聚合/散射到全量 head 布局）。
+std::size_t Qwen4Exp::kv_block_bytes() const {
+  const Impl& im = *impl_;
+  if (!im.is_q4pack || !im.dev_runner) return 0;
+  return im.dev_runner->kv_block_bytes();
+}
+
+bool Qwen4Exp::export_kv_blocks(const std::vector<int>& blocks, void* dst) {
+  Impl& im = *impl_;
+  if (!im.is_q4pack || !im.dev_runner || !dst) return false;
+  const size_t sz = im.dev_runner->kv_block_bytes();
+  if (sz == 0) return false;
+  char* out = static_cast<char*>(dst);
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    if (!im.dev_runner->export_kv_block_to_host(blocks[i], out + i * sz)) return false;
+  }
+  return true;
+}
+
+bool Qwen4Exp::import_kv_blocks(const std::vector<int>& blocks, const void* src) {
+  Impl& im = *impl_;
+  if (!im.is_q4pack || !im.dev_runner || !src) return false;
+  const size_t sz = im.dev_runner->kv_block_bytes();
+  if (sz == 0) return false;
+  const char* in = static_cast<const char*>(src);
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    if (!im.dev_runner->import_kv_block_from_host(blocks[i], in + i * sz)) return false;
+  }
+  return true;
 }
 
 // MTP 草稿单步
@@ -1822,10 +2066,10 @@ std::pair<std::vector<float>, std::vector<float>> Qwen4Exp::mtp_step_with_embed(
   Q4Layer& dl = m.layer;
 
   // 注意力超连接读门。
-  std::vector<float> xn, mixed_a, inject_a;
-  hyper_read(dl.attn_hyper, projected.data(), hc, H, c.hc_lowrank, xn, mixed_a, inject_a);
+  std::vector<float> xn, mixed_a, inject_a, hyper_a;
+  hyper_read(dl.attn_hyper, projected.data(), hc, H, c.hc_lowrank, xn, mixed_a, inject_a, hyper_a);
 
-  // 稠密 GQA 回退（与主干 full-attn 层同一套算术），草稿层单独一块 KV 池。
+  // 草稿层注意力：与主干 indexed_attention 同一套 QSA 索引器 + GQA 算术，草稿层单独一块 KV 池。
   std::vector<float> h_a(H);
   {
     const int qg_n = nh * 2 * hd;
@@ -1846,6 +2090,27 @@ std::pair<std::vector<float>, std::vector<float>> Qwen4Exp::mtp_step_with_embed(
 
     const float* cos_row = im.cos_table.data() + pos * rot;
     const float* sin_row = im.sin_table.data() + pos * rot;
+
+    // QSA 索引器：走 MTP 自己的 key 历史（m.idx_hist），不触碰主干 idx_state。
+    std::vector<int64_t> selected;
+    if (dl.attn.idx_n_heads > 0) {
+      auto& hist = m.idx_hist;
+      const int idim = dl.attn.idx_dim;
+      std::vector<float> qk(dl.attn.idx_n_heads * idim + idim);
+      dl.attn.idx_qk.project(mixed_a.data(), 1, qk.data());
+      std::vector<float> iq(dl.attn.idx_n_heads * idim), ik(idim);
+      std::memcpy(iq.data(), qk.data(), dl.attn.idx_n_heads * idim * sizeof(float));
+      std::memcpy(ik.data(), qk.data() + dl.attn.idx_n_heads * idim, idim * sizeof(float));
+      dl.attn.idx_q_norm.apply(iq.data(), dl.attn.idx_n_heads, iq.data());
+      for (int hh = 0; hh < dl.attn.idx_n_heads; ++hh) {
+        rope_half(iq.data() + hh * idim, idim, rot, cos_row, sin_row);
+      }
+      hist.insert(hist.end(), ik.begin(), ik.end());
+      qsa_select_slots(dl.attn, hist, iq.data(),
+                       static_cast<int>(hist.size() / idim), rot,
+                       im.cos_table.data(), im.sin_table.data(), selected);
+    }
+
     std::vector<float> q_out(nh * hd), k_out(nkv * hd);
     backend().rope_apply(qn.data(), kn.data(), cos_row, sin_row, 1, nh, nkv, hd, rot,
                          q_out.data(), k_out.data());
@@ -1857,32 +2122,43 @@ std::pair<std::vector<float>, std::vector<float>> Qwen4Exp::mtp_step_with_embed(
 
     const int64_t slot = m.seq_len;
     m.kv->write_token(0, slot, k_i8.data(), k_s.data(), v_i8.data(), v_s.data());
-    std::vector<int64_t> slots(m.seq_len + 1);
-    for (int p = 0; p <= m.seq_len; ++p) slots[p] = p;
+
+    std::vector<int64_t> slots;
+    int64_t slot_n;
+    if (dl.attn.idx_n_heads > 0) {
+      slots.resize(selected.size());
+      for (size_t j = 0; j < selected.size(); ++j) slots[j] = selected[j];
+      slot_n = static_cast<int64_t>(selected.size());
+    } else {
+      slots.resize(m.seq_len + 1);
+      for (int p = 0; p <= m.seq_len; ++p) slots[p] = p;
+      slot_n = m.seq_len + 1;
+    }
 
     std::vector<float> attn_out(nh * hd);
     backend().attn_paged(q_out.data(), gate.data(), m.kv->k_data(0), m.kv->v_data(0),
                          m.kv->k_scale(0), m.kv->v_scale(0), slots.data(),
-                         static_cast<int64_t>(m.seq_len + 1), nh, nkv, hd, scale,
+                         slot_n, nh, nkv, hd, scale,
                          attn_out.data());
     dl.attn.o_proj.project(attn_out.data(), 1, h_a.data());
   }
 
-  // 注意力写回。
+  // 注意力写回：base = un-normalized residual stream (hyper_a)。
   std::vector<float> x_after_a(hcH);
-  apply_injection(h_a.data(), xn.data(), inject_a.data(), hc, H, x_after_a.data());
+  apply_injection(h_a.data(), hyper_a.data(), inject_a.data(), hc, H, x_after_a.data());
 
   // MLP 超连接读门 + MoE。
-  std::vector<float> xn2, mixed_m, inject_m;
-  hyper_read(dl.mlp_hyper, x_after_a.data(), hc, H, c.hc_lowrank, xn2, mixed_m, inject_m);
+  std::vector<float> xn2, mixed_m, inject_m, hyper_m;
+  hyper_read(dl.mlp_hyper, x_after_a.data(), hc, H, c.hc_lowrank, xn2, mixed_m, inject_m, hyper_m);
   std::vector<float> routed(H);
   q4_moe(dl, mixed_m.data(), H, c.norm_topk_prob, routed);
   std::vector<float> multi(hcH);
-  apply_injection(routed.data(), xn2.data(), inject_m.data(), hc, H, multi.data());
+  apply_injection(routed.data(), hyper_m.data(), inject_m.data(), hc, H, multi.data());
 
   // 末端 combine_and_mix：multi 已写回，mixed = 末端读门塌缩结果。
-  std::vector<float> xn_t, mixed_t, inject_t;
-  hyper_read(m.terminal, multi.data(), hc, H, c.hc_lowrank, xn_t, mixed_t, inject_t);
+  std::vector<float> xn_t, mixed_t, inject_t, hyper_t_unused;
+  hyper_read(m.terminal, multi.data(), hc, H, c.hc_lowrank, xn_t, mixed_t, inject_t,
+             hyper_t_unused);
 
   ++m.seq_len;
   // 草稿链状态是未塌缩的 multi（hcH），下一步 hidden_projection 吃它；logits 只由
@@ -1990,9 +2266,9 @@ VerifyResult Qwen4Exp::run_forward(const ForwardRequest& req, int keep, bool wan
       }
 
       // Attention hyper-connection read
-      std::vector<float> xn, mixed, inject;
-      hyper_read(layer.attn_hyper, x.data(), hc, H, c.hc_lowrank, xn, mixed, inject);
-      std::vector<float> hyper_attn(xn);  // write-back base = normed stream
+      std::vector<float> xn, mixed, inject, hyper_attn;
+      hyper_read(layer.attn_hyper, x.data(), hc, H, c.hc_lowrank, xn, mixed, inject, hyper_attn);
+      // Write-back base = un-normalized residual stream (x_d), matching gated_residual.py.
 
       std::vector<float> h(H);
 
@@ -2060,7 +2336,7 @@ VerifyResult Qwen4Exp::run_forward(const ForwardRequest& req, int keep, bool wan
                    g.sigmoid_gate, gated.data());
         g.out.project(gated.data(), 1, h.data());
       } else {
-        // Plain GQA dense fallback (QSA indexer sparse selection is P1).
+        // Indexed-attention: QSA 索引器块选择（见下），未启用索引器时回退稠密 GQA。
         Q4Attn& a = layer.attn;
         const int qg_n = nh * 2 * hd;
         std::vector<float> fused(qg_n + nkv * hd + nkv * hd);
@@ -2137,9 +2413,9 @@ VerifyResult Qwen4Exp::run_forward(const ForwardRequest& req, int keep, bool wan
       x.swap(x_after);
 
       // MLP hyper-connection read
-      std::vector<float> xn2, mixed2, inject2;
-      hyper_read(layer.mlp_hyper, x.data(), hc, H, c.hc_lowrank, xn2, mixed2, inject2);
-      std::vector<float> hyper_mlp(xn2);
+      std::vector<float> xn2, mixed2, inject2, hyper_mlp;
+      hyper_read(layer.mlp_hyper, x.data(), hc, H, c.hc_lowrank, xn2, mixed2, inject2, hyper_mlp);
+      // Write-back base = un-normalized residual stream (x_d).
 
       // MoE.
       Q4Layer& l = layer;
@@ -2208,8 +2484,9 @@ VerifyResult Qwen4Exp::run_forward(const ForwardRequest& req, int keep, bool wan
     // 未塌缩的 4 路残差流 x 即草稿链种子 hidden；末端 mixer 塌缩出单路过 lm_head。
     if (want_hidden) result.hidden[ti] = x;
     if (ti >= total - keep) {
-      std::vector<float> xn_t, mixed_t, inject_t;
-      hyper_read(im.terminal, x.data(), hc, H, c.hc_lowrank, xn_t, mixed_t, inject_t);
+      std::vector<float> xn_t, mixed_t, inject_t, hyper_t_unused;
+      hyper_read(im.terminal, x.data(), hc, H, c.hc_lowrank, xn_t, mixed_t, inject_t,
+                 hyper_t_unused);
       std::vector<float> logits(V);
       im.lm_head.project(mixed_t.data(), 1, logits.data());
       result.logits[ti - (total - keep)] = std::move(logits);

@@ -1,11 +1,14 @@
 // Coffin.cpp -- byte-level BPE tokenizer (HF tokenizer.json) + built-in Qwen ChatML template.
 #include "coffin/tokenizer.hpp"
+#include "qwen4_pretok.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 
@@ -99,38 +102,17 @@ const ByteMap& byte_map() {
   return m;
 }
 
-// classification
-
-bool is_digit(uint32_t cp) { return cp >= '0' && cp <= '9'; }
-
-bool is_letter(uint32_t cp) {
-  if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) return true;
-  if (cp < 128) return false;
-  if (cp >= 0x3040 && cp <= 0x30FF) return true;  // kana
-  if (cp >= 0x3400 && cp <= 0x4DBF) return true;  // CJK ext A
-  if (cp >= 0x4E00 && cp <= 0x9FFF) return true;  // CJK unified
-  if (cp >= 0xF900 && cp <= 0xFAFF) return true;  // CJK compat
-  if (cp >= 0xAC00 && cp <= 0xD7AF) return true;  // Hangul
-  if (cp >= 0x3000 && cp <= 0x303F) return true;  // CJK punctuation
-  if (cp >= 0xFF00 && cp <= 0xFFEF) return true;  // fullwidth
-  if (cp >= 0x80 && cp < 0x100) return true;    // Latin-1 letters
-  return true;                                     // other non-ASCII (emoji etc.)
-}
-
-bool is_space(uint32_t cp) {
-  return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v';
-}
-
-char category(uint32_t cp) {
-  if (is_space(cp)) return 'w';
-  if (is_digit(cp)) return 'd';
-  if (is_letter(cp)) return 'l';
-  return 's';
-}
+// classification / pre-tokenization (Qwen4 regex, Unicode-property exact)
 
 bool file_exists(const std::string& p) {
   std::ifstream f(p, std::ios::binary);
   return f.good();
+}
+
+std::string read_text_file(const std::string& p) {
+  std::ifstream f(p, std::ios::binary);
+  if (!f) return "";
+  return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
 std::string config_token(const Json& v) {
@@ -139,63 +121,9 @@ std::string config_token(const Json& v) {
   return "";
 }
 
-// pre-tokenization (GPT-2 approximation)
-
+// Split a fragment into regex pieces matching the official Qwen4 pat_str.
 std::vector<std::string> pretokenize(const std::string& frag) {
-  DecodedUtf8 d = decode_utf8(frag);
-  std::vector<std::string> chunks;
-  size_t i = 0, n = d.cps.size();
-
-  static const char* kContractions[] = {"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"};
-
-  while (i < n) {
-    if (d.cps[i] == '\'') {
-      bool hit = false;
-      for (const char* suf : kContractions) {
-        size_t len = std::strlen(suf);
-        if (i + len <= n) {
-          std::string cand;
-          for (size_t k = 0; k < len; ++k) cand += d.slices[i + k];
-          if (cand == suf) {
-            std::string chunk;
-            for (size_t k = 0; k < len; ++k) chunk += d.slices[i + k];
-            chunks.push_back(chunk);
-            i += len;
-            hit = true;
-            break;
-          }
-        }
-      }
-      if (hit) continue;
-    }
-
-    if (d.cps[i] != ' ' && is_space(d.cps[i])) {
-      std::string sp;
-      while (i < n && d.cps[i] != ' ' && is_space(d.cps[i])) {
-        sp += d.slices[i];
-        ++i;
-      }
-      chunks.push_back(sp);
-      continue;
-    }
-
-    std::string chunk;
-    while (i < n && d.cps[i] == ' ') {
-      chunk += d.slices[i];
-      ++i;
-    }
-    if (i >= n) {
-      if (!chunk.empty()) chunks.push_back(chunk);
-      break;
-    }
-    char target = category(d.cps[i]);
-    while (i < n && category(d.cps[i]) == target) {
-      chunk += d.slices[i];
-      ++i;
-    }
-    chunks.push_back(chunk);
-  }
-  return chunks;
+  return qwen4::pretokenize(frag);
 }
 
 std::vector<std::string> bpe_merge(std::vector<std::string> toks,
@@ -325,9 +253,23 @@ Tokenizer Tokenizer::from_json(const Json& j) {
       std::string content = at.get_string("content", "");
       bool special = at.get_bool("special", true);
       if (id < 0 || content.empty()) continue;
+      // Some tokenizers (e.g. Qwen4) list the special tokens only under
+      // added_tokens, outside model.vocab.  Register them in the vocab and
+      // reverse map too, so eos lookup, decode_token() and is_special_id()
+      // see them.
+      if (static_cast<size_t>(id) >= t.vocab_.size()) t.vocab_.resize(id + 1, "");
+      if (t.vocab_[id].empty()) t.vocab_[id] = content;
+      if (t.token_to_id_.find(content) == t.token_to_id_.end()) {
+        t.token_to_id_[content] = id;
+      }
       t.added_tokens_[id] = content;
-      t.special_tokens_[content] = id;
-      if (special) t.special_ids_[std::to_string(id)] = true;
+      // Only special-flagged added tokens are control tokens; the rest stay
+      // ordinary vocabulary (encoded as plain text even when allow_special=true
+      // scans the other specials).
+      if (special) {
+        t.special_tokens_[content] = id;
+        t.special_ids_[std::to_string(id)] = true;
+      }
     }
   }
 
@@ -386,6 +328,32 @@ Tokenizer Tokenizer::load(const std::string& path) {
       }
     }
 
+    // Qwen4 checkpoints ship the chat template as a sidecar chat_template.jinja
+    // instead of embedding it in tokenizer_config.json.
+    if (t.chat_template_.empty()) {
+      const std::string cands[] = {dir + "/chat_template.jinja",
+                                   dir + "/tokenizer-compat/chat_template.jinja"};
+      for (const std::string& cp : cands) {
+        if (!file_exists(cp)) continue;
+        t.chat_template_ = read_text_file(cp);
+        if (!t.chat_template_.empty()) {
+          if (t.chat_template_.find("<think>") != std::string::npos) t.qwen4_template_ = true;
+          break;
+        }
+      }
+    }
+    // The Qwen4 dialogue family is also identifiable from its config model_type.
+    if (!t.qwen4_template_) {
+      const std::string cfgModel = dir + "/config.json";
+      if (file_exists(cfgModel)) {
+        std::string raw = read_text_file(cfgModel);
+        if (raw.find("qwen4_moe") != std::string::npos ||
+            raw.find("qwen4exp") != std::string::npos) {
+          t.qwen4_template_ = true;
+        }
+      }
+    }
+
     std::string genPath = dir + "/generation_config.json";
     if (file_exists(genPath)) {
       Json gj = Json::parse_file(genPath);
@@ -425,30 +393,39 @@ Tokenizer Tokenizer::load(const std::string& path) {
 
 // encoding
 
-std::vector<int> Tokenizer::encode(const std::string& text, bool add_special) const {
+std::vector<int> Tokenizer::encode(const std::string& text, bool add_special,
+                                    bool allow_special) const {
   std::vector<int> out;
   if (add_special && bos_id_ >= 0) out.push_back(bos_id_);
 
   size_t i = 0;
   while (i < text.size()) {
-    std::string hit;
-    for (const auto& kv : special_tokens_) {
-      const std::string& tok = kv.first;
-      if (text.compare(i, tok.size(), tok) == 0 && tok.size() > hit.size()) hit = tok;
-    }
-    if (!hit.empty()) {
-      out.push_back(special_tokens_.at(hit));
-      i += hit.size();
-      continue;
+    if (allow_special) {
+      std::string hit;
+      for (const auto& kv : special_tokens_) {
+        const std::string& tok = kv.first;
+        if (text.compare(i, tok.size(), tok) == 0 && tok.size() > hit.size()) hit = tok;
+      }
+      if (!hit.empty()) {
+        out.push_back(special_tokens_.at(hit));
+        i += hit.size();
+        continue;
+      }
     }
     size_t j = i;
-    while (j < text.size()) {
-      bool sp = false;
-      for (const auto& kv : special_tokens_) {
-        if (text.compare(j, kv.first.size(), kv.first) == 0) { sp = true; break; }
+    if (allow_special) {
+      while (j < text.size()) {
+        bool sp = false;
+        for (const auto& kv : special_tokens_) {
+          if (text.compare(j, kv.first.size(), kv.first) == 0) { sp = true; break; }
+        }
+        if (sp) break;
+        ++j;
       }
-      if (sp) break;
-      ++j;
+    } else {
+      // Treat the whole fragment as ordinary data: never split out a special
+      // token literal (prevent data-driven control-token injection).
+      j = text.size();
     }
     std::string frag = text.substr(i, j - i);
     std::vector<std::string> chunks = pretokenize(frag);
@@ -470,8 +447,12 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool add_special) co
 std::string Tokenizer::decode(const std::vector<int>& ids, bool skip_special) const {
   std::string out;
   for (int id : ids) {
-    if (id < 0 || static_cast<size_t>(id) >= vocab_.size()) continue;
-    const std::string& tok = vocab_[id];
+    if (id < 0) continue;
+    std::string tok;
+    if (static_cast<size_t>(id) < vocab_.size()) tok = vocab_[id];
+    auto at = added_tokens_.find(id);
+    if (tok.empty() && at != added_tokens_.end()) tok = at->second;
+    if (tok.empty()) continue;
     if (skip_special && special_tokens_.count(tok)) continue;
     append_token_bytes(tok, special_tokens_, out);
   }
@@ -479,8 +460,10 @@ std::string Tokenizer::decode(const std::vector<int>& ids, bool skip_special) co
 }
 
 std::string Tokenizer::decode_token(int id) const {
-  if (id < 0 || static_cast<size_t>(id) >= vocab_.size()) return "";
-  return vocab_[id];
+  if (id < 0) return "";
+  if (static_cast<size_t>(id) < vocab_.size() && !vocab_[id].empty()) return vocab_[id];
+  auto it = added_tokens_.find(id);
+  return it == added_tokens_.end() ? "" : it->second;
 }
 
 // lookups
@@ -491,8 +474,10 @@ int Tokenizer::token_to_id(const std::string& token) const {
 }
 
 std::string Tokenizer::id_to_token(int id) const {
-  if (id < 0 || static_cast<size_t>(id) >= vocab_.size()) return "";
-  return vocab_[id];
+  if (id < 0) return "";
+  if (static_cast<size_t>(id) < vocab_.size() && !vocab_[id].empty()) return vocab_[id];
+  auto it = added_tokens_.find(id);
+  return it == added_tokens_.end() ? "" : it->second;
 }
 
 int Tokenizer::eos_id() const { return eos_id_; }
@@ -500,16 +485,352 @@ int Tokenizer::im_start_id() const { return token_to_id("<|im_start|>"); }
 int Tokenizer::im_end_id() const { return token_to_id("<|im_end|>"); }
 
 bool Tokenizer::is_special_id(int id) const {
-  if (id < 0 || static_cast<size_t>(id) >= vocab_.size()) return false;
-  return special_tokens_.count(vocab_[id]) > 0;
+  std::string tok = decode_token(id);
+  return !tok.empty() && special_tokens_.count(tok) > 0;
 }
 
 // chat template
 
+namespace {
+
+struct TemplateSeg {
+  std::string text;
+  bool allow_special = true;
+};
+
+std::string trim_copy(std::string s) {
+  size_t a = 0;
+  while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+  size_t b = s.size();
+  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+  return s.substr(a, b - a);
+}
+
+std::string py_quote(const std::string& s) { return Json(s).dump(); }
+
+std::string py_scalar_dump(const Json& v) {
+  switch (v.type()) {
+    case Json::Type::Null: return "null";
+    case Json::Type::Bool: return v.as_bool() ? "true" : "false";
+    case Json::Type::String: return py_quote(v.as_string());
+    case Json::Type::Number: {
+      double n = v.as_number();
+      if (n == static_cast<double>(static_cast<long long>(n)) &&
+          std::fabs(n) < 9.0e15) {
+        return std::to_string(static_cast<long long>(n));
+      }
+      char buf[48];
+      std::snprintf(buf, sizeof(buf), "%.17g", n);
+      return buf;
+    }
+    default: return "";
+  }
+}
+
+std::string py_dump(const Json& v);
+
+std::string py_dump_object(const Json& v) {
+  if (v.size() == 0) return "{}";
+  std::vector<std::string> keys = v.key_order();
+  if (keys.size() != v.size()) {
+    keys.clear();
+    for (const auto& kv : v.members()) keys.push_back(kv.first);
+  }
+  std::string out = "{";
+  bool first = true;
+  for (const std::string& k : keys) {
+    if (!first) out += ", ";
+    first = false;
+    out += py_quote(k);
+    out += ": ";
+    out += py_dump(v.at(k));
+  }
+  out += "}";
+  return out;
+}
+
+std::string py_dump(const Json& v) {
+  if (v.is_array()) {
+    std::string out = "[";
+    bool first = true;
+    for (const Json& it : v.items()) {
+      if (!first) out += ", ";
+      first = false;
+      out += py_dump(it);
+    }
+    out += "]";
+    return out;
+  }
+  if (v.is_object()) return py_dump_object(v);
+  return py_scalar_dump(v);
+}
+
+Json normalize_tool_spec(const Json& t) {
+  if (!t.is_object()) throw std::invalid_argument("qwen4 template: unsupported tool spec");
+  if (t.get_string("type", "") == "function" && t.contains("function")) return t;
+  Json out = Json::object();
+  if (t.contains("function")) {
+    out["type"] = "function";
+    out["function"] = t.at("function");
+  } else {
+    out["type"] = "function";
+    out["function"] = t;
+  }
+  return out;
+}
+
+std::string argument_value_text(const Json& v) {
+  if (v.is_string()) return v.as_string();
+  return py_dump(v);
+}
+
+std::vector<std::pair<std::string, std::string>> normalize_arguments(
+    const std::string& arguments) {
+  std::vector<std::pair<std::string, std::string>> pairs;
+  std::string s = trim_copy(arguments);
+  if (s.empty()) return pairs;
+  Json parsed;
+  try {
+    parsed = Json::parse(s);
+  } catch (const std::exception&) {
+    throw std::invalid_argument("qwen4 template: tool arguments not valid JSON");
+  }
+  auto append_obj_pairs = [&](const Json& obj) {
+    for (const std::string& key : obj.key_order()) {
+      pairs.emplace_back(key, argument_value_text(obj.at(key)));
+    }
+  };
+  if (parsed.is_object()) {
+    append_obj_pairs(parsed);
+    return pairs;
+  }
+  if (parsed.is_array()) {
+    for (const Json& item : parsed.items()) {
+      if (!item.is_object())
+        throw std::invalid_argument("qwen4 template: list argument element must be object");
+      append_obj_pairs(item);
+    }
+    return pairs;
+  }
+  throw std::invalid_argument("qwen4 template: unsupported tool arguments type");
+}
+
+std::string resolve_effort(bool enable_thinking, const std::string& reasoning_effort) {
+  const std::string& raw = reasoning_effort;
+  if (!raw.empty() && raw != "xhigh" && raw != "high" && raw != "low" && raw != "off") {
+    throw std::invalid_argument("qwen4 template: unsupported reasoning_effort " + raw);
+  }
+  if (enable_thinking) {
+    if (raw == "off")
+      throw std::invalid_argument(
+          "qwen4 template: enable_thinking=true conflicts with reasoning_effort=off");
+    return raw.empty() ? "high" : raw;
+  }
+  if (!raw.empty() && raw != "off")
+    throw std::invalid_argument(
+        "qwen4 template: enable_thinking=false conflicts with reasoning_effort=" + raw);
+  return "off";
+}
+std::vector<ChatMessage> normalize_template_messages(
+    const std::vector<ChatMessage>& messages, bool preserve_thinking) {
+  std::vector<ChatMessage> msgs = messages;
+  for (ChatMessage& m : msgs) {
+    if (m.role == "developer") m.role = "system";
+    if (m.role != "system" && m.role != "user" && m.role != "assistant" && m.role != "tool")
+      throw std::invalid_argument("qwen4 template: unsupported message role " + m.role);
+  }
+  if (!preserve_thinking) {
+    int last_user = -1;
+    for (int i = static_cast<int>(msgs.size()) - 1; i >= 0; --i) {
+      if (msgs[i].role == "user") { last_user = i; break; }
+    }
+    if (last_user >= 0) {
+      for (int i = 0; i < last_user; ++i) {
+        if (msgs[i].role == "assistant") msgs[i].reasoning_content.clear();
+      }
+    }
+  }
+
+  std::vector<ChatMessage> out;
+  std::map<std::string, int> id_index;
+  size_t i = 0;
+  while (i < msgs.size()) {
+    if (msgs[i].role == "assistant") {
+      id_index.clear();
+      int pos = 0;
+      for (const ToolCall& c : msgs[i].tool_calls) {
+        ++pos;
+        if (c.id.empty()) continue;
+        if (id_index.find(c.id) == id_index.end()) id_index[c.id] = pos;
+      }
+      out.push_back(msgs[i++]);
+      continue;
+    }
+    if (msgs[i].role != "tool") {
+      out.push_back(msgs[i++]);
+      continue;
+    }
+    std::vector<ChatMessage> run;
+    bool unresolved = false;
+    std::vector<std::pair<int, ChatMessage>> keyed;
+    int off = 0;
+    while (i < msgs.size() && msgs[i].role == "tool") {
+      const ChatMessage& tm = msgs[i];
+      auto it = tm.tool_call_id.empty() ? id_index.end() : id_index.find(tm.tool_call_id);
+      if (it == id_index.end()) {
+        unresolved = true;
+      } else {
+        keyed.emplace_back(it->second * 100000 + off, tm);
+      }
+      run.push_back(tm);
+      ++off;
+      ++i;
+    }
+    if (unresolved) {
+      out.insert(out.end(), run.begin(), run.end());
+    } else {
+      std::stable_sort(keyed.begin(), keyed.end(),
+                       [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (const auto& kv : keyed) out.push_back(kv.second);
+    }
+  }
+  return out;
+}
+
+bool splittable_media(const std::string& content, size_t pos, size_t* len) {
+  static const char* kMedia[] = {
+      "<|vision_start|><|image_pad|><|vision_end|>",
+      "<|vision_start|><|video_pad|><|vision_end|>",
+      "<|audio_start|><|audio_pad|><|audio_end|>"};
+  for (const char* m : kMedia) {
+    size_t n = std::strlen(m);
+    if (content.compare(pos, n, m) == 0) {
+      *len = n;
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+RenderedChat Tokenizer::render_chat_template(const std::vector<ChatMessage>& messages,
+                                             bool add_generation_prompt,
+                                             bool enable_thinking,
+                                             const std::vector<Json>& tools,
+                                             const std::string& reasoning_effort,
+                                             bool preserve_thinking) const {
+  RenderedChat result;
+  if (!qwen4_template_) {
+    result.text = apply_chat_template(messages, add_generation_prompt, enable_thinking,
+                                      tools, reasoning_effort, preserve_thinking);
+    result.token_ids = encode(result.text, false, true);
+    return result;
+  }
+
+  const std::string effort = resolve_effort(enable_thinking, reasoning_effort);
+  std::vector<ChatMessage> msgs = normalize_template_messages(messages, preserve_thinking);
+
+  std::vector<TemplateSeg> segs;
+  auto sp = [&](const std::string& s) {
+    if (!s.empty()) segs.push_back({s, true});
+  };
+  auto dt = [&](const std::string& s) {
+    if (!s.empty()) segs.push_back({s, false});
+  };
+  auto dt_content = [&](const std::string& content) {
+    size_t i = 0;
+    while (i < content.size()) {
+      size_t len = 0;
+      if (splittable_media(content, i, &len)) {
+        sp(content.substr(i, len));
+        i += len;
+        continue;
+      }
+      size_t j = i + 1;
+      while (j < content.size() && !splittable_media(content, j, &len)) ++j;
+      dt(content.substr(i, j - i));
+      i = j;
+    }
+  };
+
+  sp("<|im_start|>system\n");
+  dt("Reasoning effort is set to " + effort + ".");
+  if (!tools.empty()) {
+    sp("\n\n");
+    sp("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+       "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+    for (const Json& t : tools) {
+      dt(py_dump(normalize_tool_spec(t)));
+      sp("\n");
+    }
+    sp("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+    sp("<tool_call>\n");
+    dt("<function={function-name}>\n<parameter={parameter-name}>\n"
+       "{parameter-value}\n</" "parameter>\n</" "function>\n");
+    sp("</" "tool_call>");
+  }
+  sp("<|im_end|>\n");
+
+  for (const ChatMessage& m : msgs) {
+    if (m.role == "system") {
+      sp("<|im_start|>system\n");
+      dt_content(m.content);
+      sp("<|im_end|>\n");
+    } else if (m.role == "user") {
+      sp("<|im_start|>user\n");
+      dt_content(m.content);
+      sp("<|im_end|>\n");
+    } else if (m.role == "assistant") {
+      sp("<|im_start|>assistant\n");
+      sp("<think>");
+      dt(trim_copy(m.reasoning_content));
+      sp("</" "think>");
+      dt(trim_copy(m.content));
+      for (const ToolCall& c : m.tool_calls) {
+        sp("<tool_call>\n");
+        std::string body = "<function=" + c.name + ">\n";
+        auto pairs = normalize_arguments(c.arguments);
+        for (const auto& kv : pairs) {
+          body += "<parameter=" + kv.first + ">\n" + kv.second +
+                  "\n</" "parameter>\n";
+        }
+        body += "</" "function>\n";
+        dt(body);
+        sp("</" "tool_call>");
+      }
+      sp("<|im_end|>");
+      sp("\n");
+    } else if (m.role == "tool") {
+      sp("<|im_start|>tool\n");
+      dt_content(m.content);
+      sp("\n<|im_end|>\n");
+    }
+  }
+
+  if (add_generation_prompt) {
+    sp("<|im_start|>assistant\n");
+    sp("<think>");
+    if (effort == "off") sp("</" "think>");
+  }
+
+  for (const TemplateSeg& s : segs) {
+    result.text += s.text;
+    std::vector<int> part = encode(s.text, false, s.allow_special);
+    result.token_ids.insert(result.token_ids.end(), part.begin(), part.end());
+  }
+  return result;
+}
+
 std::string Tokenizer::apply_chat_template(const std::vector<ChatMessage>& messages,
                                             bool add_generation_prompt,
                                             bool enable_thinking,
-                                            const std::vector<Json>& tools) const {
+                                            const std::vector<Json>& tools,
+                                            const std::string& reasoning_effort,
+                                            bool preserve_thinking) const {
+  if (qwen4_template_) {
+    return render_chat_template(messages, add_generation_prompt, enable_thinking,
+                                tools, reasoning_effort, preserve_thinking).text;
+  }
   std::string toolsBlock;
   if (!tools.empty()) {
     Json arr = Json::array();
@@ -546,7 +867,7 @@ std::string Tokenizer::apply_chat_template(const std::vector<ChatMessage>& messa
       if (!m.reasoning_content.empty()) {
         out += "<think>\n";
         out += m.reasoning_content;
-        out += "\n</think>\n";
+        out += "\n</" "think>\n";
       }
       if (!m.tool_calls.empty()) {
         out += "<tool_call>\n";
@@ -567,7 +888,7 @@ std::string Tokenizer::apply_chat_template(const std::vector<ChatMessage>& messa
           out += call.dump();
           out += "\n";
         }
-        out += "</tool_call>\n";
+        out += "</" "tool_call>\n";
       }
       out += content;
     } else if (role == "tool") {

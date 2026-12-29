@@ -6,6 +6,12 @@ Outputs into <out_dir>:
   experts_w4.bin    -- 40 layers of routed experts packed as ATG W4 group-128 (u32 + fp16 scale)
   dense.bin         -- fused dense weights (INT8 per-row + F32 scale, BF16 embed, F32 norms/router/conv)
   config.json, tokenizer.json, tokenizer_config.json (symlinks)
+
+量化策略（与 CoreX runner 默认值对齐）：
+  - W4G128 只用于路由专家；lm_head 为 INT8 per-row，router / shared_expert_gate /
+    embedding / PLE / MTP 草稿头均不做 W4（router/shared_gate 保留 F32）。
+  - 稠密层的可选 W4 由 tools/pack_dense_w4.py 单独生成 dense_w4.bin，且需
+    COFFIN_CX_Q4_W4_DENSE=1 才在设备侧启用；本脚本不打包稠密 W4。
 """
 import argparse
 import concurrent.futures

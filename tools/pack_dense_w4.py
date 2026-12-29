@@ -2,6 +2,13 @@
 """Pack Qwen4-35B-A3B dense projections directly from BF16 -> W4G128 (eliminates BF16->INT8->W4 double-quant).
 
 Writes <dst>/dense_w4.bin + <dst>/dense_w4_manifest.json alongside existing q4pack files.
+
+量化策略（与 CoreX runner 默认值对齐）：
+  - 路由专家（experts_w4.bin）始终 W4G128，本脚本不处理。
+  - router / shared_expert_gate / embedding / PLE / MTP 草稿头永不 W4，保留 F32/F16/INT8。
+  - lm_head 默认保留 INT8 per-row（来自 dense.bin）；仅在显式传 ``--w4-lmhead`` 时打包 W4。
+  - 其余稠密辅助投影（terminal/hyper/shared/qkv/o_proj 等）在此打包 W4，且仅当 runner
+    以 ``COFFIN_CX_Q4_W4_DENSE=1`` 开启稠密 W4 解码时才会被使用。
 """
 import argparse
 import json
@@ -18,6 +25,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
     ap.add_argument("--dst", required=True)
+    ap.add_argument("--w4-lmhead", action="store_true",
+                    help="把 lm_head 也打成 W4（默认关闭：lm_head 保留 INT8 per-row）")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -55,7 +64,10 @@ def main():
             off += len(data)
 
     print(f"[dense_w4] Packing direct BF16->W4G128 for {L} layers...", flush=True)
-    write_w4("lm_head", reader.read_f32("lm_head.weight"), report=True)
+    if args.w4_lmhead:
+        write_w4("lm_head", reader.read_f32("lm_head.weight"), report=True)
+    else:
+        print("  lm_head: skip W4 (kept INT8 per-row from dense.bin; pass --w4-lmhead to override)", flush=True)
     p_term = "model.language_model.hyper_connection_mixer."
     write_w4("terminal.down", reader.read_f32(p_term + "input_mix_weight_down.weight"))
     write_w4("terminal.up", reader.read_f32(p_term + "input_mix_weight_up.weight"))

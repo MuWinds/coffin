@@ -14,6 +14,7 @@
 #include "coffin/backend_accel.hpp"
 #include "coffin/dtype.hpp"
 #include "coffin/kv_cache.hpp"
+#include "coffin/mm.hpp"
 #include "coffin/ops.hpp"
 #include "coffin/quant.hpp"
 #include "coffin/weight_cache.hpp"
@@ -1216,7 +1217,7 @@ void CorexBackend::attn_prefill(const float* q, const float* gate, const int8_t*
                                      ksb.ptr(), vsb.ptr(), ob.ptr(), slb.ptr(),
                                      static_cast<int>(q_rows), static_cast<int>(nh),
                                      static_cast<int>(nkv), static_cast<int>(hd),
-                                     static_cast<int>(rep), scale, device_.stream(),
+                                     static_cast<int>(rep), 0, scale, device_.stream(),
                                      err.buf, CX_ERR_LEN);
   err.check(rc, "attn_prefill");
   ob.copy_device_to_host_async(out, q_n, device_.stream());
@@ -3370,13 +3371,13 @@ VerifyResult CorexQwen35Runner::run(const ForwardRequest& req, int keep,
         } else if (rep == 4 && hd <= 256) {
           err.check(coffin_attn_prefill_gqa4(qo_d, gt_d, pool.k.ptr(), pool.v.ptr(),
                                              pool.ks.ptr(), pool.vs.ptr(), ao_d, cur_slots,
-                                             total, nh, nkv, hd, spec_.attn_scale, st,
+                                             total, nh, nkv, hd, 0, spec_.attn_scale, st,
                                              err.buf, CX_ERR_LEN),
                     "attn_prefill_gqa4");
         } else {
           err.check(coffin_attn_prefill(qo_d, gt_d, pool.k.ptr(), pool.v.ptr(),
                                         pool.ks.ptr(), pool.vs.ptr(), ao_d, cur_slots,
-                                        total, nh, nkv, hd, rep, spec_.attn_scale, st,
+                                        total, nh, nkv, hd, rep, 0, spec_.attn_scale, st,
                                         err.buf, CX_ERR_LEN),
                     "attn_prefill");
         }
@@ -4462,8 +4463,21 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
   void reset_all() override;
   void reset_row(int row) override;
   void mark_kv_dirty() override;
+  // Q4 设备路径不落地 MTP 草稿头（无独立 MTP 索引器/缓存），明确标记不支持；
+  // 模型侧据此回退主机 CPU 草稿头，避免设备静默走错投机路径。
+  bool has_device_mtp() const override { return false; }
+  void sync_state_to_host(int row, int layer_idx, float* conv_dst, float* rec_dst) override;
+  void upload_state_from_host(int row, int layer_idx, const float* conv_src,
+                              const float* rec_src) override;
+  void sync_ple_state_to_host(int row, float* dst) override;
+  void upload_ple_state_from_host(int row, const float* src) override;
+  size_t kv_block_bytes() const override;
+  bool export_kv_block_to_host(int block_id, void* dst) override;
+  bool import_kv_block_from_host(int block_id, const void* src) override;
 
  private:
+  // Persistent prefix-cache helpers (canonical host block layout, TP-aware).
+  bool kv_block_ok(int block_id, int* bs_out) const;
   struct OwnedLinear {
     CachedWeight cw;
     bool valid = false;
@@ -4509,9 +4523,15 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
 
   void upload_linear(const Qwen4LinearRef& ref, OwnedLinear& dst, bool pack_w4);
   void upload_hyper(const Qwen4HyperRef& ref, OwnedHyper& dst, bool pack_w4);
+  // 构建本次请求逐 token 的 cos/sin 行表（多模态走三轴 mRoPE，纯文本退回一维表），
+  // 上传设备后返回设备行 0 指针；kernels 按请求内行号 i 读 cos[i*rot]。
+  void prepare_request_rope(const ForwardRequest& req, int T, const float*& cos_dev_out,
+                           const float*& sin_dev_out, CxErrBuf& err);
   void upload_f32(const float* src, size_t n, corex::CxDeviceBuffer& dst);
   void init_weights_and_state();
-  void ensure_kv_prefix_resident(int row, const int32_t* slot_row, int count);
+  // Prefix KV lives only in the device pools; fail loudly if a radix-adopted
+  // prefix points at slots this runner never wrote.
+  void verify_kv_prefix_resident(const int32_t* slot_row, int count);
 
   // Run INT8 prefill GEMM from already-quantized (xq, xs) using NN+ldc32 (or TN fallback).
   void gemm_i8_preq(const CachedWeight& cw, const void* xq, const void* xs,
@@ -4530,10 +4550,10 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
   int full_nkv_ = 0;
   int kh_start_ = 0;
   TpAllReduceBus* tp_bus_ = nullptr;
-  bool w4_dense_ = true;
-  bool keep_lmhead_i8_ = false;
+  bool w4_dense_ = false;
+  bool keep_lmhead_i8_ = true;
   bool keep_out_i8_ = false;
-  bool router_i8_ = true;
+  bool router_i8_ = false;
   bool fuse_shared_ = true;
   int shared_tpr_ = 0;        // 0=TPR32, 1=TPR64, 2=TPR128 for shared_down
   int out_tpr_ = 0;           // 0=TPR32 (faster on BI-V100!), 1=TPR128 for lin_out/o_proj
@@ -4563,6 +4583,9 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
   corex::CxDeviceBuffer ple_conv_next_;
 
   corex::CxDeviceBuffer cos_dev_, sin_dev_;
+  // Per-request mRoPE cos/sin 行表（T × rot），文本请求仍可退回一维表。
+  GrowBuf req_cos_dev_, req_sin_dev_;
+  std::vector<float> req_cos_host_, req_sin_host_;
   std::vector<DevLayer> layers_;
   std::vector<DevKVPool> kv_pools_;
   std::vector<uint8_t> slot_resident_;
@@ -4640,11 +4663,71 @@ void CorexQwen4Runner::upload_hyper(const Qwen4HyperRef& ref, OwnedHyper& dst, b
   upload_f32(ref.gain, static_cast<size_t>(spec_.hc_count) * spec_.hidden, dst.gain);
 }
 
+void CorexQwen4Runner::prepare_request_rope(const ForwardRequest& req, int T,
+                                            const float*& cos_dev_out,
+                                            const float*& sin_dev_out, CxErrBuf& err) {
+  const int rot = spec_.rotary_dim;
+  const int half = rot / 2;
+  const int start_pos = req.start_pos;
+  const MMInput* mm = req.mm.get();
+  const bool has_mm = mm != nullptr && mm->has_image();
+
+  // 纯文本且无 rope 偏移：直接复用设备一维表（请求内行号即绝对位置 - start_pos）。
+  if (!has_mm && req.rope_delta == 0 && spec_.cos_table != nullptr &&
+      spec_.sin_table != nullptr && start_pos >= 0 && start_pos + T <= spec_.max_seq) {
+    cos_dev_out = static_cast<const float*>(cos_dev_.ptr()) +
+                  static_cast<size_t>(start_pos) * rot;
+    sin_dev_out = static_cast<const float*>(sin_dev_.ptr()) +
+                  static_cast<size_t>(start_pos) * rot;
+    return;
+  }
+
+  const size_t row_bytes = static_cast<size_t>(rot) * sizeof(float);
+  req_cos_host_.assign(static_cast<size_t>(T) * rot, 0.0f);
+  req_sin_host_.assign(static_cast<size_t>(T) * rot, 0.0f);
+  const bool mrope_ready = spec_.inv_freq != nullptr && !spec_.mrope_section.empty();
+
+  for (int ti = 0; ti < T; ++ti) {
+    const int pos = start_pos + ti;
+    float* cos_row = req_cos_host_.data() + static_cast<size_t>(ti) * rot;
+    float* sin_row = req_sin_host_.data() + static_cast<size_t>(ti) * rot;
+    if (has_mm && mrope_ready && pos >= 0 && pos < mm->prompt_len) {
+      // 三轴 mRoPE：T/H/W 位置取自 mm.positions [3, prompt_len]，频率按 section 分配，
+      // 与 CPU mrope_cos_sin（mm.cpp）及 Python ops/mrope.py 对拍。
+      const int t = mm->positions[static_cast<size_t>(0) * mm->prompt_len + pos];
+      const int hh = mm->positions[static_cast<size_t>(1) * mm->prompt_len + pos];
+      const int ww = mm->positions[static_cast<size_t>(2) * mm->prompt_len + pos];
+      mrope_cos_sin(t, hh, ww, spec_.inv_freq, half, spec_.mrope_section, cos_row, sin_row);
+    } else {
+      const int dpos = has_mm ? pos + req.rope_delta : pos;
+      if (spec_.cos_table != nullptr && spec_.sin_table != nullptr && dpos >= 0 &&
+          dpos < spec_.max_seq) {
+        std::memcpy(cos_row, spec_.cos_table + static_cast<size_t>(dpos) * rot, row_bytes);
+        std::memcpy(sin_row, spec_.sin_table + static_cast<size_t>(dpos) * rot, row_bytes);
+      }
+    }
+  }
+
+  void* cos_d = req_cos_dev_.ptr(static_cast<size_t>(T) * row_bytes);
+  void* sin_d = req_sin_dev_.ptr(static_cast<size_t>(T) * row_bytes);
+  req_cos_dev_.buf.copy_host_to_device_async(req_cos_host_.data(),
+                                             static_cast<size_t>(T) * row_bytes,
+                                             be_.device().stream());
+  req_sin_dev_.buf.copy_host_to_device_async(req_sin_host_.data(),
+                                             static_cast<size_t>(T) * row_bytes,
+                                             be_.device().stream());
+  cos_dev_out = static_cast<const float*>(cos_d);
+  sin_dev_out = static_cast<const float*>(sin_d);
+  (void)err;
+}
+
 void CorexQwen4Runner::init_weights_and_state() {
-  w4_dense_ = env_flag_default("COFFIN_CX_Q4_W4_DENSE", true);
-  keep_lmhead_i8_ = env_flag_default("COFFIN_CX_Q4_KEEP_LMHEAD", false);
+  // 默认高精度稠密路径：稠密层保持 INT8 per-row、lm_head 保持 INT8、router 保持 F32。
+  // W4 稠密解码 / INT8 router 均需显式 env=1 opt-in；W4 只作用于路由专家 experts_w4.bin。
+  w4_dense_ = env_flag_default("COFFIN_CX_Q4_W4_DENSE", false);
+  keep_lmhead_i8_ = env_flag_default("COFFIN_CX_Q4_KEEP_LMHEAD", true);
   keep_out_i8_ = env_flag_default("COFFIN_CX_Q4_KEEP_OUT", false);
-  router_i8_ = env_flag_default("COFFIN_CX_Q4_ROUTER_I8", true);
+  router_i8_ = env_flag_default("COFFIN_CX_Q4_ROUTER_I8", false);
   fuse_shared_ = env_flag_default("COFFIN_CX_Q4_FUSE_SHARED", true);
   if (const char* v = std::getenv("COFFIN_CX_Q4_SHARED_TPR"); v && *v) {
     shared_tpr_ = std::atoi(v);
@@ -4864,34 +4947,354 @@ void CorexQwen4Runner::reset_row(int row) {
 }
 
 void CorexQwen4Runner::mark_kv_dirty() {
-  std::fill(slot_resident_.begin(), slot_resident_.end(), 0);
+  // 设备 KV 池是真值：本 runner 不回写主机 PagedKVCache。radix 树持有的块在淘汰前
+  // 不会被重新分配槽位，命中块的显存 KV 一直有效，因此这里无需作废任何东西。
 }
 
-void CorexQwen4Runner::ensure_kv_prefix_resident(int /*row*/, const int32_t* slot_row, int count) {
-  if (!spec_.kv || count <= 0) return;
+void CorexQwen4Runner::verify_kv_prefix_resident(const int32_t* slot_row, int count) {
+  if (slot_resident_.empty()) return;  // no paged KV pool
   for (int p = 0; p < count; ++p) {
     const int s = slot_row[p];
-    if (s < 0 || s >= static_cast<int>(slot_resident_.size()) || slot_resident_[s]) continue;
-    for (int pool = 0; pool < spec_.n_full; ++pool) {
-      const size_t dst_off = static_cast<size_t>(s) * spec_.nkv * spec_.hd;
-      const size_t dst_sc_off = static_cast<size_t>(s) * spec_.nkv;
-      const size_t src_off = (static_cast<size_t>(s) * full_nkv_ + kh_start_) * spec_.hd;
-      const size_t src_sc_off = static_cast<size_t>(s) * full_nkv_ + kh_start_;
-      corex::detail::cudaMemcpy(static_cast<int8_t*>(kv_pools_[pool].k.ptr()) + dst_off,
-                                spec_.kv->k_data(pool) + src_off, spec_.nkv * spec_.hd,
-                                corex::CX_MEMCPY_HOST_TO_DEVICE);
-      corex::detail::cudaMemcpy(static_cast<int8_t*>(kv_pools_[pool].v.ptr()) + dst_off,
-                                spec_.kv->v_data(pool) + src_off, spec_.nkv * spec_.hd,
-                                corex::CX_MEMCPY_HOST_TO_DEVICE);
-      corex::detail::cudaMemcpy(static_cast<float*>(kv_pools_[pool].ks.ptr()) + dst_sc_off,
-                                spec_.kv->k_scale(pool) + src_sc_off, spec_.nkv * sizeof(float),
-                                corex::CX_MEMCPY_HOST_TO_DEVICE);
-      corex::detail::cudaMemcpy(static_cast<float*>(kv_pools_[pool].vs.ptr()) + dst_sc_off,
-                                spec_.kv->v_scale(pool) + src_sc_off, spec_.nkv * sizeof(float),
-                                corex::CX_MEMCPY_HOST_TO_DEVICE);
+    if (s < 0 || s >= static_cast<int>(slot_resident_.size()) || !slot_resident_[s]) {
+      throw std::runtime_error("CorexQwen4Runner: prefix KV slot " + std::to_string(s) +
+                               " (pos " + std::to_string(p) + ") is not resident on device");
     }
-    slot_resident_[s] = 1;
   }
+}
+
+void CorexQwen4Runner::sync_state_to_host(int row, int layer_idx, float* conv_dst,
+                                          float* rec_dst) {
+  if (row < 0 || row >= spec_.rows) return;
+  if (layer_idx < 0 || layer_idx >= spec_.num_layers) return;
+  const Qwen4DeviceLayer& sl = spec_.layers[layer_idx];
+  if (!sl.is_linear || sl.state_idx < 0) return;
+  const size_t idx = static_cast<size_t>(row) * spec_.n_linear + sl.state_idx;
+  if (idx >= conv_states_.size()) return;
+  CXstream st = be_.device().stream();
+  const float* csrc = static_cast<const float*>(conv_states_[idx].ptr());
+  const float* rsrc = static_cast<const float*>(rec_states_[idx].ptr());
+  const int ke = sl.kernel - 1;
+  if (tp_world_ <= 1) {
+    corex::checkCx(corex::detail::cudaMemcpyAsync(conv_dst, csrc, conv_states_[idx].bytes(),
+                                                  corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                   "qwen4 sync_state_to_host(conv)");
+    corex::checkCx(corex::detail::cudaMemcpyAsync(rec_dst, rsrc, rec_states_[idx].bytes(),
+                                                  corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                   "qwen4 sync_state_to_host(rec)");
+  } else {
+    // 全量 conv 通道布局是 [q(kdim) | k(kdim) | v(vdim)]；本 rank 持有 q/k 头切片
+    // [r*kd_s, (r+1)*kd_s) 与 v 头切片 [r*vd_s, (r+1)*vd_s)，按通道优先散列回全量缓冲。
+    const int kd_s = sl.kdim, vd_s = sl.vdim;
+    const int kd_f = kd_s * tp_world_;
+    const size_t q_bytes = static_cast<size_t>(kd_s) * ke * sizeof(float);
+    const size_t v_bytes = static_cast<size_t>(vd_s) * ke * sizeof(float);
+    const size_t r = static_cast<size_t>(tp_rank_);
+    const float* cq_src = csrc;
+    const float* ck_src = csrc + static_cast<size_t>(kd_s) * ke;
+    const float* cv_src = csrc + static_cast<size_t>(2 * kd_s) * ke;
+    float* cq_dst = conv_dst + (r * kd_s) * ke;
+    float* ck_dst = conv_dst + (static_cast<size_t>(kd_f) + r * kd_s) * ke;
+    float* cv_dst = conv_dst + (2 * static_cast<size_t>(kd_f) + r * vd_s) * ke;
+    corex::checkCx(corex::detail::cudaMemcpyAsync(cq_dst, cq_src, q_bytes,
+                                                  corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                   "qwen4 sync_state_to_host(conv.q)");
+    corex::checkCx(corex::detail::cudaMemcpyAsync(ck_dst, ck_src, q_bytes,
+                                                  corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                   "qwen4 sync_state_to_host(conv.k)");
+    corex::checkCx(corex::detail::cudaMemcpyAsync(cv_dst, cv_src, v_bytes,
+                                                  corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                   "qwen4 sync_state_to_host(conv.v)");
+    const size_t rec_elems = static_cast<size_t>(sl.num_v) * sl.dk * sl.dv;
+    corex::checkCx(corex::detail::cudaMemcpyAsync(rec_dst + r * rec_elems, rsrc,
+                                                  rec_elems * sizeof(float),
+                                                  corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                   "qwen4 sync_state_to_host(rec.slice)");
+  }
+  be_.device().synchronize();
+}
+
+void CorexQwen4Runner::upload_state_from_host(int row, int layer_idx, const float* conv_src,
+                                              const float* rec_src) {
+  if (row < 0 || row >= spec_.rows) return;
+  if (layer_idx < 0 || layer_idx >= spec_.num_layers) return;
+  const Qwen4DeviceLayer& sl = spec_.layers[layer_idx];
+  if (!sl.is_linear || sl.state_idx < 0) return;
+  const size_t idx = static_cast<size_t>(row) * spec_.n_linear + sl.state_idx;
+  if (idx >= conv_states_.size()) return;
+  CXstream st = be_.device().stream();
+  float* cdst = static_cast<float*>(conv_states_[idx].ptr());
+  float* rdst = static_cast<float*>(rec_states_[idx].ptr());
+  const int ke = sl.kernel - 1;
+  if (tp_world_ <= 1) {
+    corex::checkCx(corex::detail::cudaMemcpyAsync(cdst, conv_src, conv_states_[idx].bytes(),
+                                                  corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                   "qwen4 upload_state_from_host(conv)");
+    corex::checkCx(corex::detail::cudaMemcpyAsync(rdst, rec_src, rec_states_[idx].bytes(),
+                                                  corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                   "qwen4 upload_state_from_host(rec)");
+  } else {
+    const int kd_s = sl.kdim, vd_s = sl.vdim;
+    const int kd_f = kd_s * tp_world_;
+    const size_t q_bytes = static_cast<size_t>(kd_s) * ke * sizeof(float);
+    const size_t v_bytes = static_cast<size_t>(vd_s) * ke * sizeof(float);
+    const size_t r = static_cast<size_t>(tp_rank_);
+    const float* cq_src = conv_src + (r * kd_s) * ke;
+    const float* ck_src = conv_src + (static_cast<size_t>(kd_f) + r * kd_s) * ke;
+    const float* cv_src = conv_src + (2 * static_cast<size_t>(kd_f) + r * vd_s) * ke;
+    float* cq_dst = cdst;
+    float* ck_dst = cdst + static_cast<size_t>(kd_s) * ke;
+    float* cv_dst = cdst + static_cast<size_t>(2 * kd_s) * ke;
+    corex::checkCx(corex::detail::cudaMemcpyAsync(cq_dst, cq_src, q_bytes,
+                                                  corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                   "qwen4 upload_state_from_host(conv.q)");
+    corex::checkCx(corex::detail::cudaMemcpyAsync(ck_dst, ck_src, q_bytes,
+                                                  corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                   "qwen4 upload_state_from_host(conv.k)");
+    corex::checkCx(corex::detail::cudaMemcpyAsync(cv_dst, cv_src, v_bytes,
+                                                  corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                   "qwen4 upload_state_from_host(conv.v)");
+    const size_t rec_elems = static_cast<size_t>(sl.num_v) * sl.dk * sl.dv;
+    corex::checkCx(corex::detail::cudaMemcpyAsync(rdst, rec_src + r * rec_elems,
+                                                  rec_elems * sizeof(float),
+                                                  corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                   "qwen4 upload_state_from_host(rec.slice)");
+  }
+  be_.device().synchronize();
+}
+
+void CorexQwen4Runner::sync_ple_state_to_host(int row, float* dst) {
+  // PLE 在 TP 下各 rank 持有完全相同的全量状态，只需 rank 0 回拷。
+  if (tp_world_ > 1 && tp_rank_ != 0) return;
+  if (row < 0 || row >= static_cast<int>(ple_conv_states_.size())) return;
+  if (!dst || !ple_conv_states_[row].ptr()) return;
+  corex::checkCx(corex::detail::cudaMemcpyAsync(dst, ple_conv_states_[row].ptr(),
+                                                ple_conv_states_[row].bytes(),
+                                                corex::CX_MEMCPY_DEVICE_TO_HOST,
+                                                be_.device().stream()),
+                 "qwen4 sync_ple_state_to_host");
+  be_.device().synchronize();
+}
+
+void CorexQwen4Runner::upload_ple_state_from_host(int row, const float* src) {
+  if (row < 0 || row >= static_cast<int>(ple_conv_states_.size())) return;
+  if (!src || !ple_conv_states_[row].ptr()) return;
+  corex::checkCx(corex::detail::cudaMemcpyAsync(ple_conv_states_[row].ptr(), src,
+                                                ple_conv_states_[row].bytes(),
+                                                corex::CX_MEMCPY_HOST_TO_DEVICE,
+                                                be_.device().stream()),
+                 "qwen4 upload_ple_state_from_host");
+  be_.device().synchronize();
+}
+
+// Persistent prefix cache: canonical KV block image (host side) 
+// Per layer p (full-attention layers in kv_pools_ order), per physical block b
+// (slots [b*bs, (b+1)*bs)):
+//   k  int8 [bs][nkv_full][hd]
+//   v  int8 [bs][nkv_full][hd]
+//   ks f32  [bs][nkv_full]
+//   vs f32  [bs][nkv_full]
+// Device pools are slot-major [num_slots][nkv_s][hd]; under TP each rank holds
+// its own (kh_start_, nkv_s) head shard, so export gathers/scatters rows and
+// exactly one rank per distinct kh_start_ writes the shared host image (ranks
+// sharing a kv head compute identical values); import lets every rank upload
+// its own shard from the same full image.
+size_t CorexQwen4Runner::kv_block_bytes() const {
+  if (!spec_.kv || spec_.n_full <= 0 || kv_pools_.empty()) return 0;
+  const size_t bs = static_cast<size_t>(spec_.kv->block_size());
+  const size_t nf = static_cast<size_t>(full_nkv_);
+  const size_t hd = static_cast<size_t>(spec_.hd);
+  const size_t per_layer = 2 * (bs * nf * hd + bs * nf * sizeof(float));
+  return per_layer * static_cast<size_t>(spec_.n_full);
+}
+
+bool CorexQwen4Runner::kv_block_ok(int block_id, int* bs_out) const {
+  if (!spec_.kv || spec_.n_full <= 0 || kv_pools_.empty()) return false;
+  const int bs = spec_.kv->block_size();
+  if (bs <= 0 || block_id < 0 || (block_id + 1) * bs > spec_.kv->num_slots()) return false;
+  if (spec_.nkv <= 0 || kh_start_ < 0 || kh_start_ + spec_.nkv > full_nkv_) return false;
+  if (bs_out) *bs_out = bs;
+  return true;
+}
+
+bool CorexQwen4Runner::export_kv_block_to_host(int block_id, void* dst) {
+  int bs = 0;
+  if (!dst || !kv_block_ok(block_id, &bs)) return false;
+  const int ns = spec_.nkv;
+  const int nf = full_nkv_;
+  const int hd = spec_.hd;
+  const size_t slot0 = static_cast<size_t>(block_id) * bs;
+  const size_t lk_full = static_cast<size_t>(bs) * nf * hd;
+  const size_t lks_full = static_cast<size_t>(bs) * nf * sizeof(float);
+  const size_t layer_bytes = 2 * (lk_full + lks_full);
+  const size_t off_v = slot0 * static_cast<size_t>(ns) * hd;      // bytes into k/v
+  const size_t off_s = slot0 * static_cast<size_t>(ns) * sizeof(float);  // bytes into ks/vs
+  CXstream st = be_.device().stream();
+  char* out = static_cast<char*>(dst);
+  try {
+    if (tp_world_ <= 1) {
+      for (int p = 0; p < spec_.n_full; ++p) {
+        DevKVPool& pool = kv_pools_[p];
+        char* lp = out + static_cast<size_t>(p) * layer_bytes;
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           lp, static_cast<const char*>(pool.k.ptr()) + off_v, lk_full,
+                           corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                       "qwen4 export_kv(k)");
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           lp + lk_full, static_cast<const char*>(pool.v.ptr()) + off_v, lk_full,
+                           corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                       "qwen4 export_kv(v)");
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           lp + 2 * lk_full, static_cast<const char*>(pool.ks.ptr()) + off_s,
+                           lks_full, corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                       "qwen4 export_kv(ks)");
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           lp + 2 * lk_full + lks_full,
+                           static_cast<const char*>(pool.vs.ptr()) + off_s, lks_full,
+                           corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                       "qwen4 export_kv(vs)");
+      }
+    } else {
+      const int rep = (tp_world_ > nf && nf > 0) ? (tp_world_ / nf) : 1;
+      const bool writer = (tp_rank_ % rep) == 0;
+      if (writer) {
+        const size_t sl_k = static_cast<size_t>(bs) * ns * hd;
+        const size_t sl_s = static_cast<size_t>(bs) * ns;
+        std::vector<uint8_t> tk(sl_k), tv(sl_k);
+        std::vector<float> tks(sl_s), tvs(sl_s);
+        for (int p = 0; p < spec_.n_full; ++p) {
+          DevKVPool& pool = kv_pools_[p];
+          char* lp = out + static_cast<size_t>(p) * layer_bytes;
+          corex::checkCx(corex::detail::cudaMemcpyAsync(
+                             tk.data(), static_cast<const char*>(pool.k.ptr()) + off_v, sl_k,
+                             corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                         "qwen4 export_kv(k,tp)");
+          corex::checkCx(corex::detail::cudaMemcpyAsync(
+                             tv.data(), static_cast<const char*>(pool.v.ptr()) + off_v, sl_k,
+                             corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                         "qwen4 export_kv(v,tp)");
+          corex::checkCx(corex::detail::cudaMemcpyAsync(
+                             tks.data(), static_cast<const char*>(pool.ks.ptr()) + off_s, sl_s,
+                             corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                         "qwen4 export_kv(ks,tp)");
+          corex::checkCx(corex::detail::cudaMemcpyAsync(
+                             tvs.data(), static_cast<const char*>(pool.vs.ptr()) + off_s, sl_s,
+                             corex::CX_MEMCPY_DEVICE_TO_HOST, st),
+                         "qwen4 export_kv(vs,tp)");
+          be_.device().synchronize();
+          for (int i = 0; i < bs; ++i) {
+            const size_t dst_row =
+                (static_cast<size_t>(i) * nf + static_cast<size_t>(kh_start_)) * hd;
+            const size_t src_row = static_cast<size_t>(i) * ns * hd;
+            std::memcpy(lp + dst_row, tk.data() + src_row, static_cast<size_t>(ns) * hd);
+            std::memcpy(lp + lk_full + dst_row, tv.data() + src_row,
+                        static_cast<size_t>(ns) * hd);
+            const size_t ds = static_cast<size_t>(i) * nf + static_cast<size_t>(kh_start_);
+            const size_t ss = static_cast<size_t>(i) * ns;
+            std::memcpy(lp + 2 * lk_full + ds * sizeof(float), tks.data() + ss,
+                        static_cast<size_t>(ns) * sizeof(float));
+            std::memcpy(lp + 2 * lk_full + lks_full + ds * sizeof(float), tvs.data() + ss,
+                        static_cast<size_t>(ns) * sizeof(float));
+          }
+        }
+      }
+    }
+    be_.device().synchronize();
+  } catch (const std::exception&) {
+    return false;
+  }
+  for (int i = 0; i < bs; ++i) {
+    const size_t s = slot0 + static_cast<size_t>(i);
+    if (s < slot_resident_.size()) slot_resident_[s] = 1;
+  }
+  return true;
+}
+
+bool CorexQwen4Runner::import_kv_block_from_host(int block_id, const void* src) {
+  int bs = 0;
+  if (!src || !kv_block_ok(block_id, &bs)) return false;
+  const int ns = spec_.nkv;
+  const int nf = full_nkv_;
+  const int hd = spec_.hd;
+  const size_t slot0 = static_cast<size_t>(block_id) * bs;
+  const size_t lk_full = static_cast<size_t>(bs) * nf * hd;
+  const size_t lks_full = static_cast<size_t>(bs) * nf * sizeof(float);
+  const size_t layer_bytes = 2 * (lk_full + lks_full);
+  const size_t off_v = slot0 * static_cast<size_t>(ns) * hd;
+  const size_t off_s = slot0 * static_cast<size_t>(ns) * sizeof(float);
+  CXstream st = be_.device().stream();
+  const char* in = static_cast<const char*>(src);
+  try {
+    if (tp_world_ <= 1) {
+      for (int p = 0; p < spec_.n_full; ++p) {
+        DevKVPool& pool = kv_pools_[p];
+        const char* lp = in + static_cast<size_t>(p) * layer_bytes;
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           static_cast<char*>(pool.k.ptr()) + off_v, lp, lk_full,
+                           corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                       "qwen4 import_kv(k)");
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           static_cast<char*>(pool.v.ptr()) + off_v, lp + lk_full, lk_full,
+                           corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                       "qwen4 import_kv(v)");
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           static_cast<char*>(pool.ks.ptr()) + off_s, lp + 2 * lk_full, lks_full,
+                           corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                       "qwen4 import_kv(ks)");
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           static_cast<char*>(pool.vs.ptr()) + off_s, lp + 2 * lk_full + lks_full,
+                           lks_full, corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                       "qwen4 import_kv(vs)");
+      }
+      be_.device().synchronize();
+    } else {
+      const size_t sl_k = static_cast<size_t>(bs) * ns * hd;
+      const size_t sl_s = static_cast<size_t>(bs) * ns;
+      std::vector<uint8_t> tk(sl_k), tv(sl_k);
+      std::vector<float> tks(sl_s), tvs(sl_s);
+      for (int p = 0; p < spec_.n_full; ++p) {
+        DevKVPool& pool = kv_pools_[p];
+        const char* lp = in + static_cast<size_t>(p) * layer_bytes;
+        for (int i = 0; i < bs; ++i) {
+          const size_t src_row =
+              (static_cast<size_t>(i) * nf + static_cast<size_t>(kh_start_)) * hd;
+          const size_t dst_row = static_cast<size_t>(i) * ns * hd;
+          std::memcpy(tk.data() + dst_row, lp + src_row, static_cast<size_t>(ns) * hd);
+          std::memcpy(tv.data() + dst_row, lp + lk_full + src_row,
+                      static_cast<size_t>(ns) * hd);
+          const size_t ss = static_cast<size_t>(i) * nf + static_cast<size_t>(kh_start_);
+          const size_t ds = static_cast<size_t>(i) * ns;
+          std::memcpy(tks.data() + ds, lp + 2 * lk_full + ss * sizeof(float),
+                      static_cast<size_t>(ns) * sizeof(float));
+          std::memcpy(tvs.data() + ds, lp + 2 * lk_full + lks_full + ss * sizeof(float),
+                      static_cast<size_t>(ns) * sizeof(float));
+        }
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           static_cast<char*>(pool.k.ptr()) + off_v, tk.data(), sl_k,
+                           corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                       "qwen4 import_kv(k,tp)");
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           static_cast<char*>(pool.v.ptr()) + off_v, tv.data(), sl_k,
+                           corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                       "qwen4 import_kv(v,tp)");
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           static_cast<char*>(pool.ks.ptr()) + off_s, tks.data(), sl_s,
+                           corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                       "qwen4 import_kv(ks,tp)");
+        corex::checkCx(corex::detail::cudaMemcpyAsync(
+                           static_cast<char*>(pool.vs.ptr()) + off_s, tvs.data(), sl_s,
+                           corex::CX_MEMCPY_HOST_TO_DEVICE, st),
+                       "qwen4 import_kv(vs,tp)");
+        be_.device().synchronize();
+      }
+    }
+  } catch (const std::exception&) {
+    return false;
+  }
+  for (int i = 0; i < bs; ++i) {
+    const size_t s = slot0 + static_cast<size_t>(i);
+    if (s < slot_resident_.size()) slot_resident_[s] = 1;
+  }
+  return true;
 }
 
 void CorexQwen4Runner::gemm_i8_preq(const CachedWeight& cw, const void* xq, const void* xs,
@@ -5018,7 +5421,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   auto p_start = [&]() { if (do_prof) cur_a = p_rec(); };
   auto p_end = [&](int id) { if (do_prof) pranges.push_back({id, cur_a, p_rec()}); };
 
-  ensure_kv_prefix_resident(row, req.slot_row, start_pos);
+  verify_kv_prefix_resident(req.slot_row, start_pos);
 
   // Upload token IDs and slot table via pinned staging.
   tok_host_.assign(req.tokens.begin(), req.tokens.end());
@@ -5216,7 +5619,8 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
     xn_ready = true;
   };
 
-  const bool use_wy_gdn = env_flag_default("COFFIN_CX_WY_GDN", true);
+  // WY 近似预填充默认关闭（长 prompt 近似，尚未与 CPU 路径完成对拍）；env=1 显式 opt-in。
+  const bool use_wy_gdn = env_flag_default("COFFIN_CX_WY_GDN", false);
   const bool use_attn_f16 = env_flag_default("COFFIN_CX_ATTN_F16", true);
   const bool skip_ple = env_flag_default("COFFIN_CX_Q4_SKIP_PLE", false);
   const bool use_persist = (T == 1 && !want_hidden && persist_hc_ && w4_dense_);
@@ -5543,8 +5947,9 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       }
       p_end(P_QKV);
 
-      const void* cos_p = static_cast<const float*>(cos_dev_.ptr()) + static_cast<size_t>(start_pos) * rot;
-      const void* sin_p = static_cast<const float*>(sin_dev_.ptr()) + static_cast<size_t>(start_pos) * rot;
+      const float* cos_p = nullptr;
+      const float* sin_p = nullptr;
+      prepare_request_rope(req, T, cos_p, sin_p, err);
       void* qo_d = q_out_.ptr(static_cast<size_t>(T) * q_n * sizeof(float));
       void* gt_d = gate_.ptr(static_cast<size_t>(T) * q_n * sizeof(float));
       const bool do_attn_f16 = (T > 1 && use_attn_f16 && T >= 64 && ctx_len <= 8192 &&
@@ -5686,7 +6091,10 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
           err.check(coffin_kv_quant(ko_d, ki8, ks, T * nkv, hd, hd, CX_KF32, st, err.buf, CX_ERR_LEN), "kvq_k");
           err.check(coffin_kv_quant(vr_d, vi8, vs, T * nkv, hd, hd, CX_KF32, st, err.buf, CX_ERR_LEN), "kvq_v");
           err.check(coffin_kv_write_paged(pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(), pool.vs.ptr(), ki8, ks, vi8, vs, cur_slots, T, nkv, hd, st, err.buf, CX_ERR_LEN), "kvw");
-          err.check(coffin_attn_prefill(qo_d, gt_d, pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(), pool.vs.ptr(), ao_d, cur_slots, T, nh, nkv, hd, rep, spec_.attn_scale, st, err.buf, CX_ERR_LEN), "attn_prefill");
+          // float fallback (T<64 or ctx>8192): attend the FULL prefix [0, start_pos+row],
+          // so pass slots_d (positions 0..ctx_len-1) plus q_off=start_pos. (Passing the
+          // sliced cur_slots made chunk 2+ attend only its own chunk -> prefix lost.)
+          err.check(coffin_attn_prefill(qo_d, gt_d, pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(), pool.vs.ptr(), ao_d, slots_d, T, nh, nkv, hd, rep, start_pos, spec_.attn_scale, st, err.buf, CX_ERR_LEN), "attn_prefill");
         }
         p_end(P_ATTN);
         p_start();
@@ -6259,6 +6667,12 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
     }
   }
 
+  // 本步写入的 KV 槽位已在设备池落盘：标记驻留（设备池即真值，无主机回写）。
+  for (int i = 0; i < T; ++i) {
+    const int s = req.slot_row[start_pos + i];
+    if (s >= 0 && s < static_cast<int>(slot_resident_.size())) slot_resident_[s] = 1;
+  }
+
   VerifyResult res;
   if (tp_world_ > 1 && tp_rank_ != 0) {
     return res;
@@ -6542,16 +6956,65 @@ class CorexQwen4TpRunner : public Qwen4DeviceRunner {
     return res;
   }
 
-  void reset_all() override { dispatch_simple(Op::ResetAll, 0); }
-  void reset_row(int row) override { dispatch_simple(Op::ResetRow, row); }
-  void mark_kv_dirty() override { dispatch_simple(Op::MarkDirty, 0); }
+  void reset_all() override { dispatch(Op::ResetAll, 0, 0); }
+  void reset_row(int row) override { dispatch(Op::ResetRow, row, 0); }
+  void mark_kv_dirty() override { dispatch(Op::MarkDirty, 0, 0); }
+  void sync_state_to_host(int row, int layer_idx, float* conv_dst, float* rec_dst) override {
+    dispatch(Op::SyncState, row, layer_idx, nullptr, nullptr, conv_dst, rec_dst);
+  }
+  void upload_state_from_host(int row, int layer_idx, const float* conv_src,
+                              const float* rec_src) override {
+    dispatch(Op::UploadState, row, layer_idx, conv_src, rec_src, nullptr, nullptr);
+  }
+  void sync_ple_state_to_host(int row, float* dst) override {
+    dispatch(Op::SyncPle, row, 0, nullptr, nullptr, dst, nullptr);
+  }
+  void upload_ple_state_from_host(int row, const float* src) override {
+    dispatch(Op::UploadPle, row, 0, src, nullptr, nullptr, nullptr);
+  }
+  size_t kv_block_bytes() const override { return runners_[0]->kv_block_bytes(); }
+  bool export_kv_block_to_host(int block_id, void* dst) override {
+    dispatch(Op::ExportKv, block_id, 0, nullptr, nullptr, static_cast<float*>(dst), nullptr);
+    return true;
+  }
+  bool import_kv_block_from_host(int block_id, const void* src) override {
+    dispatch(Op::ImportKv, block_id, 0, static_cast<const float*>(src), nullptr, nullptr,
+             nullptr);
+    return true;
+  }
 
  private:
-  enum class Op { Run, ResetAll, ResetRow, MarkDirty };
+  enum class Op { Run, ResetAll, ResetRow, MarkDirty, SyncState, UploadState, SyncPle, UploadPle,
+                  ExportKv, ImportKv };
 
-  void dispatch_simple(Op op, int arg) {
+  // Executes the current op on rank r's runner. Called on the owner thread of
+  // device r (rank 0 on the caller thread, ranks 1.. on their workers).
+  void exec_op(int r) {
+    CorexQwen4Runner& rn = *runners_[r];
+    switch (cur_op_) {
+      case Op::Run: rn.run(*cur_req_, cur_keep_, cur_want_hidden_, cur_ple_); break;
+      case Op::ResetAll: rn.reset_all(); break;
+      case Op::ResetRow: rn.reset_row(cur_arg_); break;
+      case Op::MarkDirty: rn.mark_kv_dirty(); break;
+      case Op::SyncState: rn.sync_state_to_host(cur_arg_, cur_arg2_, cur_dst1_, cur_dst2_); break;
+      case Op::UploadState: rn.upload_state_from_host(cur_arg_, cur_arg2_, cur_src1_, cur_src2_); break;
+      case Op::SyncPle: rn.sync_ple_state_to_host(cur_arg_, cur_dst1_); break;
+      case Op::UploadPle: rn.upload_ple_state_from_host(cur_arg_, cur_src1_); break;
+      case Op::ExportKv: rn.export_kv_block_to_host(cur_arg_, cur_dst1_); break;
+      case Op::ImportKv: rn.import_kv_block_from_host(cur_arg_, cur_src1_); break;
+    }
+  }
+
+  void dispatch(Op op, int arg, int arg2, const float* src1 = nullptr,
+                const float* src2 = nullptr, float* dst1 = nullptr,
+                float* dst2 = nullptr) {
     cur_op_ = op;
     cur_arg_ = arg;
+    cur_arg2_ = arg2;
+    cur_src1_ = src1;
+    cur_src2_ = src2;
+    cur_dst1_ = dst1;
+    cur_dst2_ = dst2;
     cur_err_.clear();
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -6560,9 +7023,12 @@ class CorexQwen4TpRunner : public Qwen4DeviceRunner {
     }
     cv_cmd_.notify_all();
     corex::detail::cudaSetDevice(bus_.devs[0]);
-    if (op == Op::ResetAll) runners_[0]->reset_all();
-    else if (op == Op::ResetRow) runners_[0]->reset_row(arg);
-    else if (op == Op::MarkDirty) runners_[0]->mark_kv_dirty();
+    try {
+      exec_op(0);
+    } catch (const std::exception& e) {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (cur_err_.empty()) cur_err_ = e.what();
+    }
     std::unique_lock<std::mutex> lk(mu_);
     cv_done_.wait(lk, [&]() { return done_cnt_ == world_ - 1; });
     if (!cur_err_.empty()) throw std::runtime_error(cur_err_);
@@ -6576,13 +7042,9 @@ class CorexQwen4TpRunner : public Qwen4DeviceRunner {
       cv_cmd_.wait(lk, [&]() { return cmd_gen_ != seen; });
       seen = cmd_gen_;
       if (stop_) return;
-      const Op op = cur_op_;
       lk.unlock();
       try {
-        if (op == Op::Run) runners_[r]->run(*cur_req_, cur_keep_, cur_want_hidden_, cur_ple_);
-        else if (op == Op::ResetAll) runners_[r]->reset_all();
-        else if (op == Op::ResetRow) runners_[r]->reset_row(cur_arg_);
-        else if (op == Op::MarkDirty) runners_[r]->mark_kv_dirty();
+        exec_op(r);
       } catch (const std::exception& e) {
         std::lock_guard<std::mutex> elk(mu_);
         if (cur_err_.empty()) cur_err_ = e.what();
@@ -6607,6 +7069,11 @@ class CorexQwen4TpRunner : public Qwen4DeviceRunner {
   bool stop_ = false;
   Op cur_op_ = Op::Run;
   int cur_arg_ = 0;
+  int cur_arg2_ = 0;
+  const float* cur_src1_ = nullptr;
+  const float* cur_src2_ = nullptr;
+  float* cur_dst1_ = nullptr;
+  float* cur_dst2_ = nullptr;
   const ForwardRequest* cur_req_ = nullptr;
   int cur_keep_ = 1;
   bool cur_want_hidden_ = false;

@@ -28,8 +28,17 @@ struct ChatCompletionRequest {
   double top_p = 1.0;
   int top_k = 0;
   double presence_penalty = 0.0;
+  double frequency_penalty = 0.0;
+  double repetition_penalty = 1.0;
+  int no_repeat_ngram_size = 0;
   bool ignore_eos = false;
   bool enable_thinking = false;
+  // "", "off" | "low" | "xhigh" | "high" (Qwen4 template). Empty -> resolved from
+  // enable_thinking: thinking -> "high", non-thinking -> "off".
+  std::string reasoning_effort;
+  // Keep the reasoning segment in the rendered prompt (Qwen4 preserve_thinking).
+  bool preserve_thinking = true;
+  double min_p = 0.0;  // vLLM min-p nucleus floor; 0 = disabled
   std::vector<Json> tools;  // raw OpenAI tool definitions (function calling)
   std::string tool_choice;
   std::vector<std::string> stop;            // 停止序列（本构建预留）
@@ -100,11 +109,12 @@ ToolPlan plan_tools(const Json& body);
 // OpenAI-compatible JSON builders. `id` is e.g. "chatcmpl-<hex>".
 Json make_chat_completion(const std::string& id, const std::string& model,
                           const ParsedOutput& out, const std::string& finish_reason,
-                          int prompt_tokens, int completion_tokens, int reasoning_tokens = 0);
+                          int prompt_tokens, int completion_tokens, int reasoning_tokens = 0,
+                          int cached_tokens = -1);
 Json make_chat_completion_chunk(const std::string& id, const std::string& model,
                                 const Json& delta, const std::string* finish_reason = nullptr);
 Json make_usage(int prompt_tokens, int completion_tokens, int total_tokens,
-                int reasoning_tokens = 0);
+                int reasoning_tokens = 0, int cached_tokens = -1);
 Json make_error_response(const std::string& message, const std::string& type = "invalid_request_error");
 std::string random_id(const std::string& prefix, int nbytes = 12);
 

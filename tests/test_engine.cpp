@@ -161,8 +161,11 @@ TEST(chunked_prefill_matches_atomic) {
   const std::vector<int> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
   auto out_chunk = engine_chunk.generate(prompt, greedy_params(4));
 
-  // Atomic quantum: one prefill forward for the whole prompt.
+  // Atomic quantum: one prefill forward for the whole prompt. Checkpoint spacing
+// is raised to the quantum as well: fine-grained checkpoints intentionally end
+// a forward on every grid block, which would split the prompt again.
   EngineConfig cfg_atomic = make_cfg(4, 8, true, 64);
+  cfg_atomic.snapshot_interval = 64;
   LLMEngine engine_atomic(cfg_atomic, std::make_unique<FakeModel>());
   engine_atomic.build();
   auto* fake_atomic = static_cast<FakeModel*>(engine_atomic.model());
@@ -205,6 +208,28 @@ TEST(prefix_reuse) {
   CHECK(fake_ptr->forward_tokens - first_tokens < first_tokens);
 }
 
+TEST(prefix_reuse_last_block_checkpoint) {
+  // Checkpoints land on the snapshot grid (8, 16) and on the prompt's last full
+  // block boundary (20): a follow-up that extends the prompt must reuse all 20
+  // tokens, not just the last grid point.
+  EngineConfig cfg = make_cfg(4, 16, true, 64);
+  cfg.snapshot_interval = 8;
+  LLMEngine engine(cfg, std::make_unique<FakeModel>());
+  engine.build();
+
+  std::vector<int> prompt;
+  for (int i = 0; i < 20; ++i) prompt.push_back((i % 7) + 1);
+  engine.generate(prompt, greedy_params(3));
+
+  std::vector<int> follow = prompt;
+  follow.push_back(2);
+  follow.push_back(3);
+  follow.push_back(4);
+  auto* seq = engine.add_request(follow, greedy_params(3));
+  while (!seq->finished()) engine.step();
+  CHECK_EQ(seq->matched, 20);
+}
+
 TEST(blocks_released_after_finish) {
   EngineConfig cfg = make_cfg(4, 8, true, 64);
   LLMEngine engine(cfg, std::make_unique<FakeModel>());
@@ -243,9 +268,10 @@ TEST(timeout_stop) {
 }
 
 TEST(preempt_or_explicit_pool_error) {
-  // Tiny pool: one block cannot hold the prompt. The engine either preempts
-  // another request and recovers, or fails with an explicit "pool too small"
-  // error. Hanging/deadlocking without reporting is what we must not do.
+  // Tiny pool: one block cannot hold the prompt. The engine must not hang: it
+  // either finishes the over-capacity prompts with stop_reason "length" or
+  // fails with an explicit "pool too small" error. Hanging/deadlocking without
+  // reporting is what we must not do.
   EngineConfig cfg = make_cfg(4, 1, true, 64);
   LLMEngine engine(cfg, std::make_unique<FakeModel>());
   engine.build();
@@ -256,13 +282,23 @@ TEST(preempt_or_explicit_pool_error) {
 
   bool threw = false;
   try {
-    while (!s1->finished() || !s2->finished()) engine.step();
+    int guard = 0;
+    while (!s1->finished() || !s2->finished()) {
+      engine.step();
+      CHECK(++guard < 1000);
+    }
   } catch (const std::exception& e) {
     threw = true;
     // The explicit error message must identify the pool-size problem.
     CHECK(std::string(e.what()).find("pool too small") != std::string::npos);
   }
-  CHECK(threw);
+  if (!threw) {
+    CHECK(s1->finished());
+    CHECK(s2->finished());
+    CHECK_EQ(s1->stop_reason, std::string("length"));
+    CHECK_EQ(s2->stop_reason, std::string("length"));
+    CHECK_EQ(engine.num_unfinished(), size_t(0));
+  }
 }
 
 TEST(spec_k_rejected) {

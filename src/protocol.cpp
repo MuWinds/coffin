@@ -3,7 +3,12 @@
 #include "coffin/image_io.hpp"
 
 #include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <ctime>
+#include <initializer_list>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -105,19 +110,19 @@ bool thinking_flag(const Json& v) {
   return false;
 }
 
-bool parse_thinking(const Json& body) {
-  if (body.contains("enable_thinking")) return thinking_flag(body["enable_thinking"]);
-  if (body.contains("thinking")) return thinking_flag(body["thinking"]);
-  if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
-    const Json& kw = body["chat_template_kwargs"];
-    if (kw.contains("enable_thinking")) return kw["enable_thinking"].as_bool(false);
-  }
-  if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
-    std::string e = trim(body["reasoning_effort"].as_string());
-    return !(e.empty() || e == "none" || e == "off" || e == "disabled");
-  }
-  return false;
+// Lowercase + trim a reasoning effort value. Aliases (none/disabled) map to
+// "off"; unknown values are kept verbatim so the template layer can reject them.
+std::string normalize_effort(const std::string& raw) {
+  std::string s;
+  s.reserve(raw.size());
+  for (char c : raw) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  s = trim(s);
+  if (s.empty() || s == "none" || s == "disabled") return "off";
+  return s;
 }
+
+// Whether an effort value means "active thinking" (anything but off).
+bool effort_active(const std::string& effort) { return effort != "off"; }
 
 ChatMessage parse_message(const Json& mj) {
   ChatMessage m;
@@ -202,15 +207,23 @@ ToolCall parse_block(const std::string& block) {
           Json args;
           if (obj.contains("arguments")) args = obj["arguments"];
           else if (fn && fn->is_object() && fn->contains("arguments")) args = (*fn)["arguments"];
-          call.name = name;
-          call.arguments = args.is_string() ? args.as_string() : args.dump();
-          return call;
+          if (!name.empty()) {
+            call.name = name;
+            call.arguments = args.is_string() ? args.as_string() : args.dump();
+            return call;
+          }
+          // A JSON object without a function name (e.g. an object-valued XML
+          // parameter) is not a Hermes-style call; fall through to XML parsing.
         }
       } catch (...) {
       }
     }
   }
 
+  // Qwen3-Coder / Qwen4 XML format, mirroring vLLM's qwen3_xml / qwen4 tool
+  // parser and SGLang's qwen3_coder detector: a function tag named after the
+  // tool, then repeated parameter tags with the raw value between the open and
+  // close tags.
   size_t fo = block.find("<function=");
   if (fo != std::string::npos) {
     size_t gt = block.find('>', fo + 10);
@@ -218,23 +231,57 @@ ToolCall parse_block(const std::string& block) {
       call.name = trim(block.substr(fo + 10, gt - fo - 10));
       Json args = Json::object();
       const std::string pclose = param_close_tag();
+      const std::string popen = "<parameter=";
+      const std::string fclose = std::string("</") + "function>";
       size_t pos = gt + 1;
-      while (true) {
-        size_t po = block.find("<parameter=", pos);
-        if (po == std::string::npos) break;
-        size_t pgt = block.find('>', po + 11);
-        if (pgt == std::string::npos) break;
-        std::string key = trim(block.substr(po + 11, pgt - po - 11));
-        size_t pc = block.find(pclose, pgt + 1);
-        std::string val;
-        if (pc == std::string::npos) {
-          val = block.substr(pgt + 1);
-          pos = block.size();
-        } else {
-          val = block.substr(pgt + 1, pc - pgt - 1);
-          pos = pc + pclose.size();
+      size_t fend = block.find(fclose, pos);
+      if (fend == std::string::npos) fend = block.size();
+      while (pos < fend) {
+        size_t po = block.find(popen, pos);
+        if (po == std::string::npos || po >= fend) break;
+        size_t pgt = block.find('>', po + popen.size());
+        if (pgt == std::string::npos || pgt >= fend) break;
+        std::string key = trim(block.substr(po + popen.size(), pgt - (po + popen.size())));
+        const size_t val_start = pgt + 1;
+        size_t end_pos = std::string::npos;
+        size_t next_pos = std::string::npos;
+        // The close tag only counts when followed (after whitespace) by the
+        // next parameter, the function close, or the end of the block, so a
+        // value may itself contain the literal closing tag.
+        size_t cand = block.find(pclose, val_start);
+        while (cand != std::string::npos && cand < fend) {
+          size_t k = cand + pclose.size();
+          while (k < block.size() &&
+                 (block[k] == ' ' || block[k] == '\t' || block[k] == '\n' || block[k] == '\r')) {
+            ++k;
+          }
+          bool legit = (k >= block.size()) || block.compare(k, popen.size(), popen) == 0 ||
+                       block.compare(k, fclose.size(), fclose) == 0;
+          if (legit) {
+            end_pos = cand;
+            next_pos = k;
+            break;
+          }
+          cand = block.find(pclose, cand + pclose.size());
         }
-        args[key] = trim(val);
+        if (end_pos == std::string::npos) {
+          // Missing close tag: stop at the next parameter or at the function close.
+          size_t np = block.find(popen, val_start);
+          if (np != std::string::npos && np < fend) {
+            end_pos = np;
+            next_pos = np;
+          } else {
+            end_pos = fend;
+            next_pos = fend;
+          }
+        }
+        std::string val = block.substr(val_start, end_pos - val_start);
+        // Reference parsers strip exactly one leading and one trailing newline;
+        // other whitespace belongs to the value (code blocks, indentation).
+        if (!val.empty() && val.front() == '\n') val.erase(val.begin());
+        if (!val.empty() && val.back() == '\n') val.pop_back();
+        args[key] = val;
+        pos = next_pos;
       }
       call.arguments = args.dump();
       return call;
@@ -465,17 +512,85 @@ ChatCompletionRequest ChatCompletionRequest::from_json(const Json& body) {
   ChatCompletionRequest r;
   r.model = body.get_string("model", "");
   r.stream = body.get_bool("stream", false);
-  r.temperature = body.get_number("temperature", 0.0);
-  r.top_p = body.get_number("top_p", 1.0);
-  r.top_k = body.get_int("top_k", 0);
-  r.presence_penalty = body.get_number("presence_penalty", 0.0);
+  // Defaults follow the official Qwen4 generation_config recommendations, which differ
+  // between thinking and non-thinking mode:
+  //   thinking     : T=1.0, top_p=0.95, top_k=20, min_p=0, presence_penalty=0.0
+  //   non-thinking : T=0.7, top_p=0.80, top_k=20, min_p=0, presence_penalty=1.5
+  // vLLM/SGLang semantics for frequency_penalty / repetition_penalty and
+  // llama.cpp semantics for no_repeat_ngram_size are honored too (the latter
+  // defaults to 0 = off; no implicit anti-repetition workaround).
+  const Json* kw = body.find("chat_template_kwargs");
+  const bool kw_obj = kw && kw->is_object();
+
+  // Explicit thinking flag: top-level enable_thinking, then thinking, then
+  // chat_template_kwargs.enable_thinking (the existing Qwen4 behaviour).
+  bool flag_explicit = false;
+  bool flag_value = false;
+  if (body.contains("enable_thinking")) {
+    flag_explicit = true;
+    flag_value = thinking_flag(body["enable_thinking"]);
+  } else if (body.contains("thinking")) {
+    flag_explicit = true;
+    flag_value = thinking_flag(body["thinking"]);
+  } else if (kw_obj && kw->contains("enable_thinking")) {
+    flag_explicit = true;
+    flag_value = (*kw)["enable_thinking"].as_bool(false);
+  }
+
+  // Reasoning effort: top-level then chat_template_kwargs.reasoning_effort.
+  std::string effort_raw;
+  if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
+    effort_raw = trim(body["reasoning_effort"].as_string());
+  } else if (kw_obj && kw->contains("reasoning_effort") &&
+             (*kw)["reasoning_effort"].is_string()) {
+    effort_raw = trim((*kw)["reasoning_effort"].as_string());
+  }
+  const bool effort_explicit = !effort_raw.empty();
+  std::string effort = normalize_effort(effort_raw);
+
+  // Official Qwen4 chat template default: thinking on with effort=high when no
+  // explicit thinking flag or reasoning_effort is supplied.
+  bool think;
+  if (flag_explicit) think = flag_value;
+  else if (effort_explicit) think = effort_active(effort);
+  else think = true;
+
+  // Official explicit conflicts must not be silently resolved:
+  //   enable_thinking=false + effort != off
+  //   enable_thinking=true  + effort == off
+  if (flag_explicit && effort_explicit) {
+    if (flag_value && effort == "off") {
+      throw std::invalid_argument("enable_thinking=true conflicts with reasoning_effort=off");
+    }
+    if (!flag_value && effort_active(effort)) {
+      throw std::invalid_argument("enable_thinking=false conflicts with reasoning_effort=" + effort);
+    }
+  }
+  r.enable_thinking = think;
+  if (!effort_explicit) effort = think ? "high" : "off";
+  r.reasoning_effort = effort;
+
+  // preserve_thinking: top-level then chat_template_kwargs, default true.
+  bool preserve = body.get_bool("preserve_thinking", true);
+  if (kw_obj && kw->contains("preserve_thinking")) {
+    preserve = (*kw)["preserve_thinking"].as_bool(preserve);
+  }
+  r.preserve_thinking = preserve;
+  r.min_p = body.get_number("min_p", 0.0);
+
+  const bool thinking = r.enable_thinking;
+  r.temperature = body.get_number("temperature", thinking ? 1.0 : 0.7);
+  r.top_p = body.get_number("top_p", thinking ? 0.95 : 0.8);
+  r.top_k = body.get_int("top_k", 20);
+  r.presence_penalty = body.get_number("presence_penalty", thinking ? 0.0 : 1.5);
+  r.frequency_penalty = body.get_number("frequency_penalty", 0.0);
+  r.repetition_penalty = body.get_number("repetition_penalty", 1.0);
+  r.no_repeat_ngram_size = body.get_int("no_repeat_ngram_size", 0);
   r.ignore_eos = body.get_bool("ignore_eos", false);
 
   if (body.contains("max_completion_tokens")) r.max_tokens = body.get_int("max_completion_tokens", r.max_tokens);
   else if (body.contains("max_tokens")) r.max_tokens = body.get_int("max_tokens", r.max_tokens);
   else if (body.contains("max_new_tokens")) r.max_tokens = body.get_int("max_new_tokens", r.max_tokens);
-
-  r.enable_thinking = parse_thinking(body);
 
   ToolPlan plan = plan_tools(body);
   r.tools = plan.tools;
@@ -487,9 +602,14 @@ ChatCompletionRequest ChatCompletionRequest::from_json(const Json& body) {
     else if (tc.is_object() || tc.is_array()) r.tool_choice = tc.dump();
   }
 
-  if (body.contains("stop") && body["stop"].is_array()) {
-    for (const Json& s : body["stop"].items()) {
-      if (s.is_string()) r.stop.push_back(s.as_string());
+  if (body.contains("stop")) {
+    const Json& s = body["stop"];
+    if (s.is_string()) {
+      if (!s.as_string().empty()) r.stop.push_back(s.as_string());
+    } else if (s.is_array()) {
+      for (const Json& item : s.items()) {
+        if (item.is_string() && !item.as_string().empty()) r.stop.push_back(item.as_string());
+      }
     }
   }
   r.parallel_tool_calls = body.get_bool("parallel_tool_calls", true);
@@ -503,6 +623,201 @@ ChatCompletionRequest ChatCompletionRequest::from_json(const Json& body) {
   }
   return r;
 }
+
+namespace {
+
+// --- Schema-driven argument typing, mirroring vLLM's qwen3_xml/qwen4 tool
+// parser and SGLang's qwen3_coder detector ----------------------------------
+
+// The JSON-Schema property object a tool declares for one argument (nullptr
+// when the tool/schema is unknown).
+const Json* schema_arg_prop(const std::vector<Json>& tools, const std::string& fn_name,
+                            const std::string& key) {
+  for (const Json& t : tools) {
+    const Json* f = t.find("function");
+    const Json* fv = (f && f->is_object()) ? f : &t;
+    if (fv->get_string("name", "") != fn_name) continue;
+    const Json* params = fv->find("parameters");
+    if (!params || !params->is_object()) return nullptr;
+    const Json* props = params->find("properties");
+    if (!props || !props->is_object()) return nullptr;
+    const Json* prop = props->find(key);
+    if (prop && prop->is_object()) return prop;
+    return nullptr;
+  }
+  return nullptr;
+}
+
+// All declared types of a property: "type" (string or array) plus anyOf/oneOf.
+std::vector<std::string> schema_types(const Json* prop) {
+  std::vector<std::string> out;
+  if (!prop) return out;
+  auto add_type = [&](const Json& v) {
+    if (v.is_string()) {
+      out.push_back(v.as_string());
+    } else if (v.is_array()) {
+      for (const Json& e : v.items()) {
+        if (e.is_string()) out.push_back(e.as_string());
+      }
+    }
+  };
+  const Json* ty = prop->find("type");
+  if (ty) add_type(*ty);
+  for (const char* ukey : {"anyOf", "oneOf"}) {
+    const Json* u = prop->find(ukey);
+    if (u && u->is_array()) {
+      for (const Json& e : u->items()) {
+        if (!e.is_object()) continue;
+        const Json* t2 = e.find("type");
+        if (t2) add_type(*t2);
+      }
+    }
+  }
+  return out;
+}
+
+bool type_in(const std::string& t, std::initializer_list<const char*> names) {
+  for (const char* n : names) {
+    if (t == n) return true;
+  }
+  return false;
+}
+bool is_bool_type(const std::string& t) { return type_in(t, {"boolean", "bool", "binary"}); }
+bool is_int_type(const std::string& t) {
+  return t.rfind("int", 0) == 0 || t.rfind("uint", 0) == 0 || t.rfind("long", 0) == 0 ||
+         t.rfind("short", 0) == 0 || t.rfind("unsigned", 0) == 0;
+}
+bool is_num_type(const std::string& t) { return t.rfind("num", 0) == 0 || t.rfind("float", 0) == 0; }
+bool is_arr_type(const std::string& t) { return type_in(t, {"arr"}) || t.rfind("list", 0) == 0 || t == "array"; }
+bool is_obj_type(const std::string& t) { return t.rfind("dict", 0) == 0 || t == "object"; }
+
+bool parse_whole_int(const std::string& s, long long& out) {
+  if (s.empty()) return false;
+  errno = 0;
+  char* end = nullptr;
+  out = std::strtoll(s.c_str(), &end, 10);
+  return errno == 0 && end && *end == '\0';
+}
+
+bool parse_whole_number(const std::string& s, double& out) {
+  if (s.empty()) return false;
+  errno = 0;
+  char* end = nullptr;
+  out = std::strtod(s.c_str(), &end);
+  if (errno != 0 || !end || *end != '\0') return false;
+  // strtod accepts "nan"/"inf"/hex floats; the XML text format does not.
+  for (char c : s) {
+    if (std::isalpha(static_cast<unsigned char>(c)) && c != 'e' && c != 'E') return false;
+  }
+  return true;
+}
+
+// The XML parameter format carries values as plain text. Cast a string value
+// back to the type the tool schema declares, so executors receive
+// {"timeout": 30} rather than {"timeout": "30"}. Rules follow the reference
+// parsers: "null" (case-insensitive) -> null; union types resolved with
+// precedence boolean > integer > number > array > object > string; a single
+// boolean parameter that is neither true nor false degrades to false; numeric
+// / container parsing failures keep the raw string.
+void coerce_tool_arguments(ToolCall& call, const std::vector<Json>& tools) {
+  Json args;
+  try {
+    args = Json::parse(call.arguments);
+  } catch (...) {
+    return;
+  }
+  if (!args.is_object()) return;
+  bool changed = false;
+  for (auto& kv : args.members()) {
+    if (!kv.second.is_string()) continue;
+    const std::string raw = kv.second.as_string();
+    const Json* prop = schema_arg_prop(tools, call.name, kv.first);
+    const std::vector<std::string> types = schema_types(prop);
+
+    std::string low = raw;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    Json out = raw;
+    bool converted = false;
+    if (low == "null") {
+      out = Json(nullptr);
+      converted = true;
+    } else if (!types.empty()) {
+      bool want_bool = false, want_int = false, want_num = false;
+      bool want_arr = false, want_obj = false, want_str = false;
+      for (const std::string& t : types) {
+        if (is_bool_type(t)) want_bool = true;
+        else if (is_int_type(t)) want_int = true;
+        else if (is_num_type(t)) want_num = true;
+        else if (is_arr_type(t)) want_arr = true;
+        else if (is_obj_type(t)) want_obj = true;
+        else want_str = true;  // "string" and any unrecognised keyword
+      }
+      const bool multi = (static_cast<int>(want_bool) + static_cast<int>(want_int) +
+                          static_cast<int>(want_num) + static_cast<int>(want_arr) +
+                          static_cast<int>(want_obj) + static_cast<int>(want_str)) > 1;
+      bool done = false;
+      if (want_bool) {
+        if (multi) {
+          if (low == "true" || low == "false") {
+            out = Json(low == "true");
+            converted = done = true;
+          }
+        } else {
+          out = Json(low == "true");
+          converted = done = true;
+        }
+      }
+      if (!done && want_int) {
+        long long iv = 0;
+        if (parse_whole_int(raw, iv)) {
+          out = Json(static_cast<int64_t>(iv));
+          converted = done = true;
+        }
+      }
+      if (!done && want_num) {
+        double dv = 0.0;
+        if (parse_whole_number(raw, dv)) {
+          const bool plain_int = raw.find('.') == std::string::npos &&
+                                 raw.find('e') == std::string::npos && raw.find('E') == std::string::npos;
+          if (plain_int && dv == std::floor(dv) && std::fabs(dv) < 9.0e15) {
+            out = Json(static_cast<int64_t>(dv));
+          } else {
+            out = Json(dv);
+          }
+          converted = done = true;
+        }
+      }
+      if (!done && want_arr) {
+        try {
+          Json p = Json::parse(raw);
+          if (p.is_array()) {
+            out = p;
+            converted = done = true;
+          }
+        } catch (...) {
+        }
+      }
+      if (!done && want_obj) {
+        try {
+          Json p = Json::parse(raw);
+          if (p.is_object()) {
+            out = p;
+            converted = done = true;
+          }
+        } catch (...) {
+        }
+      }
+    }
+    if (converted) {
+      kv.second = out;
+      changed = true;
+    }
+  }
+  if (changed) call.arguments = args.dump();
+}
+
+}  // namespace
 
 ParsedOutput parse_model_output(const std::string& text, const std::vector<Json>& tools) {
   ParsedOutput out;
@@ -531,10 +846,19 @@ ParsedOutput parse_model_output(const std::string& text, const std::vector<Json>
     pos = j + close_tag.size();
   }
 
+  // The forced opener may already have emitted `<tool_call>` in the prompt, so
+  // the model starts directly at `<function=...>`; treat the whole frame as one
+  // tool-call block when no `<tool_call>` wrapper is present.
+  if (blocks.empty() && answer.find("<function=") != std::string::npos) {
+    blocks.push_back(answer);
+    spans.push_back({0, answer.size()});
+  }
+
   for (const std::string& block : blocks) {
     ToolCall call = parse_block(block);
     if (call.name.empty()) continue;
     if (!names.empty() && !names.count(call.name)) continue;
+    if (!tools.empty()) coerce_tool_arguments(call, tools);
     out.tool_calls.push_back(call);
   }
 
@@ -550,18 +874,25 @@ ParsedOutput parse_model_output(const std::string& text, const std::vector<Json>
 }
 
 Json make_usage(int prompt_tokens, int completion_tokens, int total_tokens,
-                int reasoning_tokens) {
+                int reasoning_tokens, int cached_tokens) {
   Json u = Json::object();
   u["prompt_tokens"] = prompt_tokens;
   u["completion_tokens"] = completion_tokens;
   u["total_tokens"] = total_tokens;
   u["reasoning_tokens"] = reasoning_tokens;
+  // OpenAI-compatible prompt-cache accounting: tokens served by the prefix cache.
+  if (cached_tokens >= 0) {
+    Json d = Json::object();
+    d["cached_tokens"] = cached_tokens;
+    u["prompt_tokens_details"] = d;
+  }
   return u;
 }
 
 Json make_chat_completion(const std::string& id, const std::string& model,
                           const ParsedOutput& out, const std::string& finish_reason,
-                          int prompt_tokens, int completion_tokens, int reasoning_tokens) {
+                          int prompt_tokens, int completion_tokens, int reasoning_tokens,
+                          int cached_tokens) {
   Json msg = Json::object();
   msg["role"] = "assistant";
   msg["content"] = out.content.empty() ? Json(nullptr) : Json(out.content);
@@ -595,7 +926,7 @@ Json make_chat_completion(const std::string& id, const std::string& model,
   r["model"] = model;
   r["choices"] = choices;
   r["usage"] = make_usage(prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-                          reasoning_tokens);
+                          reasoning_tokens, cached_tokens);
   return r;
 }
 

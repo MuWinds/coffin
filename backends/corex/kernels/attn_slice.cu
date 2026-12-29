@@ -92,15 +92,15 @@ extern "C" int coffin_attn_slice(const void* q, const void* gate, const void* kc
       static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
       static_cast<const float*>(ks), static_cast<const float*>(vs),
       static_cast<float*>(out), static_cast<const int64_t*>(slots), n, nh, nkv, hd,
-      rep, scale, aligned16, 0);
+      rep, scale, aligned16, 0, 0);
   return cx::finish(e);
 }
 
 extern "C" int coffin_attn_prefill(const void* q, const void* gate, const void* kc,
                                    const void* vc, const void* ks, const void* vs,
                                    void* out, const void* slots, int q_rows, int nh,
-                                   int nkv, int hd, int rep, float scale, void* stream,
-                                   char* err, int errlen) {
+                                   int nkv, int hd, int rep, int q_off, float scale,
+                                   void* stream, char* err, int errlen) {
   const cx::Err e{err, errlen};
   if (q == nullptr || gate == nullptr || kc == nullptr || vc == nullptr || ks == nullptr ||
       vs == nullptr || out == nullptr || slots == nullptr) {
@@ -125,7 +125,7 @@ extern "C" int coffin_attn_prefill(const void* q, const void* gate, const void* 
       static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
       static_cast<const float*>(ks), static_cast<const float*>(vs),
       static_cast<float*>(out), static_cast<const int64_t*>(slots), q_rows, nh, nkv,
-      hd, rep, scale, aligned16, 1);
+      hd, rep, scale, aligned16, q_off, 1);
   return cx::finish(e);
 }
 
@@ -314,12 +314,13 @@ __global__ void attn_prefill_gqa_kernel(const float* __restrict__ q,
                                         float* __restrict__ out,
                                         const int64_t* __restrict__ slots,
                                         int T, int nh, int nkv, int hd,
-                                        float scale, int aligned16) {
+                                        float scale, int aligned16, int q_off) {
   const int kh = blockIdx.x;
   const int row = blockIdx.y;
   const int t = threadIdx.x;
   const int nt = blockDim.x;
-  const int n = row + 1;
+  // `slots` covers positions [0, q_off + T); query row r attends [0, q_off + r].
+  const int n = q_off + row + 1;
 
   extern __shared__ float sh[];
   float* qs = sh;                                  // [REP * hd]
@@ -546,7 +547,7 @@ extern "C" int coffin_attn_prefill_gqa4(const void* q, const void* gate,
                                         const void* ks, const void* vs,
                                         void* out, const void* slots,
                                         int q_rows, int nh, int nkv, int hd,
-                                        float scale, void* stream, char* err,
+                                        int q_off, float scale, void* stream, char* err,
                                         int errlen) {
   const cx::Err e{err, errlen};
   if (!q || !gate || !kc || !vc || !ks || !vs || !out || !slots) {
@@ -565,7 +566,7 @@ extern "C" int coffin_attn_prefill_gqa4(const void* q, const void* gate,
       static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
       static_cast<const float*>(ks), static_cast<const float*>(vs),
       static_cast<float*>(out), static_cast<const int64_t*>(slots),
-      q_rows, nh, nkv, hd, scale, aligned16);
+      q_rows, nh, nkv, hd, scale, aligned16, q_off);
   return cx::finish(e);
 }
 

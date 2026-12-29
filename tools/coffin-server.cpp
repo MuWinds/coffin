@@ -23,8 +23,15 @@ struct ServerArgs {
   int max_seq = 4096;
   bool quant = true;
   bool prefix_cache = true;
+  std::string disk_cache_dir;
+  double disk_cache_ttl_hours = 72.0;
+  double disk_cache_max_gb = 16.0;
   int num_blocks = -1;
   int block_size = 64;
+  int snapshots = 8;
+  int max_state_snapshots = 32;
+  int snapshot_interval = 2048;
+  int prefill_quantum = 2048;
   int max_num_seqs = 1;
   int spec_k = 0;
   int default_max_tokens = 1024;
@@ -62,8 +69,20 @@ void print_usage(const char* prog) {
       << "      --quant / --no-quant  enable int8 weight quantization (default: on)\n"
       << "      --prefix-cache / --no-prefix-cache\n"
       << "                            enable radix prefix cache (default: on)\n"
+      << "      --disk-cache-dir <dir>\n"
+      << "                            persist prefix KV blocks + linear states on disk (cross-restart)\n"
+      << "      --disk-cache-ttl-hours <f>\n"
+      << "                            disk cache entry TTL in hours (default: 72; <=0 disables expiry)\n"
+      << "      --disk-cache-max-gb <f>\n"
+      << "                            disk cache footprint cap; oldest entries evicted first (default: 16)\n"
       << "      --num-blocks <n>      KV pool blocks (-1 = auto)\n"
       << "      --block-size <n>      tokens per block (default: 64)\n"
+      << "      --snapshots <n>       max linear-state checkpoints kept per path (default: 8)\n"
+      << "      --max-state-snapshots <n>\n"
+      << "                            global LRU cap of linear-state checkpoints (default: 32)\n"
+      << "      --snapshot-interval <n>\n"
+      << "                            checkpoint spacing in tokens, rounded to blocks (default: 2048)\n"
+      << "      --prefill-quantum <n> max tokens per prefill chunk (default: 2048)\n"
       << "      --max-num-seqs <n>    max batched sequences (default: 1)\n"
       << "      --spec-k <n>          speculative decoding draft width (default: 0 = off)\n"
       << "      --default-max-tokens <n>\n"
@@ -191,6 +210,15 @@ int parse_args(int argc, char** argv, ServerArgs& a) {
       a.prefix_cache = true;
     } else if (key == "--no-prefix-cache") {
       a.prefix_cache = false;
+    } else if (key == "--disk-cache-dir") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--disk-cache-dir");
+      a.disk_cache_dir = value;
+    } else if (key == "--disk-cache-ttl-hours") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--disk-cache-ttl-hours");
+      try { a.disk_cache_ttl_hours = std::stod(value); } catch (...) { std::cerr << "error: invalid --disk-cache-ttl-hours\n"; return 2; }
+    } else if (key == "--disk-cache-max-gb") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--disk-cache-max-gb");
+      try { a.disk_cache_max_gb = std::stod(value); } catch (...) { std::cerr << "error: invalid --disk-cache-max-gb\n"; return 2; }
     } else if (key == "--num-blocks") {
       if (value.empty()) {
         if (i + 1 >= argc) { std::cerr << "error: --num-blocks requires a value\n"; return 2; }
@@ -203,6 +231,18 @@ int parse_args(int argc, char** argv, ServerArgs& a) {
         value = argv[++i];
       }
       if (!parse_int(value, a.block_size)) { std::cerr << "error: invalid --block-size\n"; return 2; }
+    } else if (key == "--snapshots") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--snapshots");
+      if (!parse_int(value, a.snapshots)) { std::cerr << "error: invalid --snapshots\n"; return 2; }
+    } else if (key == "--max-state-snapshots") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--max-state-snapshots");
+      if (!parse_int(value, a.max_state_snapshots)) { std::cerr << "error: invalid --max-state-snapshots\n"; return 2; }
+    } else if (key == "--snapshot-interval") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--snapshot-interval");
+      if (!parse_int(value, a.snapshot_interval)) { std::cerr << "error: invalid --snapshot-interval\n"; return 2; }
+    } else if (key == "--prefill-quantum") {
+      if (value.empty()) value = next_arg(argc, argv, i, "--prefill-quantum");
+      if (!parse_int(value, a.prefill_quantum)) { std::cerr << "error: invalid --prefill-quantum\n"; return 2; }
     } else if (key == "--max-num-seqs") {
       if (value.empty()) {
         if (i + 1 >= argc) { std::cerr << "error: --max-num-seqs requires a value\n"; return 2; }
@@ -305,8 +345,15 @@ int main(int argc, char** argv) {
   cfg.max_seq = args.max_seq;
   cfg.quant = args.quant;
   cfg.prefix_cache = args.prefix_cache;
+  cfg.disk_cache_dir = args.disk_cache_dir;
+  cfg.disk_cache_ttl_hours = args.disk_cache_ttl_hours;
+  cfg.disk_cache_max_gb = args.disk_cache_max_gb;
   cfg.num_blocks = args.num_blocks;
   cfg.block_size = args.block_size;
+  cfg.snapshots = args.snapshots;
+  cfg.max_state_snapshots = args.max_state_snapshots;
+  cfg.snapshot_interval = args.snapshot_interval;
+  cfg.prefill_quantum = args.prefill_quantum;
   cfg.max_num_seqs = args.max_num_seqs;
   cfg.spec_k = args.spec_k;
   cfg.default_max_tokens = args.default_max_tokens;

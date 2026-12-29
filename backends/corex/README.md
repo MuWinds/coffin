@@ -178,7 +178,7 @@ instantiated on fp32.
   - `COFFIN_CX_FUSE_CD=1|0`（默认 `1`）：是否启用融合双缓冲 `conv_delta_prologue_decode`。
   - `COFFIN_CX_ATTN_F16=1|0`（默认 `1`）：prefill（含 `start_pos > 0` 分块）是否启用 `libcublas` FP16 StridedBatched 注意力（`total >= 64 && ctx_len <= 8192`）。
   - `COFFIN_CX_FUSE_GU_PF=1|0`（默认 `1`）：prefill 是否启用融合 `w8a8_gu_silu_quant_i8`（`reg_t512_k18`）。
-  - `COFFIN_CX_WY_GDN=1|0`（默认 `1`）：prefill（`total >= 256 && dk == 128 && dv == 128`）是否启用融合 `C=128` Block-Schur Tensor Core WY GDN。
+  - `COFFIN_CX_WY_GDN=1|0`（Q4 默认 `0`；Q35 默认 `1`）：prefill（`T >= 256 && dk == 128 && dv == 128`）是否启用融合 `C=128` Block-Schur Tensor Core WY GDN 近似。Q4 路径默认关闭（长 prompt 近似尚未与 CPU 路径完成对拍），需 `=1` 显式 opt-in；启用后仅在 `T>=256` 长上下文生效。
   - `COFFIN_CX_FUSE_LNQ=1|0`（默认 `1`）：prefill（`total > 8`）是否启用融合 `RMSNorm + quant_act_i8`。
   - `COFFIN_CX_W4_DECODE=1|0`（默认 `0`）：启用 ATG 4-bit dyadic group-128 解码（`__hfma2`，额外约 2.4 GB 显存；预填充仍保持 INT8 Tensor Core）。
   - `COFFIN_CX_W4_KEEP_LMHEAD=1|0`（默认 `0`）：`W4` 模式下将 `lm_head` 保留为 INT8。
@@ -207,7 +207,9 @@ instantiated on fp32.
 # 1. 主权重 + 路由专家 W4G128 + PLE 分片元数据（~300s on compute node）
 python tools/pack_qwen4_biv100.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-q4pack --workers 16
 
-# 2. 可选但推荐：稠密层直量化 BF16 -> W4G128（~34s，消除 BF16->INT8->W4 双重量化误差）
+# 2. 可选：稠密层直量化 BF16 -> W4G128（~34s，消除 BF16->INT8->W4 双重量化误差）。
+#    默认仅打包稠密辅助投影；lm_head 默认保留 INT8（--w4-lmhead 才打 W4）。
+#    该 dense_w4.bin 仅在 COFFIN_CX_Q4_W4_DENSE=1 时被设备侧启用。
 python tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-q4pack
 ```
 
@@ -252,12 +254,12 @@ python tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-
 
 ### Qwen4 调优环境变量
 
-- `COFFIN_CX_Q4_W4_DENSE=1|0`（默认 `1`）：启用稠密层 W4G128 解码（`0` 回退 INT8 稠密，精度更高）。
-- `COFFIN_CX_Q4_DENSE_W4_DIRECT=1|0`（默认 `1`）：存在 `dense_w4.bin` 时加载 BF16 直量化 W4 权重。
-- `COFFIN_CX_Q4_KEEP_LMHEAD=1|0` / `COFFIN_CX_Q4_KEEP_OUT=1|0`（默认 `0`）：按敏感度保留 `lm_head` / `lin_out`+`o_proj` 为 INT8。
+- `COFFIN_CX_Q4_W4_DENSE=1|0`（默认 `0`）：启用稠密层 W4G128 解码（`0`=默认，稠密层保持 INT8 per-row，精度更高；`1` 才使用 `dense_w4.bin` 直量化 W4）。
+- `COFFIN_CX_Q4_DENSE_W4_DIRECT=1|0`（默认 `1`）：存在 `dense_w4.bin` 时加载 BF16 直量化 W4 权重（仍受 `W4_DENSE` 开关控制）。
+- `COFFIN_CX_Q4_KEEP_LMHEAD=1|0`（默认 `1`）：`lm_head` 保留 INT8 per-row；仅当 `W4_DENSE=1` 且显式 `0` 时才走 W4 lm_head。`COFFIN_CX_Q4_KEEP_OUT=1|0`（默认 `0`）：`lin_out`+`o_proj` 保留 INT8。
 - `COFFIN_CX_Q4_FUSE_SHARED=1|0`（默认 `1`）：decode 融合共享专家进路由专家核。
 - `COFFIN_CX_Q4_FUSE_CD_DRG=1|0`（默认 `1`）：decode 融合 `conv_delta_prologue` + `delta_rms_gated_sig_f16`。
-- `COFFIN_CX_Q4_ROUTER_I8=1|0`（默认 `1`）：decode 使用 INT8 per-row 路由。
+- `COFFIN_CX_Q4_ROUTER_I8=1|0`（默认 `0`）：decode 路由使用 INT8 per-row；默认 `0` 时 router 走 F32 高精度路径（`shared_gate` 始终 F32，不被 W4 化）。
 - `COFFIN_CX_Q4_ROUTER_64BLK=0|1`（默认 `0`）：实验性单核 64-block 融合 router logits+topk。
 - `COFFIN_CX_Q4_PERSIST_HC_MODE=0|1|2`（默认 `0`）：实验性持久化 HC 融合（`1`=16-blk、`2`=64-blk；可叠加 `COFFIN_CX_Q4_PERSIST_ROUTER=1`）。
 - `COFFIN_CX_Q4_HC_RMS_MODE=2|1|0`（默认 `2`）：`2`=4-block 并行+原地更新，`1`=512 线程，`0`=256 线程。
@@ -269,6 +271,12 @@ python tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-
 - `COFFIN_CX_Q4_MOE_BATCH_DQ=1|0`（默认 `1`）：prefill 批量多专家 L2-hot 反量化。
 - `COFFIN_CX_Q4_MOE_GU_F16=0|1`（默认 `0`）：BI-V100 上 `gemm_ex_f16_tn_f32`（`0`）比 `tn_f16`（`1`）快 58 ms。
 - `COFFIN_CX_Q4_SKIP_PLE=0|1`（默认 `0`）：仅用于纯 GPU 性能基准，跳过主机 `ple.gather` 与设备 PLE 核。
+
+#### 状态同步、mRoPE 与 MTP 说明
+
+- **线性状态双向同步**：GDN conv（fp32 ring）+ recurrent 状态、PLE conv/隐状态均支持 `sync_state_to_host` / `upload_state_from_host`（含 TP 通道散列/切片）；`reset_row` 清该 row 的 GDN/PLE 状态；prefix KV 块经 `export_kv_block_to_host` / `import_kv_block_from_host` 双向刷新并回写 `slot_resident_`。QSA indexer 选块状态与位置/rope offset 留在主机侧（设备路径无独立 indexer 缓存），由模型快照结构管理。
+- **mRoPE 三轴/interleaved**：Q4 runner 在 host 侧按请求逐 token 构建 cos/sin 行表——多模态请求取 `mm.positions` 的 T/H/W 三轴位置，调用与 CPU `mrope_cos_sin` 同一实现（section `[11,11,10]` 频率分配、`cat(half,half)` 交错配对）；纯文本复用一维位置表。设备内核按请求内行号 `i` 读 `cos[i*rot]`。**该 host 侧 mRoPE 路径需真机对拍验证**（CoreX 无法在本机编译/运行）。
+- **MTP 草稿头**：Q4 设备路径不落地 MTP（无独立 MTP indexer/KV 缓存），`has_device_mtp()` 返回 `false`；模型据此回退主机 CPU 草稿头，不存在设备静默走错投机路径。设备 MTP 仅 Q35 路径支持。
 
 > **注**：预存的 CPU 路径 `src/qwen4exp.cpp` 与 `tests/python/gen_tiny_qwen4exp.py` 在写回时使用了归一化后的 `xn`（`tiny_qwen4exp_golden.json` 基于此生成），为避免破坏现有 golden 回归测试，本轮未改动 CPU 路径；真实 CoreX `q4pack` 推理路径已修正为未归一化残差 `x_d`。
 

@@ -20,9 +20,13 @@ struct ServerConfig {
   int max_seq = 4096;
   bool quant = true;
   bool prefix_cache = true;
+  std::string disk_cache_dir;          // 非空 -> 持久化前缀缓存落盘（跨重启命中）
+  double disk_cache_ttl_hours = 72.0;  // 磁盘缓存条目 TTL（默认 72h）
+  double disk_cache_max_gb = 16.0;     // 磁盘缓存占用上限（超出淘汰最旧条目）
   int num_blocks = -1;
   int block_size = 64;
   int snapshots = 8;
+  int max_state_snapshots = 32;
   int snapshot_interval = 2048;
   int prefill_quantum = 2048;
   int max_num_seqs = 1;

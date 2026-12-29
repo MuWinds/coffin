@@ -58,6 +58,8 @@ class Json {
   bool has(const std::string& key) const { return contains(key); }
   const std::map<std::string, Json>& members() const { return obj_; }
   std::map<std::string, Json>& members() { return obj_; }
+  // Object keys in insertion order (parsed input order / first-assignment order).
+  const std::vector<std::string>& key_order() const { return order_; }
   const Json& at(const std::string& key) const;         // throws std::out_of_range
   const Json& operator[](const std::string& key) const; // throws std::out_of_range
   Json& operator[](const std::string& key);             // creates object entry if missing
@@ -92,6 +94,7 @@ class Json {
   std::string str_;
   std::vector<Json> arr_;
   std::map<std::string, Json> obj_;
+  std::vector<std::string> order_;
 };
 
 }  // namespace coffin

@@ -12,7 +12,8 @@ BlockManager::BlockManager(PagedKVCache& pool, std::unique_ptr<RadixCache> radix
     : pool_(&pool), radix_(std::move(radix)), block_size_(block_size) {}
 
 BlockManager BlockManager::attach(Model& model, int num_blocks, int block_size,
-                                  int snapshots, bool with_radix, int rows) {
+                                  int snapshots, bool with_radix, int rows,
+                                  int max_state_snapshots) {
   // enable_paging is called at most once: the model owns the pool afterwards.
   if (model.paged_kv() == nullptr) {
     // rows 按并发序列数开：每条活跃序列占一行递推态，互不覆盖。
@@ -20,7 +21,7 @@ BlockManager BlockManager::attach(Model& model, int num_blocks, int block_size,
   }
   PagedKVCache* pool = model.paged_kv();
   std::unique_ptr<RadixCache> radix;
-  if (with_radix) radix.reset(new RadixCache(*pool, snapshots));
+  if (with_radix) radix.reset(new RadixCache(*pool, snapshots, max_state_snapshots));
   return BlockManager(*pool, std::move(radix), block_size);
 }
 

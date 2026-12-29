@@ -79,6 +79,17 @@ class Model {
   // Linear-attention state snapshot / restore for one row.
   virtual LinearStateSnapshot snapshot_linear_state(int row) = 0;
   virtual void restore_linear_state(int row, const LinearStateSnapshot& snapshot) = 0;
+
+  // Persistent prefix cache: canonical host-side KV image of one physical KV
+  // block (device-resident KV backends only). Block i of a batch lives at
+  // dst/src + i * kv_block_bytes(). kv_block_bytes() == 0 => unsupported.
+  virtual std::size_t kv_block_bytes() const { return 0; }
+  virtual bool export_kv_blocks(const std::vector<int>& /*blocks*/, void* /*dst*/) {
+    return false;
+  }
+  virtual bool import_kv_blocks(const std::vector<int>& /*blocks*/, const void* /*src*/) {
+    return false;
+  }
 };
 
 // A loaded model plus its metadata (what `coffin-cli --info` prints).

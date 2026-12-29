@@ -82,10 +82,10 @@ struct Qwen4ExpConfig {
   int ple_conv_kernel_size = 4;
   int ngram_size = 3;
   int heads_per_ngram = 8;
-  int ngram_vocab_size_base = 20000000;
-  int make_ngram_vocab_size_divisible_by = 128;
+  int ngram_vocab_size_base = 10000000;
+  int make_ngram_vocab_size_divisible_by = 512;
   int seed = 1234;
-  int split_ngram_parts = 512;
+  int split_ngram_parts = 128;
   int64_t eos_token_id = -1;
 
   // QSA 稀疏索引器；五个字段全给才启用，全缺则回退稠密注意力。
@@ -178,6 +178,11 @@ class Qwen4Exp : public Model {
 
   LinearStateSnapshot snapshot_linear_state(int row) override;
   void restore_linear_state(int row, const LinearStateSnapshot& snapshot) override;
+  // 持久化前缀缓存：q4pack(CoreX) 路径下 KV 常驻设备池，经 dev_runner 导出一块
+  // KV 的规范主机镜像（全量 head 布局）；非 q4pack 路径返回 0（不支持）。
+  std::size_t kv_block_bytes() const override;
+  bool export_kv_blocks(const std::vector<int>& blocks, void* dst) override;
+  bool import_kv_blocks(const std::vector<int>& blocks, const void* src) override;
 
   // 视觉塔是否随 checkpoint 一起加载（config 含 vision_config 且有视觉权重）。
   bool has_vision() const;

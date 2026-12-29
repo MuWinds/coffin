@@ -81,6 +81,31 @@ TEST(protocol_thinking_flag_variants) {
   CHECK(ChatCompletionRequest::from_json(Json::parse(R"({"enable_thinking":true})")).enable_thinking);
 }
 
+TEST(protocol_preserve_thinking_min_p_effort_defaults_and_conflicts) {
+  ChatCompletionRequest d = ChatCompletionRequest::from_json(Json::parse(R"({})"));
+  CHECK(d.preserve_thinking);
+  CHECK_NEAR(d.min_p, 0.0, 1e-9);
+  // Official Qwen4 default: thinking on, effort=high when nothing is supplied.
+  CHECK(d.enable_thinking);
+  CHECK_EQ(d.reasoning_effort, std::string("high"));
+
+  ChatCompletionRequest kw = ChatCompletionRequest::from_json(Json::parse(
+      R"({"chat_template_kwargs":{"preserve_thinking":false,"reasoning_effort":"low"}})"));
+  CHECK(!kw.preserve_thinking);
+  CHECK(kw.enable_thinking);
+  CHECK_EQ(kw.reasoning_effort, std::string("low"));
+
+  // No effort supplied: thinking defaults to high, non-thinking to off.
+  CHECK_EQ(ChatCompletionRequest::from_json(Json::parse(R"({"enable_thinking":true})")).reasoning_effort,
+           std::string("high"));
+
+  // Official explicit conflicts must be rejected rather than silently resolved.
+  CHECK_THROWS(ChatCompletionRequest::from_json(
+      Json::parse(R"({"enable_thinking":true,"reasoning_effort":"off"})")));
+  CHECK_THROWS(ChatCompletionRequest::from_json(
+      Json::parse(R"({"enable_thinking":false,"reasoning_effort":"high"})")));
+}
+
 TEST(protocol_request_max_tokens_fallback) {
   ChatCompletionRequest a = ChatCompletionRequest::from_json(Json::parse(R"({"max_tokens": 128})"));
   CHECK_EQ(a.max_tokens, 128);
@@ -127,6 +152,87 @@ TEST(protocol_parse_tool_call_xml) {
   CHECK_EQ(o.tool_calls[0].name, std::string("lookup"));
   Json args = Json::parse(o.tool_calls[0].arguments);
   CHECK_EQ(args["city"].as_string(), std::string("北京"));
+}
+
+TEST(protocol_parse_tool_call_xml_typed_args) {
+  const std::string pclose = std::string("</") + "parameter>";
+  const std::string fclose = std::string("</") + "function>";
+  Json tool = Json::object();
+  Json fn = Json::object();
+  fn["name"] = "write_file";
+  Json props = Json::object();
+  Json ps = Json::object();
+  ps["type"] = "string";
+  props["content"] = ps;
+  Json pi = Json::object();
+  pi["type"] = "integer";
+  props["timeout"] = pi;
+  Json pn = Json::object();
+  pn["type"] = "number";
+  props["ratio"] = pn;
+  Json pb = Json::object();
+  pb["type"] = "boolean";
+  props["overwrite"] = pb;
+  Json pa = Json::object();
+  pa["type"] = "array";
+  props["tags"] = pa;
+  Json po = Json::object();
+  po["type"] = "object";
+  props["meta"] = po;
+  Json pu = Json::object();
+  Json u1 = Json::object();
+  u1["type"] = "integer";
+  Json u2 = Json::object();
+  u2["type"] = "string";
+  pu["anyOf"] = Json::array();
+  pu["anyOf"].push_back(u1);
+  pu["anyOf"].push_back(u2);
+  props["opt"] = pu;
+  Json params = Json::object();
+  params["type"] = "object";
+  params["properties"] = props;
+  fn["parameters"] = params;
+  tool["type"] = "function";
+  tool["function"] = fn;
+  std::vector<Json> tools;
+  tools.push_back(tool);
+
+  const std::string text =
+      "<tool_call>\n<function=write_file>\n"
+      "<parameter=content>\nprint(1)\n  indented\n" + pclose + "\n"
+      "<parameter=timeout>\n30\n" + pclose + "\n"
+      "<parameter=ratio>\n0.5\n" + pclose + "\n"
+      "<parameter=overwrite>\ntrue\n" + pclose + "\n"
+      "<parameter=tags>\n[\"a\", \"b\"]\n" + pclose + "\n"
+      "<parameter=meta>\n{\"k\": 1}\n" + pclose + "\n"
+      "<parameter=opt>\n42\n" + pclose + "\n" + fclose + "\n</tool_call>";
+  ParsedOutput o = parse_model_output(text, tools);
+  CHECK_EQ(o.tool_calls.size(), size_t(1));
+  CHECK_EQ(o.tool_calls[0].name, std::string("write_file"));
+  Json args = Json::parse(o.tool_calls[0].arguments);
+  CHECK_EQ(args["content"].as_string(), std::string("print(1)\n  indented"));
+  CHECK_EQ(args["timeout"].as_int(), 30);
+  CHECK(args["ratio"].is_number());
+  CHECK_EQ(args["ratio"].as_number(), 0.5);
+  CHECK(args["overwrite"].is_bool());
+  CHECK(args["overwrite"].as_bool());
+  CHECK(args["tags"].is_array());
+  CHECK_EQ(args["tags"].size(), size_t(2));
+  CHECK(args["meta"].is_object());
+  CHECK_EQ(args["meta"]["k"].as_int(), 1);
+  CHECK_EQ(args["opt"].as_int(), 42);
+}
+
+TEST(protocol_parse_tool_call_xml_literal_close_in_value) {
+  const std::string pclose = std::string("</") + "parameter>";
+  const std::string fclose = std::string("</") + "function>";
+  const std::string text =
+      "<tool_call>\n<function=lookup>\n<parameter=note>\nbefore " + pclose +
+      " after\n" + pclose + "\n" + fclose + "\n</tool_call>";
+  ParsedOutput o = parse_model_output(text, {});
+  CHECK_EQ(o.tool_calls.size(), size_t(1));
+  Json args = Json::parse(o.tool_calls[0].arguments);
+  CHECK_EQ(args["note"].as_string(), std::string("before " + pclose + " after"));
 }
 
 TEST(protocol_parse_multiple_tool_calls) {
@@ -398,5 +504,22 @@ TEST(protocol_answer_filter_think_routing_and_holdback) {
   StreamEvent d = g.finish();
   CHECK(a.content.find("<tool_call>") == std::string::npos);
   CHECK((b.content + c.content + d.content).find("<tool_call>") == std::string::npos);
+}
+
+TEST(protocol_stop_string_and_array) {
+  ChatCompletionRequest s =
+      ChatCompletionRequest::from_json(Json::parse(R"({"stop":"END"})"));
+  CHECK_EQ(s.stop.size(), size_t(1));
+  CHECK_EQ(s.stop[0], std::string("END"));
+
+  ChatCompletionRequest a = ChatCompletionRequest::from_json(
+      Json::parse(R"({"stop":["A","B"],"max_tokens":8})"));
+  CHECK_EQ(a.stop.size(), size_t(2));
+  CHECK_EQ(a.stop[1], std::string("B"));
+  CHECK_EQ(a.max_tokens, 8);
+
+  ChatCompletionRequest e =
+      ChatCompletionRequest::from_json(Json::parse(R"({"stop":[]})"));
+  CHECK(e.stop.empty());
 }
 

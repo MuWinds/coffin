@@ -9,6 +9,7 @@
 #include "coffin/model.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -241,6 +242,10 @@ struct Qwen4DeviceSpec {
   Qwen4PleRef ple;
   const float* cos_table = nullptr;      // [max_seq, rotary_dim]
   const float* sin_table = nullptr;      // [max_seq, rotary_dim]
+  // mRoPE 三轴位置配置（纯文本请求留空即可，设备路径退回一维表）。
+  const float* inv_freq = nullptr;     // [half = rotary_dim/2] 共享频率轴
+  std::vector<int64_t> mrope_section;  // T/H/W 各占频率数（合计 = half）
+  bool mrope_interleaved = false;
   PagedKVCache* kv = nullptr;
   // Optional direct streaming file path for experts_w4.bin (skips huge host buffer copy).
   std::string experts_w4_path;
@@ -258,6 +263,33 @@ class Qwen4DeviceRunner {
   virtual void reset_all() = 0;
   virtual void reset_row(int row) = 0;
   virtual void mark_kv_dirty() = 0;
+  // 设备常驻 MTP 草稿头是否可用。Q4 设备路径当前不落地 MTP，默认返回 false；
+  // 模型据此回退主机侧 CPU 草稿头，禁止设备静默走错投机路径。
+  virtual bool has_device_mtp() const { return false; }
+  // Linear-attention state checkpointing for prefix caching (device <-> host).
+  // Host buffers use the model's canonical layout, f32: conv [conv_dim, kernel-1],
+  // recurrent [num_v, dk, dv]. TP runners gather/scatter their rank shards.
+  virtual void sync_state_to_host(int row, int layer_idx, float* conv_dst,
+                                  float* rec_dst) = 0;
+  virtual void upload_state_from_host(int row, int layer_idx, const float* conv_src,
+                                      const float* rec_src) = 0;
+  // PLE per-row dilated-conv window: [hc_count * hidden, (kernel-1) * dilation].
+  virtual void sync_ple_state_to_host(int row, float* dst) = 0;
+  virtual void upload_ple_state_from_host(int row, const float* src) = 0;
+  // Prefix-cache persistence: canonical host image of one physical KV block
+  // (every full-attention layer: K/V int8 [bs, nkv_full, hd] + f32 scales
+  // [bs, nkv_full]). kv_block_bytes() == 0 means "not supported".
+  virtual size_t kv_block_bytes() const { return 0; }
+  virtual bool export_kv_block_to_host(int block_id, void* dst) {
+    (void)block_id;
+    (void)dst;
+    return false;
+  }
+  virtual bool import_kv_block_from_host(int block_id, const void* src) {
+    (void)block_id;
+    (void)src;
+    return false;
+  }
 };
 
 std::unique_ptr<Qwen4DeviceRunner> create_corex_qwen4_runner(
@@ -290,5 +322,30 @@ class MossImageDeviceRunner {
 
 std::unique_ptr<MossImageDeviceRunner> create_corex_mossimage_runner(
     const std::string& model_dir, std::string* err);
+
+// ---- Q4 CoreX runner 默认量化策略（host 可测；与 backend_corex.cpp 初始化保持一致）----
+// 默认高精度稠密路径：稠密层保持 INT8 per-row、lm_head 保 INT8、router 保 F32；
+// W4 只作用于路由专家（experts_w4.bin）。下列 env 显式 =1 才开对应低精度路径。
+struct Q4CorexDefaultFlags {
+  bool w4_dense = false;       // COFFIN_CX_Q4_W4_DENSE
+  bool keep_lmhead_i8 = true;  // COFFIN_CX_Q4_KEEP_LMHEAD
+  bool keep_out_i8 = false;    // COFFIN_CX_Q4_KEEP_OUT
+  bool router_i8 = false;      // COFFIN_CX_Q4_ROUTER_I8
+};
+
+// 解析环境变量覆盖；未设置/空值时采用 Q4CorexDefaultFlags 中的默认值。
+inline Q4CorexDefaultFlags q4_corex_default_flags() {
+  Q4CorexDefaultFlags f;
+  auto on_off = [](const char* name, bool def) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return def;
+    return (*v != '0' && *v != 'n' && *v != 'N' && *v != 'f' && *v != 'F');
+  };
+  f.w4_dense = on_off("COFFIN_CX_Q4_W4_DENSE", f.w4_dense);
+  f.keep_lmhead_i8 = on_off("COFFIN_CX_Q4_KEEP_LMHEAD", f.keep_lmhead_i8);
+  f.keep_out_i8 = on_off("COFFIN_CX_Q4_KEEP_OUT", f.keep_out_i8);
+  f.router_i8 = on_off("COFFIN_CX_Q4_ROUTER_I8", f.router_i8);
+  return f;
+}
 
 }  // namespace coffin

@@ -114,12 +114,14 @@ int coffin_attn_slice(const void* q, const void* gate, const void* kc, const voi
                       const void* slots, int n, int nh, int nkv, int hd, int rep,
                       float scale, void* stream, char* err, int errlen);
 
-// 多 token 因果 prefill 注意力：q/gate [Q, nh, hd]，slots[t] 为位置 t 的池槽位；
-// query t 只 attend 历史 0..t。GQA 分组、int8 K/V 池、sigmoid 门控与 decode 路径一致。
+// 多 token 因果 prefill 注意力：q/gate [Q, nh, hd]，slots[i] 为位置 i 的池槽位；
+// query 行 r 位于序列位置 q_off + r，只 attend 历史 0..q_off+r（q_off=0 即整段预填充）。
+// slots 必须覆盖 [0, q_off + q_rows)。
 int coffin_attn_prefill(const void* q, const void* gate, const void* kc, const void* vc,
                         const void* ks, const void* vs, void* out,
                         const void* slots, int q_rows, int nh, int nkv, int hd,
-                        int rep, float scale, void* stream, char* err, int errlen);
+                        int rep, int q_off, float scale, void* stream, char* err,
+                        int errlen);
 
 // depthwise causal conv1d + SiLU
 
@@ -304,7 +306,7 @@ int coffin_attn_prefill_gqa4(const void* q, const void* gate,
                              const void* ks, const void* vs,
                              void* out, const void* slots,
                              int q_rows, int nh, int nkv, int hd,
-                             float scale, void* stream, char* err, int errlen);
+                             int q_off, float scale, void* stream, char* err, int errlen);
 
 int coffin_attn_decode_gqa4_split(const void* q, const void* kc, const void* vc,
                                   const void* ks, const void* vs,
