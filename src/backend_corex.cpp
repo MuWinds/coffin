@@ -4550,9 +4550,6 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
   int full_nkv_ = 0;
   int kh_start_ = 0;
   TpAllReduceBus* tp_bus_ = nullptr;
-  bool w4_dense_ = false;
-  bool keep_lmhead_i8_ = true;
-  bool keep_out_i8_ = false;
   bool router_i8_ = false;
   bool fuse_shared_ = true;
   int shared_tpr_ = 0;        // 0=TPR32, 1=TPR64, 2=TPR128 for shared_down
@@ -4722,11 +4719,7 @@ void CorexQwen4Runner::prepare_request_rope(const ForwardRequest& req, int T,
 }
 
 void CorexQwen4Runner::init_weights_and_state() {
-  // 默认高精度稠密路径：稠密层保持 INT8 per-row、lm_head 保持 INT8、router 保持 F32。
-  // W4 稠密解码 / INT8 router 均需显式 env=1 opt-in；W4 只作用于路由专家 experts_w4.bin。
-  w4_dense_ = env_flag_default("COFFIN_CX_Q4_W4_DENSE", false);
-  keep_lmhead_i8_ = env_flag_default("COFFIN_CX_Q4_KEEP_LMHEAD", true);
-  keep_out_i8_ = env_flag_default("COFFIN_CX_Q4_KEEP_OUT", false);
+  // 稠密层/lm_head/router 固定高精度（INT8 per-row / F32）；W4G128 仅用于路由专家 experts_w4.bin。
   router_i8_ = env_flag_default("COFFIN_CX_Q4_ROUTER_I8", false);
   fuse_shared_ = env_flag_default("COFFIN_CX_Q4_FUSE_SHARED", true);
   if (const char* v = std::getenv("COFFIN_CX_Q4_SHARED_TPR"); v && *v) {
@@ -4772,8 +4765,8 @@ void CorexQwen4Runner::init_weights_and_state() {
     embed_bf16_ = corex::CxDeviceBuffer(eb);
     embed_bf16_.copy_host_to_device(spec_.embed_bf16, eb);
   }
-  upload_linear(spec_.lm_head, lm_head_, w4_dense_ && !keep_lmhead_i8_);
-  upload_hyper(spec_.terminal, terminal_, w4_dense_);
+  upload_linear(spec_.lm_head, lm_head_, false);
+  upload_hyper(spec_.terminal, terminal_, false);
 
   // RoPE tables
   const size_t rope_bytes = static_cast<size_t>(spec_.max_seq) * spec_.rotary_dim * sizeof(float);
@@ -4810,18 +4803,18 @@ void CorexQwen4Runner::init_weights_and_state() {
     const Qwen4DeviceLayer& sl = spec_.layers[li];
     DevLayer& dl = layers_[li];
     dl.is_linear = sl.is_linear;
-    upload_hyper(sl.attn_hc, dl.attn_hc, w4_dense_);
-    upload_hyper(sl.mlp_hc, dl.mlp_hc, w4_dense_);
+    upload_hyper(sl.attn_hc, dl.attn_hc, false);
+    upload_hyper(sl.mlp_hc, dl.mlp_hc, false);
     if (sl.is_linear) {
-      upload_linear(sl.qkvzb_a, dl.qkvzb_a, w4_dense_);
-      upload_linear(sl.lin_out, dl.lin_out, w4_dense_ && !keep_out_i8_);
+      upload_linear(sl.qkvzb_a, dl.qkvzb_a, false);
+      upload_linear(sl.lin_out, dl.lin_out, false);
       upload_f32(sl.lin_norm, sl.dv, dl.lin_norm);
       upload_f32(sl.conv_w, static_cast<size_t>(sl.conv_dim) * sl.kernel, dl.conv_w);
       upload_f32(sl.neg_expA, sl.num_v, dl.neg_expA);
       upload_f32(sl.dt_bias, sl.num_v, dl.dt_bias);
     } else {
-      upload_linear(sl.qkv, dl.qkv, w4_dense_);
-      upload_linear(sl.o_proj, dl.o_proj, w4_dense_ && !keep_out_i8_);
+      upload_linear(sl.qkv, dl.qkv, false);
+      upload_linear(sl.o_proj, dl.o_proj, false);
       upload_f32(sl.q_norm, spec_.hd, dl.q_norm);
       upload_f32(sl.k_norm, spec_.hd, dl.k_norm);
     }
@@ -4835,8 +4828,8 @@ void CorexQwen4Runner::init_weights_and_state() {
                      sl.E, spec_.hidden, be_.device().stream(), qerr.buf, CX_ERR_LEN),
                  "quant_f32_to_i8_per_row(router)");
     }
-    upload_linear(sl.shared_gu, dl.shared_gu, w4_dense_);
-    upload_linear(sl.shared_down, dl.shared_down, w4_dense_);
+    upload_linear(sl.shared_gu, dl.shared_gu, false);
+    upload_linear(sl.shared_down, dl.shared_down, false);
     upload_f32(sl.shared_gate, spec_.hidden, dl.shared_gate);
   }
 
@@ -5518,25 +5511,8 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   bool xn_ready = false;
 
   auto run_hc_read = [&](const OwnedHyper& hc_w, bool want_mix_q) {
-    if (T == 1 && w4_dense_ && hc_w.down.cw.w4.ptr() && hc_w.up.cw.w4.ptr()) {
-      if (!xn_ready) {
-        err.check(coffin_grouped_rms_zero_multi(x_d, hc_w.gain.ptr(), xn_d, xn_f16_d,
-                                                nullptr, nullptr, nullptr, T, hc, H,
-                                                spec_.rms_eps, st, err.buf, CX_ERR_LEN),
-                  "grouped_rms_zero_multi(dec)");
-      }
-      err.check(coffin_hc_down_write_i4_decode(
-                    hc_w.down.cw.w4.ptr(), hc_w.down.cw.w4_gs.ptr(),
-                    hc_w.has_write ? hc_w.write.ptr() : nullptr,
-                    xn_f16_d, xn_d, low_f16_d, hc_w.has_write ? inj_d : nullptr,
-                    R, hc, hcH, st, err.buf, CX_ERR_LEN),
-                "hc_down_write_i4_decode");
-      err.check(coffin_hc_up_mix_i4_decode(
-                    hc_w.up.cw.w4.ptr(), hc_w.up.cw.w4_gs.ptr(), low_f16_d, xn_d,
-                    mix_f16_d, nullptr, mix_d, hc, H, R, st, err.buf, CX_ERR_LEN),
-                "hc_up_mix_i4_decode");
-    } else if (T == 1 && !w4_dense_ && (hcH & 3) == 0 && (R & 3) == 0 &&
-               hc_w.down.cw.w.ptr() && hc_w.up.cw.w.ptr()) {
+    if (T == 1 && (hcH & 3) == 0 && (R & 3) == 0 &&
+        hc_w.down.cw.w.ptr() && hc_w.up.cw.w.ptr()) {
       // Full-precision INT8 hyper-connection decode: 2 fused kernels (down+write, up+mix->f32+f16),
       // replacing 5 kernels (rms, gemv_down, silu, gemv_up, write_gate, up_mix).
       if (!xn_ready) {
@@ -5594,7 +5570,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       void* lf = hc_low_f32_.ptr(static_cast<size_t>(T) * R * sizeof(float));
       void* uf = hc_up_f32_.ptr(static_cast<size_t>(T) * hcH * sizeof(float));
       if (T == 1) {
-        lin_decode(hc_w.down.cw, xn_f16_d, xn_d, lf, w4_dense_, err);
+        lin_decode(hc_w.down.cw, xn_f16_d, xn_d, lf, false, err);
       } else {
         lin_prefill(hc_w.down.cw, xn_d, T, lf, err);
       }
@@ -5645,7 +5621,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   const bool use_wy_gdn = env_flag_default("COFFIN_CX_WY_GDN", true);
   const bool use_attn_f16 = env_flag_default("COFFIN_CX_ATTN_F16", true);
   const bool skip_ple = env_flag_default("COFFIN_CX_Q4_SKIP_PLE", false);
-  const bool use_persist = (T == 1 && !want_hidden && persist_hc_ && w4_dense_);
+  const bool use_persist = false;
   bool pending_inject = false;
 
   for (int li = 0; li < spec_.num_layers; ++li) {
@@ -5717,7 +5693,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       void* fused_d = fused_.ptr(static_cast<size_t>(T) * fused_dim * sizeof(float));
       p_start();
       if (T == 1) {
-        lin_decode(dl.qkvzb_a.cw, mix_f16_d, mix_d, fused_d, w4_dense_, err);
+        lin_decode(dl.qkvzb_a.cw, mix_f16_d, mix_d, fused_d, false, err);
       } else if (T > 8 && be_.cublas().available()) {
         gemm_i8_preq(dl.qkvzb_a.cw, mix_q_d, mix_s_d, T, fused_d, err);
       } else {
@@ -5744,7 +5720,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
         void* lo_in_f16 = attn_f16_.ptr(static_cast<size_t>(vdim) * 2);
         static const bool fuse_cd_drg = env_flag_default("COFFIN_CX_Q4_FUSE_CD_DRG", true);
         p_start();
-        if (fuse_cd_drg && w4_dense_ && dl.lin_out.cw.w4.ptr() && dk == 128 && dv == 128) {
+        if (fuse_cd_drg && dl.lin_out.cw.w4.ptr() && dk == 128 && dv == 128) {
           err.check(coffin_conv_delta_rms_gated_sig_f16_decode(
                         dl.conv_w.ptr(), fused_d, b_strided, a_strided,
                         dl.neg_expA.ptr(), dl.dt_bias.ptr(),
@@ -5767,7 +5743,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
                         st, err.buf, CX_ERR_LEN),
                     "conv_delta_prologue_decode");
           std::swap(conv_states_[st_idx], conv_next_);
-          if (w4_dense_ && dl.lin_out.cw.w4.ptr()) {
+          if (dl.lin_out.cw.w4.ptr()) {
             err.check(coffin_delta_rms_gated_sig_f16(
                           qp, kp, vp, bp, gp, rec_states_[st_idx].ptr(),
                           dl.lin_norm.ptr(), z_strided, lo_in_f16,
@@ -5961,7 +5937,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       void* fused_d = fused_.ptr(static_cast<size_t>(T) * qkv_n * sizeof(float));
       p_start();
       if (T == 1) {
-        lin_decode(dl.qkv.cw, mix_f16_d, mix_d, fused_d, w4_dense_, err);
+        lin_decode(dl.qkv.cw, mix_f16_d, mix_d, fused_d, false, err);
       } else if (T > 8 && be_.cublas().available()) {
         gemm_i8_preq(dl.qkv.cw, mix_q_d, mix_s_d, T, fused_d, err);
       } else {
@@ -5993,7 +5969,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
         void* ao_d = attn_out_.ptr(static_cast<size_t>(q_n) * sizeof(float));
         void* ao_f16 = attn_f16_.ptr(static_cast<size_t>(q_n) * 2);
         bool used_f16 = false;
-        if (ctx_len <= 256 && (rep == 8 || rep == 4) && hd == 256 && w4_dense_ && dl.o_proj.cw.w4.ptr()) {
+        if (ctx_len <= 256 && (rep == 8 || rep == 4) && hd == 256 && dl.o_proj.cw.w4.ptr()) {
           err.check(coffin_attn_decode_short_gqa8_f16(
                         qo_d, gt_d, pool.k.ptr(), pool.v.ptr(), pool.ks.ptr(), pool.vs.ptr(),
                         slots_d, ao_f16, ctx_len, nh, nkv, hd, spec_.attn_scale,
@@ -6039,7 +6015,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
         }
         p_end(P_ATTN);
         p_start();
-        if (!used_f16 && w4_dense_ && dl.o_proj.cw.w4.ptr()) {
+        if (!used_f16 && dl.o_proj.cw.w4.ptr()) {
           err.check(coffin_f32_to_f16(ao_d, ao_f16, q_n, st, err.buf, CX_ERR_LEN), "f32_to_f16(ao)");
           used_f16 = true;
         }
@@ -6217,44 +6193,19 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
     void* sgu_d = sgu_f32_.ptr(static_cast<size_t>(T) * 2 * S * sizeof(float));
     void* sinter_d = sgu_f16_.ptr(static_cast<size_t>(T) * S * 2);
     void* sout_d = sout_f32_.ptr(static_cast<size_t>(T) * H * sizeof(float));
-    const bool did_fuse_shared =
-        (T == 1 && fuse_shared_ && w4_dense_ && S == I &&
-         dl.shared_gu.cw.w4.ptr() && dl.shared_down.cw.w4.ptr());
+    const bool did_fuse_shared = false;
     const bool did_fuse_shared_i8 =
-        (T == 1 && fuse_shared_ && !w4_dense_ && S == I &&
+        (T == 1 && fuse_shared_ && S == I &&
          (H & 3) == 0 && (I & 3) == 0 &&
          dl.shared_gu.cw.w.ptr() && dl.shared_down.cw.w.ptr());
 
-    if (!did_fuse_shared && !did_fuse_shared_i8) {
+    if (!did_fuse_shared_i8) {
       p_start();
       if (T == 1) {
-        if (w4_dense_ && dl.shared_gu.cw.w4.ptr() && dl.shared_down.cw.w4.ptr()) {
-          err.check(coffin_gemv_gu_silu_i4_h2_tpr128(
-                        dl.shared_gu.cw.w4.ptr(), dl.shared_gu.cw.w4_gs.ptr(),
-                        mix_f16_d, S, H, sinter_d, st, err.buf, CX_ERR_LEN),
-                    "shared_gu_silu_i4_h2_tpr128");
-          if (shared_tpr_ == 1) {
-            err.check(coffin_gemv_i4_g128_h2_tpr64(
-                          dl.shared_down.cw.w4.ptr(), dl.shared_down.cw.w4_gs.ptr(),
-                          sinter_d, H, S, sout_d, st, err.buf, CX_ERR_LEN),
-                      "shared_down_i4_h2_tpr64");
-          } else if (shared_tpr_ == 2) {
-            err.check(coffin_gemv_i4_g128_h2_tpr128(
-                          dl.shared_down.cw.w4.ptr(), dl.shared_down.cw.w4_gs.ptr(),
-                          sinter_d, H, S, sout_d, st, err.buf, CX_ERR_LEN),
-                      "shared_down_i4_h2_tpr128");
-          } else {
-            err.check(coffin_gemv_i4_g128_h2(
-                          dl.shared_down.cw.w4.ptr(), dl.shared_down.cw.w4_gs.ptr(),
-                          sinter_d, H, S, sout_d, st, err.buf, CX_ERR_LEN),
-                      "shared_down_i4_h2");
-          }
-        } else {
-          lin_decode(dl.shared_gu.cw, mix_f16_d, mix_d, sgu_d, w4_dense_, err);
-          err.check(coffin_moe_shared_gate_silu_f16(sgu_d, sinter_d, T, S, st, err.buf, CX_ERR_LEN),
-                    "moe_shared_gate_silu_f16");
-          lin_decode(dl.shared_down.cw, sinter_d, nullptr, sout_d, w4_dense_, err);
-        }
+        lin_decode(dl.shared_gu.cw, mix_f16_d, mix_d, sgu_d, false, err);
+        err.check(coffin_moe_shared_gate_silu_f16(sgu_d, sinter_d, T, S, st, err.buf, CX_ERR_LEN),
+                  "moe_shared_gate_silu_f16");
+        lin_decode(dl.shared_down.cw, sinter_d, nullptr, sout_d, false, err);
       } else {
         lin_prefill(dl.shared_gu.cw, mix_d, T, sgu_d, err);
         err.check(coffin_moe_shared_gate_silu_f16(sgu_d, sinter_d, T, S, st, err.buf, CX_ERR_LEN),
@@ -6762,7 +6713,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   if (keep == 1) {
     const void* mf16 = static_cast<const uint16_t*>(mix_f16_d) + static_cast<size_t>(l_off) * H;
     const void* mf32 = static_cast<const float*>(mix_d) + static_cast<size_t>(l_off) * H;
-    lin_decode(lm_head_.cw, mf16, mf32, logits_d, w4_dense_ && !keep_lmhead_i8_, err);
+    lin_decode(lm_head_.cw, mf16, mf32, logits_d, false, err);
   } else {
     const void* mf32 = static_cast<const float*>(mix_d) + static_cast<size_t>(l_off) * H;
     lin_prefill(lm_head_.cw, mf32, keep, logits_d, err);

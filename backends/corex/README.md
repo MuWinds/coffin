@@ -254,9 +254,7 @@ python tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-
 
 ### Qwen4 调优环境变量
 
-- `COFFIN_CX_Q4_W4_DENSE=1|0`（默认 `0`）：启用稠密层 W4G128 解码（`0`=默认，稠密层保持 INT8 per-row，精度更高；`1` 才使用 `dense_w4.bin` 直量化 W4）。
-- `COFFIN_CX_Q4_DENSE_W4_DIRECT=1|0`（默认 `1`）：存在 `dense_w4.bin` 时加载 BF16 直量化 W4 权重（仍受 `W4_DENSE` 开关控制）。
-- `COFFIN_CX_Q4_KEEP_LMHEAD=1|0`（默认 `1`）：`lm_head` 保留 INT8 per-row；仅当 `W4_DENSE=1` 且显式 `0` 时才走 W4 lm_head。`COFFIN_CX_Q4_KEEP_OUT=1|0`（默认 `0`）：`lin_out`+`o_proj` 保留 INT8。
+- `COFFIN_CX_Q4_DENSE_W4_DIRECT=1|0`（默认 `1`）：存在 `dense_w4.bin` 时加载 BF16 直量化 W4 权重（注：Qwen4 稠密层已固定走高精度 INT8 路径，不再提供 `COFFIN_CX_Q4_W4_DENSE` / `KEEP_LMHEAD` / `KEEP_OUT`）。
 - `COFFIN_CX_Q4_FUSE_SHARED=1|0`（默认 `1`）：decode 融合共享专家进路由专家核。
 - `COFFIN_CX_Q4_FUSE_CD_DRG=1|0`（默认 `1`）：decode 融合 `conv_delta_prologue` + `delta_rms_gated_sig_f16`。
 - `COFFIN_CX_Q4_ROUTER_I8=1|0`（默认 `0`）：decode 路由使用 INT8 per-row；默认 `0` 时 router 走 F32 高精度路径（`shared_gate` 始终 F32，不被 W4 化）。
