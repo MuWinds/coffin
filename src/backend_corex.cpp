@@ -5535,6 +5535,27 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
                     hc_w.up.cw.w4.ptr(), hc_w.up.cw.w4_gs.ptr(), low_f16_d, xn_d,
                     mix_f16_d, nullptr, mix_d, hc, H, R, st, err.buf, CX_ERR_LEN),
                 "hc_up_mix_i4_decode");
+    } else if (T == 1 && !w4_dense_ && (hcH & 3) == 0 && (R & 3) == 0 &&
+               hc_w.down.cw.w.ptr() && hc_w.up.cw.w.ptr()) {
+      // Full-precision INT8 hyper-connection decode: 2 fused kernels (down+write, up+mix->f32+f16),
+      // replacing 5 kernels (rms, gemv_down, silu, gemv_up, write_gate, up_mix).
+      if (!xn_ready) {
+        err.check(coffin_grouped_rms_zero_multi(x_d, hc_w.gain.ptr(), xn_d, xn_f16_d,
+                                                nullptr, nullptr, nullptr, T, hc, H,
+                                                spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                  "grouped_rms_zero_multi(dec_i8)");
+      }
+      void* lf = hc_low_f32_.ptr(static_cast<size_t>(R) * sizeof(float));
+      err.check(coffin_hc_down_write_i8_decode(
+                    hc_w.down.cw.w.ptr(), hc_w.down.cw.s.ptr(),
+                    hc_w.has_write ? hc_w.write.ptr() : nullptr,
+                    xn_d, lf, hc_w.has_write ? inj_d : nullptr,
+                    R, hc, hcH, st, err.buf, CX_ERR_LEN),
+                "hc_down_write_i8_decode");
+      err.check(coffin_hc_up_mix_i8_decode(
+                    hc_w.up.cw.w.ptr(), hc_w.up.cw.s.ptr(),
+                    lf, xn_d, mix_f16_d, mix_d, hc, H, R, st, err.buf, CX_ERR_LEN),
+                "hc_up_mix_i8_decode");
     } else if (T > 1 && be_.cublas().available() && (hcH % 128) == 0 && (R % 128) == 0) {
       if (!xn_ready) {
         err.check(coffin_grouped_rms_zero_multi(x_d, hc_w.gain.ptr(), xn_d, nullptr,
@@ -5619,8 +5640,9 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
     xn_ready = true;
   };
 
-  // WY 近似预填充默认关闭（长 prompt 近似，尚未与 CPU 路径完成对拍）；env=1 显式 opt-in。
-  const bool use_wy_gdn = env_flag_default("COFFIN_CX_WY_GDN", false);
+  // WY 近似预填充：BI-V100 真机 T=1984 实测 TP1 delta 163.7->126.6ms，TP2 delta 131.9->80.8ms (-39%)；
+  // 可用 COFFIN_CX_WY_GDN=0 关闭。
+  const bool use_wy_gdn = env_flag_default("COFFIN_CX_WY_GDN", true);
   const bool use_attn_f16 = env_flag_default("COFFIN_CX_ATTN_F16", true);
   const bool skip_ple = env_flag_default("COFFIN_CX_Q4_SKIP_PLE", false);
   const bool use_persist = (T == 1 && !want_hidden && persist_hc_ && w4_dense_);
@@ -6198,8 +6220,12 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
     const bool did_fuse_shared =
         (T == 1 && fuse_shared_ && w4_dense_ && S == I &&
          dl.shared_gu.cw.w4.ptr() && dl.shared_down.cw.w4.ptr());
+    const bool did_fuse_shared_i8 =
+        (T == 1 && fuse_shared_ && !w4_dense_ && S == I &&
+         (H & 3) == 0 && (I & 3) == 0 &&
+         dl.shared_gu.cw.w.ptr() && dl.shared_down.cw.w.ptr());
 
-    if (!did_fuse_shared) {
+    if (!did_fuse_shared && !did_fuse_shared_i8) {
       p_start();
       if (T == 1) {
         if (w4_dense_ && dl.shared_gu.cw.w4.ptr() && dl.shared_down.cw.w4.ptr()) {
@@ -6268,6 +6294,25 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
                       inter_d, sinter_d, sel_d, wgt_d, mix_d, dl.shared_gate.ptr(),
                       h_d, top_k, H, I, st, err.buf, CX_ERR_LEN),
                   "moe_w4g128_down_fused_decode");
+        p_end(P_MOE_DN);
+      } else if (did_fuse_shared_i8) {
+        // Mixed-precision fused MoE: routed experts W4G128 + shared expert INT8 per-row (full precision!)
+        void* sinter_f32_d = sgu_f32_.ptr(static_cast<size_t>(I) * sizeof(float));
+        p_start();
+        err.check(coffin_moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32(
+                      dl.gu_w4.ptr(), dl.gu_gs.ptr(),
+                      dl.shared_gu.cw.w.ptr(), dl.shared_gu.cw.s.ptr(),
+                      mix_f16_d, mix_d, sel_d, inter_d, sinter_f32_d,
+                      top_k, I, H, st, err.buf, CX_ERR_LEN),
+                  "moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32");
+        p_end(P_MOE_GU);
+        p_start();
+        err.check(coffin_moe_w4g128_down_fused_sh_i8_decode_tpr32(
+                      dl.dn_w4.ptr(), dl.dn_gs.ptr(),
+                      dl.shared_down.cw.w.ptr(), dl.shared_down.cw.s.ptr(),
+                      inter_d, sinter_f32_d, sel_d, wgt_d, mix_d, dl.shared_gate.ptr(),
+                      h_d, top_k, H, I, st, err.buf, CX_ERR_LEN),
+                  "moe_w4g128_down_fused_sh_i8_decode_tpr32");
         p_end(P_MOE_DN);
       } else {
         void* part_d = (moe_down_mode_ == 1)

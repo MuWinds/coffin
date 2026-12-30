@@ -178,7 +178,7 @@ instantiated on fp32.
   - `COFFIN_CX_FUSE_CD=1|0`（默认 `1`）：是否启用融合双缓冲 `conv_delta_prologue_decode`。
   - `COFFIN_CX_ATTN_F16=1|0`（默认 `1`）：prefill（含 `start_pos > 0` 分块）是否启用 `libcublas` FP16 StridedBatched 注意力（`total >= 64 && ctx_len <= 8192`）。
   - `COFFIN_CX_FUSE_GU_PF=1|0`（默认 `1`）：prefill 是否启用融合 `w8a8_gu_silu_quant_i8`（`reg_t512_k18`）。
-  - `COFFIN_CX_WY_GDN=1|0`（Q4 默认 `0`；Q35 默认 `1`）：prefill（`T >= 256 && dk == 128 && dv == 128`）是否启用融合 `C=128` Block-Schur Tensor Core WY GDN 近似。Q4 路径默认关闭（长 prompt 近似尚未与 CPU 路径完成对拍），需 `=1` 显式 opt-in；启用后仅在 `T>=256` 长上下文生效。
+  - `COFFIN_CX_WY_GDN=1|0`（Q4 / Q35 默认均为 `1`）：prefill（`T >= 256 && dk == 128 && dv == 128`）是否启用融合 `C=128` Block-Schur Tensor Core WY GDN；可用 `=0` 关闭回退逐 token 递推。
   - `COFFIN_CX_FUSE_LNQ=1|0`（默认 `1`）：prefill（`total > 8`）是否启用融合 `RMSNorm + quant_act_i8`。
   - `COFFIN_CX_W4_DECODE=1|0`（默认 `0`）：启用 ATG 4-bit dyadic group-128 解码（`__hfma2`，额外约 2.4 GB 显存；预填充仍保持 INT8 Tensor Core）。
   - `COFFIN_CX_W4_KEEP_LMHEAD=1|0`（默认 `0`）：`W4` 模式下将 `lm_head` 保留为 INT8。

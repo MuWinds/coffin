@@ -659,6 +659,28 @@ int coffin_moe_w4g128_down_decode(const void* dn_w4, const void* dn_gs,
                                   int top_k, int H, int I, int mode,
                                   void* stream, char* err, int errlen);
 
+int coffin_hc_down_write_i8_decode(
+    const void* down_i8, const void* down_s, const void* write_f32,
+    const void* xn_f32, void* low_f32, void* inject_f32,
+    int R, int hc, int hcH, void* stream, char* err, int errlen);
+
+int coffin_hc_up_mix_i8_decode(
+    const void* up_i8, const void* up_s, const void* low_f32,
+    const void* xn_f32, void* mixed_f16, void* mixed_f32,
+    int hc, int H, int R, void* stream, char* err, int errlen);
+
+int coffin_moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32(
+    const void* gu_w4, const void* gu_gs, const void* sh_gu_i8, const void* sh_gu_s,
+    const void* x_f16, const void* x_f32, const void* sel_i32,
+    void* inter_f16, void* sh_inter_f32,
+    int top_k, int I, int H, void* stream, char* err, int errlen);
+
+int coffin_moe_w4g128_down_fused_sh_i8_decode_tpr32(
+    const void* dn_w4, const void* dn_gs, const void* sh_dn_i8, const void* sh_dn_s,
+    const void* inter_f16, const void* sh_inter_f32, const void* sel_i32,
+    const void* wgt_f32, const void* x_f32, const void* sh_gate_w_f32,
+    void* out_f32, int top_k, int H, int I, void* stream, char* err, int errlen);
+
 // Fused MoE routed + shared expert decode (eliminates shared_gu + shared_dn + shared_gate_add launches!)
 int coffin_moe_w4g128_gu_silu_fused_decode(const void* gu_w4, const void* gu_gs,
                                            const void* sh_gu_w4, const void* sh_gu_gs,

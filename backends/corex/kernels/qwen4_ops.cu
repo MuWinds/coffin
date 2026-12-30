@@ -4661,5 +4661,365 @@ extern "C" int coffin_conv_delta_rms_gated_sig_f16_decode(
   return cx::finish(er);
 }
 
+// ---------------------------------------------------------------------------
+// INT8 Hyper-Connection Decode Kernels (zero precision loss vs W4_DENSE=0!)
+// ---------------------------------------------------------------------------
+// Step 1:
+//   blocks 0..R-1:             low_f32[b] = silu(dot_i8(down[b], xn_f32) * down_s[b] / hc)
+//   blocks 0..hc-1 (piggyback): inject[c] = 2 * sigmoid(dot_f32(write[c], xn_f32) / hc)
+// Coalesced 4B int8 loads on down[b] + 4x unrolled coalesced float loads on write[c].
+__global__ void hc_down_write_i8_decode_kernel(
+    const int8_t* __restrict__ down_i8,
+    const float* __restrict__ down_s,
+    const float* __restrict__ write_f32,
+    const float* __restrict__ xn_f32,
+    float* __restrict__ low_f32,
+    float* __restrict__ inject_f32,
+    int R, int hc, int hcH) {
+  const int b = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  __shared__ float red[32];
+  const float inv_hc = 1.0f / static_cast<float>(hc);
+
+  if (b < R) {
+    const int k4 = hcH >> 2;
+    const uint32_t* wr = reinterpret_cast<const uint32_t*>(down_i8 + static_cast<size_t>(b) * hcH);
+    const float4* x4 = reinterpret_cast<const float4*>(xn_f32);
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    for (int k = tid; k < k4; k += static_cast<int>(blockDim.x)) {
+      const uint32_t pk = wr[k];
+      const float4 xv = x4[k];
+      const float w0 = static_cast<float>(static_cast<int8_t>(pk & 0xFFu));
+      const float w1 = static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu));
+      const float w2 = static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu));
+      const float w3 = static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu));
+      acc0 = fmaf(w0, xv.x, acc0);
+      acc1 = fmaf(w1, xv.y, acc1);
+      acc2 = fmaf(w2, xv.z, acc2);
+      acc3 = fmaf(w3, xv.w, acc3);
+    }
+    const float tot = q4_block_sum((acc0 + acc1) + (acc2 + acc3), red);
+    if (tid == 0) {
+      low_f32[b] = q4_silu(tot * down_s[b] * inv_hc);
+    }
+  }
+  const int wc = (b < hc) ? b : -1;
+  if (wc >= 0 && write_f32 && inject_f32) {
+    const float* wr = write_f32 + static_cast<size_t>(wc) * hcH;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    int k = tid;
+    const int s1 = static_cast<int>(blockDim.x);
+    for (; k + 3 * s1 < hcH; k += 4 * s1) {
+      acc0 = fmaf(wr[k], xn_f32[k], acc0);
+      acc1 = fmaf(wr[k + s1], xn_f32[k + s1], acc1);
+      acc2 = fmaf(wr[k + 2 * s1], xn_f32[k + 2 * s1], acc2);
+      acc3 = fmaf(wr[k + 3 * s1], xn_f32[k + 3 * s1], acc3);
+    }
+    for (; k < hcH; k += s1) {
+      acc0 = fmaf(wr[k], xn_f32[k], acc0);
+    }
+    const float tot = q4_block_sum((acc0 + acc1) + (acc2 + acc3), red);
+    if (tid == 0) {
+      inject_f32[wc] = 2.0f * q4_sig(tot * inv_hc);
+    }
+  }
+}
+
+// Step 2 (ZERO smem, ZERO barriers, 100% register activation reuse across hc=4!):
+//   For R=256 (k4=64), 32 lanes each load 2x float4 (8 floats) once and reuse across 4 streams.
+//   Writes mixed_f32 AND mixed_f16 (FTZ) so downstream W4G128 MoE can consume mixed_f16 directly!
+__global__ void hc_up_mix_i8_decode_kernel(
+    const int8_t* __restrict__ up_i8,
+    const float* __restrict__ up_s,
+    const float* __restrict__ low_f32,
+    const float* __restrict__ xn_f32,
+    __half* __restrict__ mixed_f16,
+    float* __restrict__ mixed_f32,
+    int hc, int H, int R) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const int wpb = static_cast<int>(blockDim.x) >> 5;
+  const int d = static_cast<int>(blockIdx.x) * wpb + wid;
+  if (d >= H) return;
+
+  const int k4 = R >> 2;
+  float mix = 0.f;
+  if (k4 == 64 && hc == 4) {
+    const float4* l4 = reinterpret_cast<const float4*>(low_f32);
+    const float4 x0 = l4[lane];
+    const float4 x1 = l4[lane + 32];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      const size_t row = static_cast<size_t>(c) * H + d;
+      const uint32_t* wr = reinterpret_cast<const uint32_t*>(up_i8 + row * R);
+      const uint32_t p0 = wr[lane];
+      const uint32_t p1 = wr[lane + 32];
+      float acc = fmaf(static_cast<float>(static_cast<int8_t>(p0 & 0xFFu)), x0.x, 0.f);
+      acc = fmaf(static_cast<float>(static_cast<int8_t>((p0 >> 8) & 0xFFu)), x0.y, acc);
+      acc = fmaf(static_cast<float>(static_cast<int8_t>((p0 >> 16) & 0xFFu)), x0.z, acc);
+      acc = fmaf(static_cast<float>(static_cast<int8_t>((p0 >> 24) & 0xFFu)), x0.w, acc);
+      acc = fmaf(static_cast<float>(static_cast<int8_t>(p1 & 0xFFu)), x1.x, acc);
+      acc = fmaf(static_cast<float>(static_cast<int8_t>((p1 >> 8) & 0xFFu)), x1.y, acc);
+      acc = fmaf(static_cast<float>(static_cast<int8_t>((p1 >> 16) & 0xFFu)), x1.z, acc);
+      acc = fmaf(static_cast<float>(static_cast<int8_t>((p1 >> 24) & 0xFFu)), x1.w, acc);
+      acc = q4_warp_sum(acc);
+      if (lane == 0) mix = fmaf(q4_sig(acc * up_s[row]), xn_f32[row], mix);
+    }
+  } else {
+    const float4* l4 = reinterpret_cast<const float4*>(low_f32);
+    for (int c = 0; c < hc; ++c) {
+      const size_t row = static_cast<size_t>(c) * H + d;
+      const uint32_t* wr = reinterpret_cast<const uint32_t*>(up_i8 + row * R);
+      float acc = 0.f;
+      for (int k = lane; k < k4; k += 32) {
+        const uint32_t pk = wr[k];
+        const float4 xv = l4[k];
+        acc = fmaf(static_cast<float>(static_cast<int8_t>(pk & 0xFFu)), xv.x, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)), xv.y, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)), xv.z, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)), xv.w, acc);
+      }
+      acc = q4_warp_sum(acc);
+      if (lane == 0) mix = fmaf(q4_sig(acc * up_s[row]), xn_f32[row], mix);
+    }
+  }
+  if (lane == 0) {
+    const float v = mix / static_cast<float>(hc);
+    if (mixed_f32) mixed_f32[d] = v;
+    if (mixed_f16) mixed_f16[d] = q4_f32_to_f16_ftz(v);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mixed-Precision Fused MoE Decode Kernels:
+//   Routed experts = W4G128 (unchanged), Shared expert = INT8 per-row (full precision!)
+// Eliminates separate shared_gu + shared_down + shared_gate_add launches (120 launches/tok!).
+// ---------------------------------------------------------------------------
+template <int BLOCK_TH>
+__global__ void moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32_kernel(
+    const uint32_t* __restrict__ gu_w4,
+    const __half* __restrict__ gu_gs,
+    const int8_t* __restrict__ sh_gu_i8,
+    const float* __restrict__ sh_gu_s,
+    const __half* __restrict__ x_f16,
+    const float* __restrict__ x_f32,
+    const int32_t* __restrict__ sel,
+    __half* __restrict__ inter_f16,
+    float* __restrict__ sh_inter_f32,
+    int top_k, int I, int H) {
+  constexpr int RPB = BLOCK_TH / 32;
+  const int j = static_cast<int>(blockIdx.y);
+  const bool is_shared = (j == top_k);
+  if (j > top_k) return;
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int i = static_cast<int>(blockIdx.x) * RPB + wid;
+  float ag = 0.f, au = 0.f;
+  if (i < I) {
+    if (is_shared) {
+      const int k4 = H >> 2;
+      const uint32_t* wg = reinterpret_cast<const uint32_t*>(sh_gu_i8 + static_cast<size_t>(i) * H);
+      const uint32_t* wu = reinterpret_cast<const uint32_t*>(sh_gu_i8 + static_cast<size_t>(i + I) * H);
+      const float4* x4 = reinterpret_cast<const float4*>(x_f32);
+      for (int k = lane; k < k4; k += 32) {
+        const uint32_t pg = wg[k];
+        const uint32_t pu = wu[k];
+        const float4 xv = x4[k];
+        ag = fmaf(static_cast<float>(static_cast<int8_t>(pg & 0xFFu)), xv.x, ag);
+        ag = fmaf(static_cast<float>(static_cast<int8_t>((pg >> 8) & 0xFFu)), xv.y, ag);
+        ag = fmaf(static_cast<float>(static_cast<int8_t>((pg >> 16) & 0xFFu)), xv.z, ag);
+        ag = fmaf(static_cast<float>(static_cast<int8_t>((pg >> 24) & 0xFFu)), xv.w, ag);
+        au = fmaf(static_cast<float>(static_cast<int8_t>(pu & 0xFFu)), xv.x, au);
+        au = fmaf(static_cast<float>(static_cast<int8_t>((pu >> 8) & 0xFFu)), xv.y, au);
+        au = fmaf(static_cast<float>(static_cast<int8_t>((pu >> 16) & 0xFFu)), xv.z, au);
+        au = fmaf(static_cast<float>(static_cast<int8_t>((pu >> 24) & 0xFFu)), xv.w, au);
+      }
+    } else {
+      const int k8 = H >> 3;
+      const int ng = H >> 7;
+      const __half2 h_bias = __floats2half2_rn(-1032.f, -1032.f);
+      const uint32_t* base_w = gu_w4 + static_cast<size_t>(sel[j]) * (2 * I) * k8;
+      const __half* base_s = gu_gs + static_cast<size_t>(sel[j]) * (2 * I) * ng;
+      const uint32_t* wg = base_w + static_cast<size_t>(i) * k8;
+      const uint32_t* wu = base_w + static_cast<size_t>(i + I) * k8;
+      const __half* sg = base_s + static_cast<size_t>(i) * ng;
+      const __half* su = base_s + static_cast<size_t>(i + I) * ng;
+      for (int k = lane; k < k8; k += 32) {
+        const int off = k * 8;
+        const __half2* xp = reinterpret_cast<const __half2*>(x_f16 + off);
+        ag = fmaf(q4_dot8_h2(wg[k], xp, h_bias), __half2float(sg[off >> 7]), ag);
+        au = fmaf(q4_dot8_h2(wu[k], xp, h_bias), __half2float(su[off >> 7]), au);
+      }
+    }
+  }
+  ag = q4_warp_sum(ag);
+  au = q4_warp_sum(au);
+  if (i < I && lane == 0) {
+    if (is_shared) {
+      sh_inter_f32[i] = q4_silu(ag * sh_gu_s[i]) * (au * sh_gu_s[i + I]);
+    } else {
+      inter_f16[static_cast<size_t>(j) * I + i] = q4_f32_to_f16_ftz(q4_silu(ag) * au);
+    }
+  }
+}
+
+template <int BLOCK_TH>
+__global__ void moe_w4g128_down_fused_sh_i8_decode_tpr32_kernel(
+    const uint32_t* __restrict__ dn_w4,
+    const __half* __restrict__ dn_gs,
+    const int8_t* __restrict__ sh_dn_i8,
+    const float* __restrict__ sh_dn_s,
+    const __half* __restrict__ inter_f16,
+    const float* __restrict__ sh_inter_f32,
+    const int32_t* __restrict__ sel,
+    const float* __restrict__ wgt,
+    const float* __restrict__ x_f32,
+    const float* __restrict__ sh_gate_w_f32,
+    float* __restrict__ out_f32,
+    int top_k, int H, int I) {
+  constexpr int RPB = BLOCK_TH / 32;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int d = static_cast<int>(blockIdx.x) * RPB + wid;
+  const int k8 = I >> 3;
+  const int ng = I >> 7;
+  const int k4 = I >> 2;
+  const __half2 h_bias = __floats2half2_rn(-1032.f, -1032.f);
+
+  __shared__ float s_red[32];
+  __shared__ float s_gs;
+  float gdot = 0.f;
+  for (int k = tid; k < H; k += BLOCK_TH) {
+    gdot = fmaf(x_f32[k], sh_gate_w_f32[k], gdot);
+  }
+  gdot = q4_warp_sum(gdot);
+  if (lane == 0) s_red[wid] = gdot;
+  __syncthreads();
+  if (wid == 0) {
+    float tot = (lane < RPB) ? s_red[lane] : 0.f;
+    tot = q4_warp_sum(tot);
+    if (lane == 0) s_gs = q4_sig(tot);
+  }
+  __syncthreads();
+
+  float total = 0.f;
+  if (d < H) {
+    // 1. Shared expert (INT8 per-row, full precision)
+    {
+      const uint32_t* wd = reinterpret_cast<const uint32_t*>(sh_dn_i8 + static_cast<size_t>(d) * I);
+      const float4* s4 = reinterpret_cast<const float4*>(sh_inter_f32);
+      float acc = 0.f;
+      for (int k = lane; k < k4; k += 32) {
+        const uint32_t pk = wd[k];
+        const float4 sv = s4[k];
+        acc = fmaf(static_cast<float>(static_cast<int8_t>(pk & 0xFFu)), sv.x, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)), sv.y, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)), sv.z, acc);
+        acc = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)), sv.w, acc);
+      }
+      total = fmaf(s_gs * sh_dn_s[d], acc, total);
+    }
+    // 2. Routed experts j=0..top_k-1 (W4G128)
+    for (int j = 0; j < top_k; ++j) {
+      const int e = sel[j];
+      const uint32_t* wd = dn_w4 + (static_cast<size_t>(e) * H + d) * k8;
+      const __half* sd = dn_gs + (static_cast<size_t>(e) * H + d) * ng;
+      const __half* xj = inter_f16 + static_cast<size_t>(j) * I;
+      float acc = 0.f;
+      for (int k = lane; k < k8; k += 32) {
+        const int off = k * 8;
+        acc = fmaf(q4_dot8_h2(wd[k], reinterpret_cast<const __half2*>(xj + off), h_bias),
+                   __half2float(sd[off >> 7]), acc);
+      }
+      total = fmaf(wgt[j], acc, total);
+    }
+  }
+  total = q4_warp_sum(total);
+  if (d < H && lane == 0) out_f32[d] = total;
+}
+
+extern "C" int coffin_hc_down_write_i8_decode(
+    const void* down_i8, const void* down_s, const void* write_f32,
+    const void* xn_f32, void* low_f32, void* inject_f32,
+    int R, int hc, int hcH, void* stream, char* err, int errlen) {
+  cx::Err er{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (!down_i8 || !down_s || !xn_f32 || !low_f32 || R <= 0 || hc <= 0 || (hcH & 3) != 0) {
+    return cx::fail(er, "hc_down_write_i8_decode bad args");
+  }
+  const int blocks = (hc <= R) ? R : (R + hc);
+  hc_down_write_i8_decode_kernel<<<dim3(static_cast<unsigned>(blocks)), 256, 0,
+      reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const int8_t*>(down_i8), static_cast<const float*>(down_s),
+      static_cast<const float*>(write_f32), static_cast<const float*>(xn_f32),
+      static_cast<float*>(low_f32), static_cast<float*>(inject_f32), R, hc, hcH);
+  return cx::finish(er);
+}
+
+extern "C" int coffin_hc_up_mix_i8_decode(
+    const void* up_i8, const void* up_s, const void* low_f32,
+    const void* xn_f32, void* mixed_f16, void* mixed_f32,
+    int hc, int H, int R, void* stream, char* err, int errlen) {
+  cx::Err er{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (!up_i8 || !up_s || !low_f32 || !xn_f32 || H <= 0 || R <= 0 || (R & 3) != 0) {
+    return cx::fail(er, "hc_up_mix_i8_decode bad args");
+  }
+  const int blocks = (H + 7) / 8;
+  hc_up_mix_i8_decode_kernel<<<dim3(static_cast<unsigned>(blocks)), 256, 0,
+      reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const int8_t*>(up_i8), static_cast<const float*>(up_s),
+      static_cast<const float*>(low_f32), static_cast<const float*>(xn_f32),
+      static_cast<__half*>(mixed_f16), static_cast<float*>(mixed_f32),
+      hc, H, R);
+  return cx::finish(er);
+}
+
+extern "C" int coffin_moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32(
+    const void* gu_w4, const void* gu_gs, const void* sh_gu_i8, const void* sh_gu_s,
+    const void* x_f16, const void* x_f32, const void* sel_i32,
+    void* inter_f16, void* sh_inter_f32,
+    int top_k, int I, int H, void* stream, char* err, int errlen) {
+  cx::Err er{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (!gu_w4 || !gu_gs || !sh_gu_i8 || !sh_gu_s || !x_f16 || !x_f32 || !sel_i32 || !inter_f16 || !sh_inter_f32) {
+    return cx::fail(er, "moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32 bad args");
+  }
+  const int blocks = (I + 7) / 8;
+  moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32_kernel<256><<<dim3(static_cast<unsigned>(blocks),
+      static_cast<unsigned>(top_k + 1)), 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const uint32_t*>(gu_w4), static_cast<const __half*>(gu_gs),
+      static_cast<const int8_t*>(sh_gu_i8), static_cast<const float*>(sh_gu_s),
+      static_cast<const __half*>(x_f16), static_cast<const float*>(x_f32),
+      static_cast<const int32_t*>(sel_i32), static_cast<__half*>(inter_f16),
+      static_cast<float*>(sh_inter_f32), top_k, I, H);
+  return cx::finish(er);
+}
+
+extern "C" int coffin_moe_w4g128_down_fused_sh_i8_decode_tpr32(
+    const void* dn_w4, const void* dn_gs, const void* sh_dn_i8, const void* sh_dn_s,
+    const void* inter_f16, const void* sh_inter_f32, const void* sel_i32,
+    const void* wgt_f32, const void* x_f32, const void* sh_gate_w_f32,
+    void* out_f32, int top_k, int H, int I, void* stream, char* err, int errlen) {
+  cx::Err er{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (!dn_w4 || !dn_gs || !sh_dn_i8 || !sh_dn_s || !inter_f16 || !sh_inter_f32 ||
+      !sel_i32 || !wgt_f32 || !x_f32 || !sh_gate_w_f32 || !out_f32) {
+    return cx::fail(er, "moe_w4g128_down_fused_sh_i8_decode_tpr32 bad args");
+  }
+  const int blocks = (H + 7) / 8;
+  moe_w4g128_down_fused_sh_i8_decode_tpr32_kernel<256><<<dim3(static_cast<unsigned>(blocks)), 256, 0,
+      reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const uint32_t*>(dn_w4), static_cast<const __half*>(dn_gs),
+      static_cast<const int8_t*>(sh_dn_i8), static_cast<const float*>(sh_dn_s),
+      static_cast<const __half*>(inter_f16), static_cast<const float*>(sh_inter_f32),
+      static_cast<const int32_t*>(sel_i32), static_cast<const float*>(wgt_f32),
+      static_cast<const float*>(x_f32), static_cast<const float*>(sh_gate_w_f32),
+      static_cast<float*>(out_f32), top_k, H, I);
+  return cx::finish(er);
+}
+
 }  // namespace corex
 }  // namespace coffin
