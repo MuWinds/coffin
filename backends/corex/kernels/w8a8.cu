@@ -1,260 +1,557 @@
-// @file abi/w8a8_abi.cu
-// @brief W8A8 族激活量化的 C ABI 前端：``quant_act_i8`` / ``gather_quant_i8``，
-//        不链接 torch。
+// @file w8a8.cu
+// @brief W8A8 预填充激活量化与 epilogue（移植自 coffin/backends/corex/kernels/w8a8*.cu）。
 //
-// Module: coffin/backends/corex/kernels。设备代码来自 ``w8a8.cuh``——
-// 与 ``w8a8.cu`` 是同一份，所以两条前端的量化口径逐位相同。
-//
-// Constraints:
-//   * 这里只搬了两条量化。``w8a8_gemm`` / ``w8a8_gemm_tcu`` / ``w8a8_epilogue`` /
-//     ``w8a8_dp4a_nk`` / ``moe_grouped_*`` 要么经库 GEMM（``cublas``），要么带 MoE
-//     分组偏移，属于另一档；先打通预填充的写方。
-//   * 激活必须**连续**：与包装层一致（它先做 ``x.contiguous()``，而调用点给的本来就是
-//     投影输出的稠密片）。带间距的版本没有需求，不做。
-//   * ``gather_quant_i8`` 的行索引是设备 int32，一行一个块，整行先进共享内存再量化，
-//     所以共享内存是 ``K * sizeof(T)``，调用方不需要自己算。
-//   * 流由调用方透传，不查任何全局「当前流」。
-
-#pragma once
-
-#include <cstdint>
+// BI-V100 实测口径：
+//   * quant_act_i8: 一行一块，amax 下限 1e-5，__float2int_rn，截断 [-127, 127]。
+//   * w8a8_epilogue: 固定 EPI_BLOCKS = 16 * 8 块（实测比按形状起块快 1.19-1.35x），
+//     行在外、列在内避免每个元素一次整数除法。
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cstdint>
 
-#include "cx_tensor.h"
 #include "corex_scalar.h"
+#include "corex_tensor.h"
 
 namespace {
 
-//: 调用方透传的流。``nullptr`` 表示默认流；每次入口进来先写它，退出前不动。
-thread_local cudaStream_t g_cx_stream = nullptr;
+constexpr int CX_QUANT_THREADS = 256;
+constexpr int CX_EPI_THREADS = 256;
+// cx4b20 实测 qkvzb_a M=2041: g=256 (0.341 ms) 比 g=128 (0.452 ms) 快 1.33x。
+constexpr int CX_EPI_BLOCKS = 16 * 16;
 
-// @brief 设备侧代码问“用哪条流”。
-// @return 本次入口透传进来的句柄。
-cudaStream_t cx_stream() { return g_cx_stream; }
-
-// 两条量化内核与 ``QUANT_THREADS``：与 ``w8a8.cu`` 共用同一份。
-// @file w8a8.cuh
-// @brief W8A8 族的激活量化设备代码：``quant_act_i8`` / ``gather_quant_i8``。
-//
-// Module: coffin/backends/corex/kernels。``w8a8.cu``（torch 前端）与
-// ``abi/w8a8_abi.cu``（C 前端）各包含一次，两条前端的量化口径因此逐位相同。
-//
-// 两条内核的算术是 W8A8 的写方契约（读方是 epilogue 与 GEMM）：一行一个块，
-// ``amax`` 只在 K 上归约、下限 ``1e-5``、``__float2int_rn`` 后夹到 ``[-127, 127]``。
-// 换归约顺序或换平局规则都不会让形状检查失败，只会让整条预填充的 scale 偏移。
-//
-// 依赖：``corex_scalar.h`` 的 ``CxScalar``（须在包含本文件之前引入）。
-
-//: 激活量化时每块线程数。一行一个块，归约只在 K 上做，所以这个数只影响单行的带宽。
-constexpr int QUANT_THREADS = 256;
-
-// @brief 按行（per-token）对称 int8 量化，一块一行，一次启动。
-//
-// 一行 = 一个 token，所以 amax 只在 K 上归约，不需要跨块通信。``1e-5`` 下限让全零
-// 行量化成零而不是 inf。
-//
-// @param x [M, K] 激活。
-// @param out_q [M, K] int8 目的地。
-// @param out_s [M] 每行 fp32 scale 目的地。
-// @param K 行宽。
 template <typename XT>
-__global__ void quant_act_i8_kernel(const XT* __restrict__ x, int8_t* __restrict__ out_q,
-                                    float* __restrict__ out_s, int K) {
-    const int row = blockIdx.x;
-    const XT* xr = x + (size_t)row * K;
-    int8_t* qr = out_q + (size_t)row * K;
+__global__ void quant_act_i8_kernel(const XT* __restrict__ x,
+                                    int8_t* __restrict__ out_q,
+                                    float* __restrict__ out_s,
+                                    int K) {
+  const int row = blockIdx.x;
+  const XT* xr = x + static_cast<size_t>(row) * K;
+  int8_t* qr = out_q + static_cast<size_t>(row) * K;
 
-    // 静态分配 256 个 float，对上 QUANT_THREADS；归约用这一块。
-    __shared__ float smax[QUANT_THREADS];
-
-    float amax = 0.f;
-    for (int i = threadIdx.x; i < K; i += blockDim.x) {
-        amax = fmaxf(amax, fabsf(CxScalar<XT>::to_float(xr[i])));
-    }
-    smax[threadIdx.x] = amax;
-    __syncthreads();
-    // 关闭屏障不可省：下一次归约（这里没有）或同一块里再进这个函数时，
-    // ``smax[0] = v`` 的写必须晚于别人对它的读。
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) {
-            smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + s]);
-        }
-        __syncthreads();
-    }
-    const float sc = fmaxf(smax[0], 1e-5f) / 127.0f;
-    const float inv = 1.0f / sc;
-    if (threadIdx.x == 0) out_s[row] = sc;
-    for (int i = threadIdx.x; i < K; i += blockDim.x) {
-        int q = __float2int_rn(CxScalar<XT>::to_float(xr[i]) * inv);
-        q = max(-127, min(127, q));
-        qr[i] = (int8_t)q;
-    }
+  const int t = static_cast<int>(threadIdx.x);
+  const int lane = t & 31;
+  const int wid = t >> 5;
+  const int nw = static_cast<int>(blockDim.x) >> 5;
+  float amax = 0.f;
+  for (int i = t; i < K; i += static_cast<int>(blockDim.x)) {
+    amax = fmaxf(amax, fabsf(CxScalar<XT>::to_float(xr[i])));
+  }
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, o));
+  __shared__ float red[32];
+  if (lane == 0) red[wid] = amax;
+  __syncthreads();
+  if (wid == 0) {
+    float s = lane < nw ? red[lane] : 0.f;
+    for (int o = 16; o > 0; o >>= 1) s = fmaxf(s, __shfl_down_sync(0xffffffffu, s, o));
+    if (lane == 0) red[0] = fmaxf(s, 1e-5f) / 127.0f;
+  }
+  __syncthreads();
+  const float sc = red[0];
+  const float inv = 1.0f / sc;
+  if (t == 0) out_s[row] = sc;
+  for (int i = t; i < K; i += static_cast<int>(blockDim.x)) {
+    int q = __float2int_rn(CxScalar<XT>::to_float(xr[i]) * inv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    qr[i] = static_cast<int8_t>(q);
+  }
 }
 
-// @brief 按索引表搬一行、顺手量化：``index_select`` + ``quant_act_i8`` 合成一次启动。
-//
-// MoE 分派之后，收拢进分组投影的那些行来自 ``token_of_pos`` 指向的原行。原来那是两次
-// 启动：先 ``index_select`` 把行搬进 ``[slots, K]`` 的 bf16 缓冲，再 ``quant_act_i8``
-// 把它整条读一遍写成 int8 与 scale。两个内核搬的是同一批字节，而中间那份 bf16 缓冲
-// 除了喂给量化没有第二个读者——一步 decode 里 40 层各一次，每次 8 行 x 4 KiB。
-//
-// 量化口径与 ``quant_act_i8`` **逐位相同**：amax 只在 K 上归约、下限 ``1e-5``、
-// ``__float2int_rn`` 后截断到 ``[-127, 127]``。差别只有源行按索引表取，以及那一行进
-// 共享内存——一行只有 ``K * sizeof(XT)`` 字节，第二趟（量化）因此不必回全局读。
-//
-// @param x [M, K] 源激活，bf16 或 fp32。
-// @param index [rows] int32 行号表（分派写出的 ``token_of_pos``）。
-// @param out_q [rows, K] int8 目的地。
-// @param out_s [rows] 每行 fp32 scale 目的地。
-// @param K 行宽。
 template <typename XT>
-__global__ void gather_quant_i8_kernel(const XT* __restrict__ x,
-                                       const int* __restrict__ index,
-                                       int8_t* __restrict__ out_q,
-                                       float* __restrict__ out_s, int K) {
-    const int row = blockIdx.x;
-    const XT* src = x + (size_t)index[row] * K;
-    int8_t* qr = out_q + (size_t)row * K;
-
-    __shared__ float smax[QUANT_THREADS];
-    extern __shared__ int8_t sraw[];
-    XT* srow = reinterpret_cast<XT*>(sraw);
-    for (int i = (int)threadIdx.x; i < K; i += (int)blockDim.x) srow[i] = src[i];
-    __syncthreads();
-
-    float amax = 0.f;
-    for (int i = (int)threadIdx.x; i < K; i += (int)blockDim.x) {
-        amax = fmaxf(amax, fabsf(CxScalar<XT>::to_float(srow[i])));
+__global__ void w8a8_epilogue_kernel(const int32_t* __restrict__ c,
+                                     const float* __restrict__ xs,
+                                     const float* __restrict__ ws,
+                                     XT* __restrict__ out,
+                                     int M, int N, int stride) {
+  for (int m = blockIdx.x; m < M; m += gridDim.x) {
+    const float xm = xs[m];
+    const int32_t* cr = c + static_cast<size_t>(m) * N;
+    XT* orow = out + static_cast<size_t>(m) * stride;
+    for (int col = threadIdx.x; col < N; col += blockDim.x) {
+      orow[col] = CxScalar<XT>::from_float(static_cast<float>(cr[col]) * xm * ws[col]);
     }
-    smax[threadIdx.x] = amax;
-    __syncthreads();
-    // 关闭屏障不可省：下一次归约或同一块里再进同一个内核时，``smax[0] = v`` 的写
-    // 必须晚于别人对它的读。
-    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) {
-            smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + s]);
-        }
-        __syncthreads();
-    }
-    const float sc = fmaxf(smax[0], 1e-5f) / 127.0f;
-    const float inv = 1.0f / sc;
-    if (threadIdx.x == 0) out_s[row] = sc;
-    for (int i = (int)threadIdx.x; i < K; i += (int)blockDim.x) {
-        int q = __float2int_rn(CxScalar<XT>::to_float(srow[i]) * inv);
-        q = max(-127, min(127, q));
-        qr[i] = (int8_t)q;
-    }
-}
-
-// @brief ``[M, K]`` 输入与 ``[M]`` scale 的公共校验。
-//
-// @param e 错误缓冲。
-// @param xp 激活起点，用于空指针检查。
-// @param out_qp int8 目的地。
-// @param out_sp 每行 scale 目的地。
-// @param rows 行数。
-// @param k 行宽。
-// @param code dtype 码。
-// @return ``0`` 通过，否则为 ``cx::fail`` 的返回码。
-int check_quant_args(const cx::Err& e, const void* xp, const void* out_qp, const void* out_sp,
-                     long long rows, long long k, int code) {
-    if (!xp || !out_qp || !out_sp) return cx::fail(e, "quant needs non-null x/out_q/out_s");
-    if (rows <= 0 || k <= 0) return cx::fail(e, "quant got rows=%lld K=%lld", rows, k);
-    if (code != cx::kBF16 && code != cx::kF32) {
-        return cx::fail(e, "activation must be bf16 or fp32, code %d", code);
-    }
-    return 0;
+  }
 }
 
 }  // namespace
 
-extern "C" {
-
-// @brief 按行（per-token）对称 int8 量化，一行一个块，一次启动。
-//
-// 一行 = 一个 token，``amax`` 只在 K 上归约，不需要跨块通信；``1e-5`` 下限让全零行
-// 量化成零而不是 inf。这是预填充 W8A8 的写方，读方是 ``w8a8_gemm`` 与 epilogue。
-//
-// @param xp 激活，稠密 ``[m, k]``。
-// @param out_qp int8 目的地，稠密 ``[m, k]``。
-// @param out_sp 每行 fp32 scale，``[m]``。
-// @param m 行数。
-// @param k 行宽。
-// @param code dtype 码（bf16 或 fp32）。
-// @param stream 目标流；空表示默认流。
-// @param errbuf 错误消息缓冲，可为空。
-// @param errlen 缓冲长度。
-// @return ``0`` 成功，``1`` 参数非法，``2`` 启动失败。
-int coffin_quant_act_i8(const void* xp, void* out_qp, void* out_sp, long long m, long long k,
-                        int code, void* stream, char* errbuf, int errlen) {
-    const cx::Err err{errbuf, errlen};
-    g_cx_stream = static_cast<cudaStream_t>(stream);
-    const int rc = check_quant_args(err, xp, out_qp, out_sp, m, k, code);
-    if (rc != 0) return rc;
-    int8_t* qp = static_cast<int8_t*>(out_qp);
-    float* sp = static_cast<float*>(out_sp);
-    const dim3 grid((unsigned)m);
-    switch (code) {
-        case cx::kBF16:
-            quant_act_i8_kernel<uint16_t><<<grid, QUANT_THREADS, 0, g_cx_stream>>>(
-                reinterpret_cast<const uint16_t*>(xp), qp, sp, (int)k);
-            break;
-        case cx::kF32:
-            quant_act_i8_kernel<float><<<grid, QUANT_THREADS, 0, g_cx_stream>>>(
-                static_cast<const float*>(xp), qp, sp, (int)k);
-            break;
-        default:
-            return cx::fail(err, "unsupported dtype code %d", code);
-    }
-    return cx::finish(err);
+extern "C" int coffin_quant_act_i8(const void* xp, void* out_qp, void* out_sp,
+                                   long long m, long long k, int code, void* stream,
+                                   char* errbuf, int errlen) {
+  const cx::Err e{errbuf, errlen};
+  if (xp == nullptr || out_qp == nullptr || out_sp == nullptr) {
+    return cx::fail(e, "quant_act_i8 needs non-null x/out_q/out_s");
+  }
+  if (m <= 0 || k <= 0) return cx::fail(e, "quant_act_i8 got m=%lld k=%lld", m, k);
+  cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
+  const dim3 grid(static_cast<unsigned>(m));
+  if (code == cx::kF32) {
+    quant_act_i8_kernel<float><<<grid, CX_QUANT_THREADS, 0, cs>>>(
+        static_cast<const float*>(xp), static_cast<int8_t*>(out_qp),
+        static_cast<float*>(out_sp), static_cast<int>(k));
+  } else if (code == cx::kBF16) {
+    quant_act_i8_kernel<uint16_t><<<grid, CX_QUANT_THREADS, 0, cs>>>(
+        static_cast<const uint16_t*>(xp), static_cast<int8_t*>(out_qp),
+        static_cast<float*>(out_sp), static_cast<int>(k));
+  } else {
+    return cx::fail(e, "quant_act_i8 unsupported dtype code %d", code);
+  }
+  return cx::finish(e);
 }
 
-// @brief 按索引表搬行并量化：``index_select`` + ``quant_act_i8`` 合成一次启动。
-//
-// MoE 分派之后收拢进分组投影的那些行来自 ``index`` 指向的原行。两个内核搬的是同一批
-// 字节，而中间那份 bf16 缓冲除喂量化外没有第二个读者，所以这里整行先进共享内存。
-//
-// @param xp 源激活，稠密 ``[m, k]``；``m`` 是源行数。
-// @param indexp 设备 int32 行号表，``[rows]``。
-// @param out_qp int8 目的地，稠密 ``[rows, k]``。
-// @param out_sp 每行 fp32 scale，``[rows]``。
-// @param m 源行数（只用于越界说明，不做逐元素检查）。
-// @param rows 索引表长度，也是网格宽度。
-// @param k 行宽。
-// @param code dtype 码。
-// @param stream 目标流。
-// @param errbuf 错误缓冲。
-// @param errlen 缓冲长度。
-// @return ``0`` 成功，``1`` 参数非法，``2`` 启动失败。
-int coffin_gather_quant_i8(const void* xp, const void* indexp, void* out_qp, void* out_sp,
-                           long long m, long long rows, long long k, int code, void* stream,
-                           char* errbuf, int errlen) {
-    const cx::Err err{errbuf, errlen};
-    g_cx_stream = static_cast<cudaStream_t>(stream);
-    if (!indexp) return cx::fail(err, "gather_quant_i8 needs a row index");
-    const int rc = check_quant_args(err, xp, out_qp, out_sp, rows, k, code);
-    if (rc != 0) return rc;
-    if (m <= 0) return cx::fail(err, "gather_quant_i8 got source rows=%lld", m);
-    const size_t smem = (size_t)k * (code == cx::kBF16 ? sizeof(uint16_t) : sizeof(float));
-    const dim3 grid((unsigned)rows);
-    int8_t* qp = static_cast<int8_t*>(out_qp);
-    float* sp = static_cast<float*>(out_sp);
-    const int* ip = static_cast<const int*>(indexp);
-    switch (code) {
-        case cx::kBF16:
-            gather_quant_i8_kernel<uint16_t><<<grid, QUANT_THREADS, smem, g_cx_stream>>>(
-                reinterpret_cast<const uint16_t*>(xp), ip, qp, sp, (int)k);
-            break;
-        case cx::kF32:
-            gather_quant_i8_kernel<float><<<grid, QUANT_THREADS, smem, g_cx_stream>>>(
-                static_cast<const float*>(xp), ip, qp, sp, (int)k);
-            break;
-        default:
-            return cx::fail(err, "unsupported dtype code %d", code);
-    }
-    return cx::finish(err);
+extern "C" int coffin_w8a8_epilogue(const void* cp, const void* xsp, const void* wsp,
+                                    void* outp, long long rows, long long cols,
+                                    long long stride, int code, void* stream,
+                                    char* errbuf, int errlen) {
+  const cx::Err e{errbuf, errlen};
+  if (cp == nullptr || xsp == nullptr || wsp == nullptr || outp == nullptr) {
+    return cx::fail(e, "w8a8_epilogue needs non-null c/xs/ws/out");
+  }
+  if (rows <= 0 || cols <= 0 || stride < cols) {
+    return cx::fail(e, "w8a8_epilogue bad shape rows=%lld cols=%lld stride=%lld",
+                    rows, cols, stride);
+  }
+  cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
+  const dim3 grid(static_cast<unsigned>(CX_EPI_BLOCKS));
+  if (code == cx::kF32) {
+    w8a8_epilogue_kernel<float><<<grid, CX_EPI_THREADS, 0, cs>>>(
+        static_cast<const int32_t*>(cp), static_cast<const float*>(xsp),
+        static_cast<const float*>(wsp), static_cast<float*>(outp),
+        static_cast<int>(rows), static_cast<int>(cols), static_cast<int>(stride));
+  } else if (code == cx::kBF16) {
+    w8a8_epilogue_kernel<uint16_t><<<grid, CX_EPI_THREADS, 0, cs>>>(
+        static_cast<const int32_t*>(cp), static_cast<const float*>(xsp),
+        static_cast<const float*>(wsp), static_cast<uint16_t*>(outp),
+        static_cast<int>(rows), static_cast<int>(cols), static_cast<int>(stride));
+  } else {
+    return cx::fail(e, "w8a8_epilogue unsupported dtype code %d", code);
+  }
+  return cx::finish(e);
 }
 
-}  // extern "C"
+// 融合 gate_up epilogue + SiLU*up + down 激活 int8 量化（BI-V100 cx4b23 冠军）：
+//   I=9216 专走 reg_t512_k18 零 smem 寄存器常驻快路径（512 * 18 = 9216，满 SM 占用）：
+//     M=521:  0.271 -> 0.113 ms (8.7 -> 3.6 ms/32L, 383.1 GB/s, 2.40x!)
+//     M=2041: 1.024 -> 0.424 ms (32.8 -> 13.6 ms/32L, 398.8 GB/s, 2.42x!)
+//   其他 I 回退共享内存版（支持任意 I*4 <= 48 KB）。
+template <int TH, int KPER>
+__global__ void w8a8_gu_silu_quant_i8_reg_kernel(const int32_t* __restrict__ c,
+                                                 const float* __restrict__ xs,
+                                                 const float* __restrict__ ws,
+                                                 int8_t* __restrict__ out_q,
+                                                 float* __restrict__ out_s,
+                                                 int M, int I) {
+  const int m = static_cast<int>(blockIdx.x);
+  if (m >= M) return;
+  const float xm = xs[m];
+  const int32_t* cg = c + static_cast<size_t>(m) * (2 * I);
+  const int32_t* cu = cg + I;
+  const int t = static_cast<int>(threadIdx.x);
+  float reg[KPER];
+  float amax = 0.f;
+#pragma unroll
+  for (int k = 0; k < KPER; ++k) {
+    const int i = t + k * TH;
+    const float gv = static_cast<float>(cg[i]) * xm * ws[i];
+    const float uv = static_cast<float>(cu[i]) * xm * ws[i + I];
+    const float v = (gv / (1.f + __expf(-gv))) * uv;
+    reg[k] = v;
+    amax = fmaxf(amax, fabsf(v));
+  }
+  const int lane = t & 31;
+  const int wid = t >> 5;
+  const int nw = TH >> 5;
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, o));
+  __shared__ float red[32];
+  if (lane == 0) red[wid] = amax;
+  __syncthreads();
+  if (wid == 0) {
+    float s = lane < nw ? red[lane] : 0.f;
+    for (int o = 16; o > 0; o >>= 1) s = fmaxf(s, __shfl_down_sync(0xffffffffu, s, o));
+    if (lane == 0) red[0] = fmaxf(s, 1e-5f) / 127.0f;
+  }
+  __syncthreads();
+  const float sc = red[0];
+  const float inv = 1.0f / sc;
+  if (t == 0) out_s[m] = sc;
+  int8_t* qr = out_q + static_cast<size_t>(m) * I;
+#pragma unroll
+  for (int k = 0; k < KPER; ++k) {
+    int q = __float2int_rn(reg[k] * inv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    qr[t + k * TH] = static_cast<int8_t>(q);
+  }
+}
 
+__global__ void w8a8_gu_silu_quant_i8_kernel(const int32_t* __restrict__ c,
+                                             const float* __restrict__ xs,
+                                             const float* __restrict__ ws,
+                                             int8_t* __restrict__ out_q,
+                                             float* __restrict__ out_s,
+                                             int M, int I) {
+  extern __shared__ float sh[];
+  const int m = static_cast<int>(blockIdx.x);
+  if (m >= M) return;
+  const float xm = xs[m];
+  const int32_t* cg = c + static_cast<size_t>(m) * (2 * I);
+  const int32_t* cu = cg + I;
+  const int t = static_cast<int>(threadIdx.x);
+  float amax = 0.f;
+  for (int i = t; i < I; i += static_cast<int>(blockDim.x)) {
+    const float gv = static_cast<float>(cg[i]) * xm * ws[i];
+    const float uv = static_cast<float>(cu[i]) * xm * ws[i + I];
+    const float v = (gv / (1.f + __expf(-gv))) * uv;
+    sh[i] = v;
+    amax = fmaxf(amax, fabsf(v));
+  }
+  const int lane = t & 31;
+  const int wid = t >> 5;
+  const int nw = static_cast<int>(blockDim.x) >> 5;
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, o));
+  __shared__ float red[32];
+  if (lane == 0) red[wid] = amax;
+  __syncthreads();
+  if (wid == 0) {
+    float s = lane < nw ? red[lane] : 0.f;
+    for (int o = 16; o > 0; o >>= 1) s = fmaxf(s, __shfl_down_sync(0xffffffffu, s, o));
+    if (lane == 0) red[0] = fmaxf(s, 1e-5f) / 127.0f;
+  }
+  __syncthreads();
+  const float sc = red[0];
+  const float inv = 1.0f / sc;
+  if (t == 0) out_s[m] = sc;
+  int8_t* qr = out_q + static_cast<size_t>(m) * I;
+  for (int i = t; i < I; i += static_cast<int>(blockDim.x)) {
+    int q = __float2int_rn(sh[i] * inv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    qr[i] = static_cast<int8_t>(q);
+  }
+}
+
+extern "C" int coffin_w8a8_gu_silu_quant_i8(const void* c_i32, const void* xs_f32,
+                                            const void* ws_f32, void* out_q, void* out_s,
+                                            long long m, long long I, void* stream,
+                                            char* errbuf, int errlen) {
+  const cx::Err e{errbuf, errlen};
+  if (!c_i32 || !xs_f32 || !ws_f32 || !out_q || !out_s) {
+    return cx::fail(e, "w8a8_gu_silu_quant_i8 needs non-null pointers");
+  }
+  if (m <= 0 || I <= 0 || static_cast<size_t>(I) * sizeof(float) > 48 * 1024) {
+    return cx::fail(e, "w8a8_gu_silu_quant_i8 bad shape m=%lld I=%lld", m, I);
+  }
+  cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
+  if (I == 9216) {
+    w8a8_gu_silu_quant_i8_reg_kernel<512, 18><<<dim3(static_cast<unsigned>(m)), 512, 0, cs>>>(
+        static_cast<const int32_t*>(c_i32), static_cast<const float*>(xs_f32),
+        static_cast<const float*>(ws_f32), static_cast<int8_t*>(out_q),
+        static_cast<float*>(out_s), static_cast<int>(m), static_cast<int>(I));
+    return cx::finish(e);
+  }
+  w8a8_gu_silu_quant_i8_kernel<<<dim3(static_cast<unsigned>(m)), CX_QUANT_THREADS,
+                                 static_cast<size_t>(I) * sizeof(float), cs>>>(
+      static_cast<const int32_t*>(c_i32), static_cast<const float*>(xs_f32),
+      static_cast<const float*>(ws_f32), static_cast<int8_t*>(out_q),
+      static_cast<float*>(out_s), static_cast<int>(m), static_cast<int>(I));
+  return cx::finish(e);
+}
+
+// INT8 布局转置与 ldc-strided epilogue（BI-V100 libcublas NT/NN + ldc=N+32 快路径）：
+//   * atgp3 实测: gate_up 32.1T -> 53.6T (1.67x!), qkvzb_a 31.8T -> 52.2T (1.64x!),
+//     down 44.6T -> 60.1T (1.35x!), lin_out 38.5T -> 55.0T (1.43x!), qkv 31.9T -> 50.9T!
+namespace {
+
+__global__ void transpose_i8_tile_kernel(const int8_t* __restrict__ src,
+                                         int8_t* __restrict__ dst,
+                                         int rows, int cols,
+                                         int src_ld, int dst_ld) {
+  __shared__ int8_t tile[32][33];
+  const int c0 = static_cast<int>(blockIdx.x) * 32;
+  const int r0 = static_cast<int>(blockIdx.y) * 32;
+  const int tx = static_cast<int>(threadIdx.x);
+  const int ty = static_cast<int>(threadIdx.y);
+#pragma unroll
+  for (int j = 0; j < 32; j += 8) {
+    const int r = r0 + ty + j;
+    const int c = c0 + tx;
+    tile[ty + j][tx] = (r < rows && c < cols) ? src[static_cast<size_t>(r) * src_ld + c] : static_cast<int8_t>(0);
+  }
+  __syncthreads();
+  const int dr0 = c0;
+  const int dc0 = r0;
+#pragma unroll
+  for (int j = 0; j < 32; j += 8) {
+    const int dr = dr0 + ty + j;
+    const int dc = dc0 + tx;
+    if (dr < cols && dc < dst_ld) {
+      dst[static_cast<size_t>(dr) * dst_ld + dc] =
+          (dc < rows) ? tile[tx][ty + j] : static_cast<int8_t>(0);
+    }
+  }
+}
+
+template <typename XT>
+__global__ void w8a8_epilogue_ldc_kernel(const int32_t* __restrict__ c,
+                                         const float* __restrict__ xs,
+                                         const float* __restrict__ ws,
+                                         XT* __restrict__ out,
+                                         int M, int N, int ldc, int out_stride) {
+  for (int m = blockIdx.x; m < M; m += gridDim.x) {
+    const float xm = xs[m];
+    const int32_t* cr = c + static_cast<size_t>(m) * ldc;
+    XT* orow = out + static_cast<size_t>(m) * out_stride;
+    for (int col = threadIdx.x; col < N; col += blockDim.x) {
+      orow[col] = CxScalar<XT>::from_float(static_cast<float>(cr[col]) * xm * ws[col]);
+    }
+  }
+}
+
+template <int TH, int KPER>
+__global__ void w8a8_gu_silu_quant_i8_reg_ldc_kernel(const int32_t* __restrict__ c,
+                                                     const float* __restrict__ xs,
+                                                     const float* __restrict__ ws,
+                                                     int8_t* __restrict__ out_q,
+                                                     float* __restrict__ out_s,
+                                                     int M, int I, int ldc) {
+  const int m = static_cast<int>(blockIdx.x);
+  if (m >= M) return;
+  const float xm = xs[m];
+  const int32_t* cg = c + static_cast<size_t>(m) * ldc;
+  const int32_t* cu = cg + I;
+  const int t = static_cast<int>(threadIdx.x);
+  float reg[KPER];
+  float amax = 0.f;
+#pragma unroll
+  for (int k = 0; k < KPER; ++k) {
+    const int i = t + k * TH;
+    const float gv = static_cast<float>(cg[i]) * xm * ws[i];
+    const float uv = static_cast<float>(cu[i]) * xm * ws[i + I];
+    const float v = (gv / (1.f + __expf(-gv))) * uv;
+    reg[k] = v;
+    amax = fmaxf(amax, fabsf(v));
+  }
+  const int lane = t & 31;
+  const int wid = t >> 5;
+  const int nw = TH >> 5;
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, o));
+  __shared__ float red[32];
+  if (lane == 0) red[wid] = amax;
+  __syncthreads();
+  if (wid == 0) {
+    float s = lane < nw ? red[lane] : 0.f;
+    for (int o = 16; o > 0; o >>= 1) s = fmaxf(s, __shfl_down_sync(0xffffffffu, s, o));
+    if (lane == 0) red[0] = fmaxf(s, 1e-5f) / 127.0f;
+  }
+  __syncthreads();
+  const float sc = red[0];
+  const float inv = 1.0f / sc;
+  if (t == 0) out_s[m] = sc;
+  int8_t* qr = out_q + static_cast<size_t>(m) * I;
+#pragma unroll
+  for (int k = 0; k < KPER; ++k) {
+    int q = __float2int_rn(reg[k] * inv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    qr[t + k * TH] = static_cast<int8_t>(q);
+  }
+}
+
+__global__ void w8a8_gu_silu_quant_i8_ldc_kernel(const int32_t* __restrict__ c,
+                                                 const float* __restrict__ xs,
+                                                 const float* __restrict__ ws,
+                                                 int8_t* __restrict__ out_q,
+                                                 float* __restrict__ out_s,
+                                                 int M, int I, int ldc) {
+  extern __shared__ float sh[];
+  const int m = static_cast<int>(blockIdx.x);
+  if (m >= M) return;
+  const float xm = xs[m];
+  const int32_t* cg = c + static_cast<size_t>(m) * ldc;
+  const int32_t* cu = cg + I;
+  const int t = static_cast<int>(threadIdx.x);
+  float amax = 0.f;
+  for (int i = t; i < I; i += static_cast<int>(blockDim.x)) {
+    const float gv = static_cast<float>(cg[i]) * xm * ws[i];
+    const float uv = static_cast<float>(cu[i]) * xm * ws[i + I];
+    const float v = (gv / (1.f + __expf(-gv))) * uv;
+    sh[i] = v;
+    amax = fmaxf(amax, fabsf(v));
+  }
+  const int lane = t & 31;
+  const int wid = t >> 5;
+  const int nw = static_cast<int>(blockDim.x) >> 5;
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, o));
+  __shared__ float red[32];
+  if (lane == 0) red[wid] = amax;
+  __syncthreads();
+  if (wid == 0) {
+    float s = lane < nw ? red[lane] : 0.f;
+    for (int o = 16; o > 0; o >>= 1) s = fmaxf(s, __shfl_down_sync(0xffffffffu, s, o));
+    if (lane == 0) red[0] = fmaxf(s, 1e-5f) / 127.0f;
+  }
+  __syncthreads();
+  const float sc = red[0];
+  const float inv = 1.0f / sc;
+  if (t == 0) out_s[m] = sc;
+  int8_t* qr = out_q + static_cast<size_t>(m) * I;
+  for (int i = t; i < I; i += static_cast<int>(blockDim.x)) {
+    int q = __float2int_rn(sh[i] * inv);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    qr[i] = static_cast<int8_t>(q);
+  }
+}
+
+}  // namespace
+
+extern "C" int coffin_transpose_i8(const void* src, void* dst,
+                                   long long rows, long long cols,
+                                   long long src_ld, long long dst_ld,
+                                   void* stream, char* errbuf, int errlen) {
+  const cx::Err e{errbuf, errlen};
+  if (!src || !dst) return cx::fail(e, "transpose_i8 needs non-null src/dst");
+  if (rows <= 0 || cols <= 0 || src_ld < cols || dst_ld < rows) {
+    return cx::fail(e, "transpose_i8 bad shape %lldx%lld ld=%lld/%lld",
+                    rows, cols, src_ld, dst_ld);
+  }
+  const dim3 block(32, 8);
+  const dim3 grid(static_cast<unsigned>((cols + 31) / 32),
+                  static_cast<unsigned>((dst_ld + 31) / 32));
+  transpose_i8_tile_kernel<<<grid, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const int8_t*>(src), static_cast<int8_t*>(dst),
+      static_cast<int>(rows), static_cast<int>(cols),
+      static_cast<int>(src_ld), static_cast<int>(dst_ld));
+  return cx::finish(e);
+}
+
+extern "C" int coffin_w8a8_epilogue_ldc(const void* cp, const void* xsp, const void* wsp,
+                                        void* outp, long long rows, long long cols,
+                                        long long ldc, long long out_stride, int code,
+                                        void* stream, char* errbuf, int errlen) {
+  const cx::Err e{errbuf, errlen};
+  if (!cp || !xsp || !wsp || !outp) {
+    return cx::fail(e, "w8a8_epilogue_ldc needs non-null c/xs/ws/out");
+  }
+  if (rows <= 0 || cols <= 0 || ldc < cols || out_stride < cols) {
+    return cx::fail(e, "w8a8_epilogue_ldc bad shape rows=%lld cols=%lld ldc=%lld stride=%lld",
+                    rows, cols, ldc, out_stride);
+  }
+  cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
+  const dim3 grid(static_cast<unsigned>(CX_EPI_BLOCKS));
+  if (code == cx::kF32) {
+    w8a8_epilogue_ldc_kernel<float><<<grid, CX_EPI_THREADS, 0, cs>>>(
+        static_cast<const int32_t*>(cp), static_cast<const float*>(xsp),
+        static_cast<const float*>(wsp), static_cast<float*>(outp),
+        static_cast<int>(rows), static_cast<int>(cols),
+        static_cast<int>(ldc), static_cast<int>(out_stride));
+  } else if (code == cx::kBF16) {
+    w8a8_epilogue_ldc_kernel<uint16_t><<<grid, CX_EPI_THREADS, 0, cs>>>(
+        static_cast<const int32_t*>(cp), static_cast<const float*>(xsp),
+        static_cast<const float*>(wsp), static_cast<uint16_t*>(outp),
+        static_cast<int>(rows), static_cast<int>(cols),
+        static_cast<int>(ldc), static_cast<int>(out_stride));
+  } else {
+    return cx::fail(e, "w8a8_epilogue_ldc unsupported dtype code %d", code);
+  }
+  return cx::finish(e);
+}
+
+extern "C" int coffin_w8a8_gu_silu_quant_i8_ldc(const void* c_i32, const void* xs_f32,
+                                                const void* ws_f32, void* out_q, void* out_s,
+                                                long long m, long long I, long long ldc,
+                                                void* stream, char* errbuf, int errlen) {
+  const cx::Err e{errbuf, errlen};
+  if (!c_i32 || !xs_f32 || !ws_f32 || !out_q || !out_s) {
+    return cx::fail(e, "w8a8_gu_silu_quant_i8_ldc needs non-null pointers");
+  }
+  if (m <= 0 || I <= 0 || ldc < 2 * I || static_cast<size_t>(I) * sizeof(float) > 48 * 1024) {
+    return cx::fail(e, "w8a8_gu_silu_quant_i8_ldc bad shape m=%lld I=%lld ldc=%lld", m, I, ldc);
+  }
+  cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
+  if (I == 9216) {
+    w8a8_gu_silu_quant_i8_reg_ldc_kernel<512, 18><<<dim3(static_cast<unsigned>(m)), 512, 0, cs>>>(
+        static_cast<const int32_t*>(c_i32), static_cast<const float*>(xs_f32),
+        static_cast<const float*>(ws_f32), static_cast<int8_t*>(out_q),
+        static_cast<float*>(out_s), static_cast<int>(m), static_cast<int>(I), static_cast<int>(ldc));
+    return cx::finish(e);
+  }
+  w8a8_gu_silu_quant_i8_ldc_kernel<<<dim3(static_cast<unsigned>(m)), CX_QUANT_THREADS,
+                                     static_cast<size_t>(I) * sizeof(float), cs>>>(
+      static_cast<const int32_t*>(c_i32), static_cast<const float*>(xs_f32),
+      static_cast<const float*>(ws_f32), static_cast<int8_t*>(out_q),
+      static_cast<float*>(out_s), static_cast<int>(m), static_cast<int>(I), static_cast<int>(ldc));
+  return cx::finish(e);
+}
+
+// ATG 4-bit dyadic group-128 权重打包器：将 int8 [N,K] + 逐行 fp32 scale 压缩为
+// uint32 [N, K/8] (q ∈ [-7,7] + 8 偏移编码) + __half [N, K/128] 组缩放（已折入行 scale）。
+namespace {
+
+__global__ void pack_i8_to_i4_g128_kernel(const int8_t* __restrict__ w_i8,
+                                          const float* __restrict__ row_scale,
+                                          uint32_t* __restrict__ out_w4,
+                                          __half* __restrict__ out_gs,
+                                          int N, int K) {
+  const int r = static_cast<int>(blockIdx.x);
+  const int g = static_cast<int>(blockIdx.y);
+  if (r >= N) return;
+  const int ng = K >> 7;
+  const int k8 = K >> 3;
+  const float rsc = row_scale[r];
+  const int8_t* src = w_i8 + static_cast<size_t>(r) * K + (g << 7);
+  const int tid = static_cast<int>(threadIdx.x);  // 32 threads: 4 elems/thread
+
+  float amax = 0.f;
+  float vals[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float v = static_cast<float>(src[tid * 4 + i]) * rsc;
+    vals[i] = v;
+    amax = fmaxf(amax, fabsf(v));
+  }
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  const float raw_gs = fmaxf(amax, 1e-8f) / 7.0f;
+  // Flush subnormal group scales to zero (BI-V100 FP16 FTZ hygiene).
+  const __half gs_h = __float2half(raw_gs < 6.103515625e-5f ? 0.f : raw_gs);
+  const float gs_f = __half2float(gs_h);
+  const float inv = (gs_f > 0.f) ? (1.0f / gs_f) : 0.f;
+  if (tid == 0) out_gs[static_cast<size_t>(r) * ng + g] = gs_h;
+
+  uint32_t nibs = 0u;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    int q = __float2int_rn(vals[i] * inv);
+    if (q > 7) q = 7;
+    if (q < -7) q = -7;
+    nibs |= (static_cast<uint32_t>(q + 8) << (i * 4));
+  }
+  // 合并相邻偶数/奇数线程的 4 个 nibble 成 1 个 uint32 (8 nibbles = 16 个 uint32/组)。
+  const uint32_t partner = __shfl_down_sync(0xffffffffu, nibs, 1);
+  if ((tid & 1) == 0) {
+    out_w4[static_cast<size_t>(r) * k8 + g * 16 + (tid >> 1)] = nibs | (partner << 16);
+  }
+}
+
+}  // namespace
+
+extern "C" int coffin_pack_i8_to_i4_g128(const void* w_i8, const void* row_scale,
+                                         void* out_w4, void* out_gs,
+                                         long long N, long long K,
+                                         void* stream, char* errbuf, int errlen) {
+  const cx::Err e{errbuf, errlen};
+  if (!w_i8 || !row_scale || !out_w4 || !out_gs) {
+    return cx::fail(e, "pack_i8_to_i4_g128 needs non-null pointers");
+  }
+  if (N <= 0 || K <= 0 || (K & 127) != 0) {
+    return cx::fail(e, "pack_i8_to_i4_g128 bad shape N=%lld K=%lld (K must be mult of 128)", N, K);
+  }
+  // Put N in grid.x (max 2^31-1) so lm_head N=248320 never exceeds maxGridSize.y (65535).
+  const dim3 grid(static_cast<unsigned>(N), static_cast<unsigned>(K >> 7));
+  pack_i8_to_i4_g128_kernel<<<grid, 32, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const int8_t*>(w_i8), static_cast<const float*>(row_scale),
+      static_cast<uint32_t*>(out_w4), static_cast<__half*>(out_gs),
+      static_cast<int>(N), static_cast<int>(K));
+  return cx::finish(e);
+}

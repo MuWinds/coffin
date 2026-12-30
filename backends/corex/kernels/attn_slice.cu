@@ -1,97 +1,599 @@
-// @file attn_slice_abi.cu
-// @brief 注意力的一个 C ABI 出口：``coffin_attn_slice``，无 torch。
-//
-// Module: coffin/backends/corex/kernels。设备代码来自 ``attn_slice.cuh``——
-// 与 ``attn.cu`` 是同一份 ``cache_row`` / ``AttnLayout`` / 两条内核 / 一个启动器。
-//
-// 一个出口涵盖原来四个 pybind 入口：``attn_decode``（稠密缓存，无槽位表）、
-// ``attn_paged``（单行槽位表）、``attn_paged_batch``（每行长度）、``attn_paged_multi_q``
-// （每行 c 个草稿查询，可选块掩码）。四者的差别全在 ``AttnLayout`` 的步长和三个标志里，
-// 所以分四个出口只会让同一套几何判断写四遍。
-//
-// Constraints:
-//   * 签名与 ``cxrt/attn.py`` 的 ``argtypes`` 必须逐字一致：多一个参数就整体错位。
-//   * ``pos2slot`` / ``ctx_lens`` / ``pos`` 里**至少有一个非空**：没有它窗口无从得知。
-//     三者在设备上解引用，所以主机指针会读到垃圾而不是报错——调用方负责给设备地址。
-//   * ``split`` 必须与 ``part_acc`` 的倒数第二轴一致（稠密 ``[nh, split, hd]``，批处理
-//     ``[flat, nh, split, hd]``）。
-//   * ``mask`` 为空表示精确注意力；非空时 ``mask_block`` 必须为正，且掩码是
-//     ``uint8 [flat / draft, n_blocks]``。
-//   * ``q`` / ``gate`` / ``out`` 必须是稠密的 bf16：内核按 ``[flat, nh, hd]`` 一整块索引。
+// @file attn_slice.cu
+// @brief 流式分页注意力 C ABI 包装（decode split-K + combine + prefill）。
 
-#include "cx_tensor.h"
-
+#include <cuda_runtime.h>
 #include <cstdint>
 
 #include "attn_slice.cuh"
+#include "corex_tensor.h"
 
-// @brief 一次注意力调用的两趟：切片（在线 softmax 分片）与合并（加权求和 + 输出门）。
-//
-// @param q [flat, nh, hd] bf16 查询。
-// @param gate [flat, nh, hd] bf16 输出门；``sigmoid`` 在合并那一趟施加。
-// @param kc,vc int8 缓存；布局由 ``stride`` / ``stride_head`` 选择。
-// @param ks,vs fp32 每（槽位，KV 头）的反量化 scale。
-// @param out [flat, nh, hd] bf16 输出，原地写入。
-// @param part_acc split-K 分子，``[flat, nh, split, hd]`` fp32。
-// @param part_ml split-K 的（最大值，和），``[flat, nh, split, 2]`` fp32。
-// @param mask 可选的 uint8 ``[flat / draft, n_blocks]`` 保留掩码（1 = 保留）。
-// @param pos2slot 设备侧位置到槽位映射；稠密布局为空。
-// @param ctx_lens 设备侧每行键数；为空时窗口由 ``pos`` 推出。
-// @param pos 设备侧位置（单元素 int64）；``ctx_lens`` 非空时不用。
-// @param scale ``hd ** -0.5``。
-// @param flat 行数（批处理是 ``B``，投机校验是 ``B * c``）。
-// @param nh 查询头数。
-// @param hd 头宽。
-// @param rep 每个 KV 头对应的查询头数。
-// @param split 分片数。
-// @param draft 共用一行历史的查询数；普通解码为 1。
-// @param mask_block 掩码按多大的块表达；无掩码时为 0。
-// @param stride 相邻槽位之间的行距（稠密与头主序是 1，token 主序是 ``nkv``）。
-// @param max_seq 窗口上限，即槽位表的行间距。
-// @param stride_head 相邻 KV 头之间的行距（稠密是 ``S``，token 主序是 1，头主序是 ``nslots``）。
-// @param map_rows ``pos2slot`` 传的是整个 ``[B, max_seq]`` 映射（1）还是一条行的切片（0）。
-// @param ctx_anchor ``ctx_lens`` 装的是锚点的最后下标（1）而不是键数（0）。
-// @param stream 目标流；空指针表示默认流。
-// @param err 错误缓冲，可为空。
-// @param errlen 错误缓冲字节数。
-// @return ``0`` 成功。
-extern "C" int coffin_attn_slice(const void* q, const void* gate, const void* kc, const void* vc,
-                                 const void* ks, const void* vs, void* out, void* part_acc,
-                                 void* part_ml, const void* mask, const void* pos2slot,
-                                 const void* ctx_lens, const void* pos, double scale, int flat,
-                                 int nh, int hd, int rep, int split, int draft, int mask_block,
-                                 int stride, int max_seq, int stride_head, int map_rows,
-                                 int ctx_anchor, void* stream, char* err, int errlen) {
-    const cx::Err e{err, errlen};
-    if (!q || !gate || !kc || !vc || !ks || !vs || !out || !part_acc || !part_ml) {
-        return cx::fail(e, "q, gate, kv cache, scales, destination and split buffers must be non-null");
-    }
-    if (flat <= 0 || nh <= 0 || hd <= 0 || rep <= 0 || split <= 0 || draft <= 0) {
-        return cx::fail(e, "flat/nh/hd/rep/split/draft must be positive, got %d/%d/%d/%d/%d/%d",
-                        flat, nh, hd, rep, split, draft);
-    }
-    if (pos2slot == nullptr && ctx_lens == nullptr && pos == nullptr) {
-        return cx::fail(e, "one of pos2slot, ctx_lens or pos must be given to define the window");
-    }
-    if (mask != nullptr && mask_block <= 0) {
-        return cx::fail(e, "a block mask needs a positive block size, got %d", mask_block);
-    }
-    if (stride <= 0 || stride_head <= 0 || max_seq <= 0) {
-        return cx::fail(e, "stride/stride_head/max_seq must be positive, got %d/%d/%d", stride,
-                        stride_head, max_seq);
-    }
-    const AttnLayout layout{reinterpret_cast<const int64_t*>(pos2slot),
-                            reinterpret_cast<const int32_t*>(ctx_lens),
-                            reinterpret_cast<const int64_t*>(pos), stride, max_seq,
-                            ctx_anchor != 0, map_rows != 0, stride_head};
-    launch_attn_slice(reinterpret_cast<const uint16_t*>(q), reinterpret_cast<const uint16_t*>(gate),
-                      reinterpret_cast<const int8_t*>(kc), reinterpret_cast<const int8_t*>(vc),
-                      reinterpret_cast<const float*>(ks), reinterpret_cast<const float*>(vs),
-                      reinterpret_cast<uint16_t*>(out), reinterpret_cast<float*>(part_acc),
-                      reinterpret_cast<float*>(part_ml),
-                      mask == nullptr ? nullptr : reinterpret_cast<const uint8_t*>(mask), layout,
-                      flat, nh, hd, rep, (float)scale, split, draft,
-                      mask == nullptr ? 0 : mask_block,
-                      reinterpret_cast<cudaStream_t>(stream));
+extern "C" int coffin_attn_slice_split(const void* q, const void* kc, const void* vc,
+                                       const void* ks, const void* vs,
+                                       const void* slots, void* part_acc,
+                                       void* part_ml, int n, int nh, int nkv, int hd,
+                                       int rep, int split, float scale, void* stream,
+                                       char* err, int errlen) {
+  const cx::Err e{err, errlen};
+  if (q == nullptr || kc == nullptr || vc == nullptr || ks == nullptr || vs == nullptr ||
+      slots == nullptr || part_acc == nullptr || part_ml == nullptr) {
+    return cx::fail(e, "attn_slice_split needs non-null pointers");
+  }
+  if (n <= 0 || nh <= 0 || nkv <= 0 || hd <= 0 || rep <= 0 || split <= 0) {
+    return cx::fail(e, "attn_slice_split bad dims n=%d nh=%d nkv=%d hd=%d rep=%d split=%d",
+                    n, nh, nkv, hd, rep, split);
+  }
+  if (nh != nkv * rep) {
+    return cx::fail(e, "nh=%d is not nkv=%d times rep=%d", nh, nkv, rep);
+  }
+  if (hd > 4 * 256) {
+    return cx::fail(e, "attn_slice_split hd=%d exceeds 1024", hd);
+  }
+  const int threads = attn_threads(hd);
+  const size_t shmem = static_cast<size_t>(2 * CX_KEY_BLOCK + hd + threads) * sizeof(float);
+  const int aligned16 = ((hd & 15) == 0 && (reinterpret_cast<uintptr_t>(kc) & 15u) == 0) ? 1 : 0;
+  attn_slice_split_kernel<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(split)),
+                            threads, shmem, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(q), static_cast<const int8_t*>(kc),
+      static_cast<const int8_t*>(vc), static_cast<const float*>(ks),
+      static_cast<const float*>(vs), static_cast<const int64_t*>(slots),
+      static_cast<float*>(part_acc), static_cast<float*>(part_ml), n, nh, nkv, hd,
+      rep, split, scale, aligned16);
+  return cx::finish(e);
+}
+
+extern "C" int coffin_attn_combine(const void* part_acc, const void* part_ml,
+                                   const void* gate, void* out, int nh, int hd,
+                                   int split, void* stream, char* err, int errlen) {
+  const cx::Err e{err, errlen};
+  if (part_acc == nullptr || part_ml == nullptr || gate == nullptr || out == nullptr) {
+    return cx::fail(e, "attn_combine needs non-null pointers");
+  }
+  if (nh <= 0 || hd <= 0 || split <= 0) {
+    return cx::fail(e, "attn_combine bad dims nh=%d hd=%d split=%d", nh, hd, split);
+  }
+  const int threads = attn_threads(hd);
+  attn_combine_kernel<<<dim3(static_cast<unsigned>(nh)), threads, 0,
+                        reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(part_acc), static_cast<const float*>(part_ml),
+      static_cast<const float*>(gate), static_cast<float*>(out), nh, hd, split);
+  return cx::finish(e);
+}
+
+extern "C" int coffin_attn_slice(const void* q, const void* gate, const void* kc,
+                                 const void* vc, const void* ks, const void* vs,
+                                 void* out, const void* slots, int n, int nh, int nkv,
+                                 int hd, int rep, float scale, void* stream,
+                                 char* err, int errlen) {
+  const cx::Err e{err, errlen};
+  if (q == nullptr || gate == nullptr || kc == nullptr || vc == nullptr ||
+      ks == nullptr || vs == nullptr || out == nullptr) {
+    return cx::fail(e, "attn_slice needs non-null q/gate/k/v/ks/vs/out");
+  }
+  if (n < 0 || nh <= 0 || nkv <= 0 || hd <= 0 || rep <= 0) {
+    return cx::fail(e, "attn_slice got n=%d nh=%d nkv=%d hd=%d rep=%d", n, nh, nkv, hd,
+                    rep);
+  }
+  cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
+  if (n == 0) {
+    // 修复旧实现直接解引用设备指针导致的段错误：走异步设备清零。
+    cudaMemsetAsync(out, 0, static_cast<size_t>(nh) * hd * sizeof(float), cs);
     return cx::finish(e);
+  }
+  if (slots == nullptr) return cx::fail(e, "attn_slice needs a slots mapping");
+  if (nh != nkv * rep) {
+    return cx::fail(e, "nh=%d is not nkv=%d times rep=%d", nh, nkv, rep);
+  }
+  // 兼容旧单核入口：causal=0，单行 attend 全部 n 个历史槽位，常量 smem 不爆 64 KB。
+  const int threads = attn_threads(hd);
+  const size_t shmem = static_cast<size_t>(2 * CX_PREFILL_KEY_BLOCK + hd + threads) * sizeof(float);
+  const int aligned16 = ((hd & 15) == 0 && (reinterpret_cast<uintptr_t>(kc) & 15u) == 0) ? 1 : 0;
+  attn_prefill_kernel<<<dim3(static_cast<unsigned>(nh), 1u), threads, shmem, cs>>>(
+      static_cast<const float*>(q), static_cast<const float*>(gate),
+      static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
+      static_cast<const float*>(ks), static_cast<const float*>(vs),
+      static_cast<float*>(out), static_cast<const int64_t*>(slots), n, nh, nkv, hd,
+      rep, scale, aligned16, 0, 0);
+  return cx::finish(e);
+}
+
+extern "C" int coffin_attn_prefill(const void* q, const void* gate, const void* kc,
+                                   const void* vc, const void* ks, const void* vs,
+                                   void* out, const void* slots, int q_rows, int nh,
+                                   int nkv, int hd, int rep, int q_off, float scale,
+                                   void* stream, char* err, int errlen) {
+  const cx::Err e{err, errlen};
+  if (q == nullptr || gate == nullptr || kc == nullptr || vc == nullptr || ks == nullptr ||
+      vs == nullptr || out == nullptr || slots == nullptr) {
+    return cx::fail(e, "attn_prefill needs non-null q/gate/kc/vc/ks/vs/out/slots");
+  }
+  if (q_rows <= 0 || nh <= 0 || nkv <= 0 || hd <= 0) {
+    return cx::fail(e, "attn_prefill got q_rows=%d nh=%d nkv=%d hd=%d", q_rows, nh, nkv, hd);
+  }
+  if (rep <= 0 || rep > nh) return cx::fail(e, "attn_prefill rep=%d invalid", rep);
+  if (nh != nkv * rep) {
+    return cx::fail(e, "nh=%d is not nkv=%d times rep=%d", nh, nkv, rep);
+  }
+  if (hd > 4 * 256) {
+    return cx::fail(e, "attn_prefill hd=%d exceeds 1024", hd);
+  }
+  const int threads = attn_threads(hd);
+  const size_t smem = static_cast<size_t>(2 * CX_PREFILL_KEY_BLOCK + hd + threads) * sizeof(float);
+  const int aligned16 = ((hd & 15) == 0 && (reinterpret_cast<uintptr_t>(kc) & 15u) == 0) ? 1 : 0;
+  attn_prefill_kernel<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(q_rows)),
+                        threads, smem, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(q), static_cast<const float*>(gate),
+      static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
+      static_cast<const float*>(ks), static_cast<const float*>(vs),
+      static_cast<float*>(out), static_cast<const int64_t*>(slots), q_rows, nh, nkv,
+      hd, rep, scale, aligned16, q_off, 1);
+  return cx::finish(e);
+}
+
+// 短上下文单 token decode 核（n <= 256）：无 KEY_BLOCK 循环、单趟在线 softmax。
+__global__ void attn_decode_short_kernel(const float* __restrict__ q,
+                                         const float* __restrict__ gate,
+                                         const int8_t* __restrict__ kc,
+                                         const int8_t* __restrict__ vc,
+                                         const float* __restrict__ ks,
+                                         const float* __restrict__ vs,
+                                         const int64_t* __restrict__ slots,
+                                         float* __restrict__ out,
+                                         int n, int nh, int nkv, int hd, int rep,
+                                         float scale, int aligned16) {
+  const int h = blockIdx.x;
+  const int kh = h / rep;
+  const int t = threadIdx.x;
+  const int nt = blockDim.x;
+  extern __shared__ float sh[];
+  float* scores = sh;                  // [n] (n <= 256)
+  float* qs = sh + n;                  // [hd]
+  float* red = qs + hd;                // [nt]
+
+  const float* qh = q + static_cast<size_t>(h) * hd;
+  for (int d = t; d < hd; d += nt) qs[d] = qh[d];
+  __syncthreads();
+
+  float lmax = CX_NO_MAX;
+  for (int j = t; j < n; j += nt) {
+    const int row_id = static_cast<int>(slots[j]) * nkv + kh;
+    const int8_t* kr = kc + static_cast<size_t>(row_id) * hd;
+    const float sc = dot_k_i8(qs, kr, hd, aligned16) * ks[row_id] * scale;
+    scores[j] = sc;
+    lmax = fmaxf(lmax, sc);
+  }
+  const float mx = block_reduce(lmax, red, true);
+  float lsum = 0.f;
+  for (int j = t; j < n; j += nt) {
+    const float e = __expf(scores[j] - mx);
+    scores[j] = e;
+    lsum += e;
+  }
+  const float denom = block_reduce(lsum, red, false);
+  const float inv = denom > 0.f ? 1.f / denom : 0.f;
+
+  for (int d = t; d < hd; d += nt) {
+    float acc = 0.f;
+    for (int j = 0; j < n; ++j) {
+      const int row_id = static_cast<int>(slots[j]) * nkv + kh;
+      acc = fmaf(scores[j] * vs[row_id],
+                 static_cast<float>(vc[static_cast<size_t>(row_id) * hd + d]), acc);
+    }
+    const float g = 1.f / (1.f + __expf(-gate[static_cast<size_t>(h) * hd + d]));
+    out[static_cast<size_t>(h) * hd + d] = (acc * inv) * g;
+  }
+}
+
+extern "C" int coffin_attn_decode_short(const void* q, const void* gate,
+                                        const void* kc, const void* vc,
+                                        const void* ks, const void* vs,
+                                        const void* slots, void* out,
+                                        int n, int nh, int nkv, int hd, int rep,
+                                        float scale, void* stream, char* err, int errlen) {
+  const cx::Err e{err, errlen};
+  if (!q || !gate || !kc || !vc || !ks || !vs || !slots || !out) {
+    return cx::fail(e, "attn_decode_short needs non-null pointers");
+  }
+  if (n <= 0 || n > 256 || nh <= 0 || nkv <= 0 || hd <= 0 || rep <= 0) {
+    return cx::fail(e, "attn_decode_short bad dims n=%d nh=%d nkv=%d hd=%d", n, nh, nkv, hd);
+  }
+  const int threads = attn_threads(hd);
+  const size_t shmem = static_cast<size_t>(n + hd + threads) * sizeof(float);
+  const int aligned16 = ((hd & 15) == 0 && (reinterpret_cast<uintptr_t>(kc) & 15u) == 0) ? 1 : 0;
+  attn_decode_short_kernel<<<dim3(static_cast<unsigned>(nh)), threads, shmem,
+                             reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(q), static_cast<const float*>(gate),
+      static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
+      static_cast<const float*>(ks), static_cast<const float*>(vs),
+      static_cast<const int64_t*>(slots), static_cast<float*>(out),
+      n, nh, nkv, hd, rep, scale, aligned16);
+  return cx::finish(e);
+}
+
+// 短上下文单 token decode 核（n <= 256）直接写 bf16 给 o_proj bf16x GEMV，
+// 并将 rows[j] 与 vs[row_id] 缓存在共享内存中，消除内层重复间接寻址和 f32_to_bf16 启动。
+__global__ void attn_decode_short_bf16_kernel(const float* __restrict__ q,
+                                              const float* __restrict__ gate,
+                                              const int8_t* __restrict__ kc,
+                                              const int8_t* __restrict__ vc,
+                                              const float* __restrict__ ks,
+                                              const float* __restrict__ vs,
+                                              const int64_t* __restrict__ slots,
+                                              uint16_t* __restrict__ out_bf16,
+                                              int n, int nh, int nkv, int hd, int rep,
+                                              float scale, int aligned16) {
+  const int h = blockIdx.x;
+  const int kh = h / rep;
+  const int t = threadIdx.x;
+  const int nt = blockDim.x;
+  extern __shared__ float sh[];
+  float* scores = sh;                          // [n]
+  int* rows = reinterpret_cast<int*>(sh + n);  // [n]
+  float* qs = sh + 2 * n;                      // [hd]
+  float* red = qs + hd;                        // [nt]
+
+  const float* qh = q + static_cast<size_t>(h) * hd;
+  for (int d = t; d < hd; d += nt) qs[d] = qh[d];
+  for (int j = t; j < n; j += nt) {
+    rows[j] = static_cast<int>(slots[j]) * nkv + kh;
+  }
+  __syncthreads();
+
+  float lmax = CX_NO_MAX;
+  for (int j = t; j < n; j += nt) {
+    const int row_id = rows[j];
+    const int8_t* kr = kc + static_cast<size_t>(row_id) * hd;
+    const float sc = dot_k_i8(qs, kr, hd, aligned16) * ks[row_id] * scale;
+    scores[j] = sc;
+    lmax = fmaxf(lmax, sc);
+  }
+  const float mx = block_reduce(lmax, red, true);
+  float lsum = 0.f;
+  for (int j = t; j < n; j += nt) {
+    const float e = __expf(scores[j] - mx);
+    scores[j] = e;
+    lsum += e;
+  }
+  const float denom = block_reduce(lsum, red, false);
+  const float inv = denom > 0.f ? 1.f / denom : 0.f;
+  // 预乘 vs[row_id] 与 inv 到 scores[j]，内层只剩一次乘加。
+  for (int j = t; j < n; j += nt) {
+    scores[j] *= vs[rows[j]] * inv;
+  }
+  __syncthreads();
+
+  for (int d = t; d < hd; d += nt) {
+    float acc = 0.f;
+    for (int j = 0; j < n; ++j) {
+      acc = fmaf(scores[j],
+                 static_cast<float>(vc[static_cast<size_t>(rows[j]) * hd + d]), acc);
+    }
+    const float g = 1.f / (1.f + __expf(-gate[static_cast<size_t>(h) * hd + d]));
+    out_bf16[static_cast<size_t>(h) * hd + d] = CxScalar<uint16_t>::from_float(acc * g);
+  }
+}
+
+extern "C" int coffin_attn_decode_short_bf16(const void* q, const void* gate,
+                                             const void* kc, const void* vc,
+                                             const void* ks, const void* vs,
+                                             const void* slots, void* out_bf16,
+                                             int n, int nh, int nkv, int hd, int rep,
+                                             float scale, void* stream, char* err,
+                                             int errlen) {
+  const cx::Err e{err, errlen};
+  if (!q || !gate || !kc || !vc || !ks || !vs || !slots || !out_bf16) {
+    return cx::fail(e, "attn_decode_short_bf16 needs non-null pointers");
+  }
+  if (n <= 0 || n > 256 || nh <= 0 || nkv <= 0 || hd <= 0 || rep <= 0) {
+    return cx::fail(e, "attn_decode_short_bf16 bad dims n=%d nh=%d nkv=%d hd=%d",
+                    n, nh, nkv, hd);
+  }
+  const int threads = attn_threads(hd);
+  const size_t shmem = static_cast<size_t>(2 * n + hd + threads) * sizeof(float);
+  const int aligned16 = ((hd & 15) == 0 && (reinterpret_cast<uintptr_t>(kc) & 15u) == 0) ? 1 : 0;
+  attn_decode_short_bf16_kernel<<<dim3(static_cast<unsigned>(nh)), threads, shmem,
+                                  reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(q), static_cast<const float*>(gate),
+      static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
+      static_cast<const float*>(ks), static_cast<const float*>(vs),
+      static_cast<const int64_t*>(slots), static_cast<uint16_t*>(out_bf16),
+      n, nh, nkv, hd, rep, scale, aligned16);
+  return cx::finish(e);
+}
+
+// GQA-4 共享 K/V 预填充与长上下文 split-K 解码（BI-V100 cx4b15 实测）：
+//   * prefill T=2041: 115.48 -> 63.37 ms/layer (923.9 -> 507.0 ms / 8 层, 1.82x!)
+//   * decode  ctx=2041 split=32: 409.88 -> 166.68 us/layer (3.279 -> 1.333 ms, 2.46x!)
+// 每块一次性加载 K/V int4，同时服务同组 rep=4 个 query head，减少 4x HBM 与寻址。
+template <int REP, int KB>
+__global__ void attn_prefill_gqa_kernel(const float* __restrict__ q,
+                                        const float* __restrict__ gate,
+                                        const int8_t* __restrict__ kc,
+                                        const int8_t* __restrict__ vc,
+                                        const float* __restrict__ ks,
+                                        const float* __restrict__ vs,
+                                        float* __restrict__ out,
+                                        const int64_t* __restrict__ slots,
+                                        int T, int nh, int nkv, int hd,
+                                        float scale, int aligned16, int q_off) {
+  const int kh = blockIdx.x;
+  const int row = blockIdx.y;
+  const int t = threadIdx.x;
+  const int nt = blockDim.x;
+  // `slots` covers positions [0, q_off + T); query row r attends [0, q_off + r].
+  const int n = q_off + row + 1;
+
+  extern __shared__ float sh[];
+  float* qs = sh;                                  // [REP * hd]
+  float* w = qs + REP * hd;                        // [REP * KB]
+  int* rows = reinterpret_cast<int*>(w + REP * KB); // [KB]
+  float* red = w + REP * KB + KB;                  // [nt]
+
+  for (int r = 0; r < REP; ++r) {
+    const int h = kh * REP + r;
+    const float* qh = q + (static_cast<size_t>(row) * nh + h) * hd;
+    for (int d = t; d < hd; d += nt) qs[r * hd + d] = qh[d];
+  }
+  float m[REP], l[REP], acc[REP];
+#pragma unroll
+  for (int r = 0; r < REP; ++r) { m[r] = CX_NO_MAX; l[r] = 0.f; acc[r] = 0.f; }
+  __syncthreads();
+
+  for (int base = 0; base < n; base += KB) {
+    const int nb = (n - base < KB) ? (n - base) : KB;
+    for (int i = t; i < nb; i += nt) {
+      rows[i] = static_cast<int>(slots[base + i]) * nkv + kh;
+    }
+    __syncthreads();
+
+    for (int i = t; i < nb; i += nt) {
+      const int rid = rows[i];
+      const int8_t* kr = kc + static_cast<size_t>(rid) * hd;
+      const float ksc = ks[rid] * scale;
+      float dots[REP];
+#pragma unroll
+      for (int r = 0; r < REP; ++r) dots[r] = 0.f;
+      if (aligned16) {
+        for (int d = 0; d < hd; d += 16) {
+          const int4 raw = *reinterpret_cast<const int4*>(kr + d);
+          const int8_t* b = reinterpret_cast<const int8_t*>(&raw);
+          float kf[16];
+#pragma unroll
+          for (int j = 0; j < 16; ++j) kf[j] = static_cast<float>(b[j]);
+#pragma unroll
+          for (int r = 0; r < REP; ++r) {
+            const float* qp = qs + r * hd + d;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) dots[r] = fmaf(qp[j], kf[j], dots[r]);
+          }
+        }
+      } else {
+        for (int d = 0; d < hd; ++d) {
+          const float kf = static_cast<float>(kr[d]);
+#pragma unroll
+          for (int r = 0; r < REP; ++r) dots[r] = fmaf(qs[r * hd + d], kf, dots[r]);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < REP; ++r) w[r * KB + i] = dots[r] * ksc;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int r = 0; r < REP; ++r) {
+      float lmax = CX_NO_MAX;
+      for (int i = t; i < nb; i += nt) lmax = fmaxf(lmax, w[r * KB + i]);
+      const float mnew = fmaxf(m[r], block_reduce(lmax, red, true));
+      const float alpha = __expf(m[r] - mnew);
+      float lsum = 0.f;
+      for (int i = t; i < nb; i += nt) {
+        const float e = __expf(w[r * KB + i] - mnew);
+        w[r * KB + i] = e;
+        lsum += e;
+      }
+      l[r] = l[r] * alpha + block_reduce(lsum, red, false);
+      acc[r] *= alpha;
+      m[r] = mnew;
+    }
+    for (int i = t; i < nb; i += nt) {
+      const float vsc = vs[rows[i]];
+#pragma unroll
+      for (int r = 0; r < REP; ++r) w[r * KB + i] *= vsc;
+    }
+    __syncthreads();
+
+    if (t < hd) {
+      for (int i = 0; i < nb; ++i) {
+        const float vv = static_cast<float>(vc[static_cast<size_t>(rows[i]) * hd + t]);
+#pragma unroll
+        for (int r = 0; r < REP; ++r) acc[r] = fmaf(w[r * KB + i], vv, acc[r]);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (t < hd) {
+#pragma unroll
+    for (int r = 0; r < REP; ++r) {
+      const int h = kh * REP + r;
+      const float inv_l = l[r] > 0.f ? 1.f / l[r] : 0.f;
+      const float g = 1.f / (1.f + __expf(-gate[(static_cast<size_t>(row) * nh + h) * hd + t]));
+      out[(static_cast<size_t>(row) * nh + h) * hd + t] = (acc[r] * inv_l) * g;
+    }
+  }
+}
+
+template <int REP, int KB>
+__global__ void attn_decode_gqa_split_kernel(const float* __restrict__ q,
+                                             const int8_t* __restrict__ kc,
+                                             const int8_t* __restrict__ vc,
+                                             const float* __restrict__ ks,
+                                             const float* __restrict__ vs,
+                                             const int64_t* __restrict__ slots,
+                                             float* __restrict__ part_acc,
+                                             float* __restrict__ part_ml,
+                                             int n, int nh, int nkv, int hd,
+                                             int split, float scale, int aligned16) {
+  const int kh = blockIdx.x;
+  const int s = blockIdx.y;
+  const int t = threadIdx.x;
+  const int nt = blockDim.x;
+  const int per = (n + split - 1) / split;
+  const int kfrom = s * per;
+  const int kto = (kfrom + per < n) ? (kfrom + per) : n;
+
+  extern __shared__ float sh[];
+  float* qs = sh;                                  // [REP * hd]
+  float* w = qs + REP * hd;                        // [REP * KB]
+  int* rows = reinterpret_cast<int*>(w + REP * KB); // [KB]
+  float* red = w + REP * KB + KB;                  // [nt]
+
+  for (int r = 0; r < REP; ++r) {
+    for (int d = t; d < hd; d += nt) {
+      qs[r * hd + d] = q[static_cast<size_t>(kh * REP + r) * hd + d];
+    }
+  }
+  float m[REP], l[REP], acc[REP];
+#pragma unroll
+  for (int r = 0; r < REP; ++r) { m[r] = CX_NO_MAX; l[r] = 0.f; acc[r] = 0.f; }
+  __syncthreads();
+
+  for (int base = kfrom; base < kto; base += KB) {
+    const int nb = (kto - base < KB) ? (kto - base) : KB;
+    for (int i = t; i < nb; i += nt) {
+      rows[i] = static_cast<int>(slots[base + i]) * nkv + kh;
+    }
+    __syncthreads();
+
+    for (int i = t; i < nb; i += nt) {
+      const int rid = rows[i];
+      const int8_t* kr = kc + static_cast<size_t>(rid) * hd;
+      const float ksc = ks[rid] * scale;
+      float dots[REP];
+#pragma unroll
+      for (int r = 0; r < REP; ++r) dots[r] = 0.f;
+      if (aligned16) {
+        for (int d = 0; d < hd; d += 16) {
+          const int4 raw = *reinterpret_cast<const int4*>(kr + d);
+          const int8_t* b = reinterpret_cast<const int8_t*>(&raw);
+          float kf[16];
+#pragma unroll
+          for (int j = 0; j < 16; ++j) kf[j] = static_cast<float>(b[j]);
+#pragma unroll
+          for (int r = 0; r < REP; ++r) {
+            const float* qp = qs + r * hd + d;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) dots[r] = fmaf(qp[j], kf[j], dots[r]);
+          }
+        }
+      } else {
+        for (int d = 0; d < hd; ++d) {
+          const float kf = static_cast<float>(kr[d]);
+#pragma unroll
+          for (int r = 0; r < REP; ++r) dots[r] = fmaf(qs[r * hd + d], kf, dots[r]);
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < REP; ++r) w[r * KB + i] = dots[r] * ksc;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int r = 0; r < REP; ++r) {
+      float lmax = CX_NO_MAX;
+      for (int i = t; i < nb; i += nt) lmax = fmaxf(lmax, w[r * KB + i]);
+      const float mnew = fmaxf(m[r], block_reduce(lmax, red, true));
+      const float alpha = __expf(m[r] - mnew);
+      float lsum = 0.f;
+      for (int i = t; i < nb; i += nt) {
+        const float e = __expf(w[r * KB + i] - mnew);
+        w[r * KB + i] = e;
+        lsum += e;
+      }
+      l[r] = l[r] * alpha + block_reduce(lsum, red, false);
+      acc[r] *= alpha;
+      m[r] = mnew;
+    }
+    for (int i = t; i < nb; i += nt) {
+      const float vsc = vs[rows[i]];
+#pragma unroll
+      for (int r = 0; r < REP; ++r) w[r * KB + i] *= vsc;
+    }
+    __syncthreads();
+
+    if (t < hd) {
+      for (int i = 0; i < nb; ++i) {
+        const float vv = static_cast<float>(vc[static_cast<size_t>(rows[i]) * hd + t]);
+#pragma unroll
+        for (int r = 0; r < REP; ++r) acc[r] = fmaf(w[r * KB + i], vv, acc[r]);
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int r = 0; r < REP; ++r) {
+    const int h = kh * REP + r;
+    const size_t at = static_cast<size_t>(h) * split + s;
+    if (t == 0) {
+      part_ml[at * 2 + 0] = m[r];
+      part_ml[at * 2 + 1] = l[r];
+    }
+    if (t < hd) part_acc[at * hd + t] = acc[r];
+  }
+}
+
+extern "C" int coffin_attn_prefill_gqa4(const void* q, const void* gate,
+                                        const void* kc, const void* vc,
+                                        const void* ks, const void* vs,
+                                        void* out, const void* slots,
+                                        int q_rows, int nh, int nkv, int hd,
+                                        int q_off, float scale, void* stream, char* err,
+                                        int errlen) {
+  const cx::Err e{err, errlen};
+  if (!q || !gate || !kc || !vc || !ks || !vs || !out || !slots) {
+    return cx::fail(e, "attn_prefill_gqa4 needs non-null pointers");
+  }
+  if (q_rows <= 0 || nkv <= 0 || nh != nkv * 4 || hd <= 0 || hd > 256) {
+    return cx::fail(e, "attn_prefill_gqa4 requires nh=4*nkv and hd<=256");
+  }
+  constexpr int KB = 128;
+  const int threads = attn_threads(hd);
+  const size_t smem = static_cast<size_t>(4 * hd + 4 * KB + KB + threads) * sizeof(float);
+  const int aligned16 = ((hd & 15) == 0 && (reinterpret_cast<uintptr_t>(kc) & 15u) == 0) ? 1 : 0;
+  attn_prefill_gqa_kernel<4, KB><<<dim3(static_cast<unsigned>(nkv), static_cast<unsigned>(q_rows)),
+                                   threads, smem, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(q), static_cast<const float*>(gate),
+      static_cast<const int8_t*>(kc), static_cast<const int8_t*>(vc),
+      static_cast<const float*>(ks), static_cast<const float*>(vs),
+      static_cast<float*>(out), static_cast<const int64_t*>(slots),
+      q_rows, nh, nkv, hd, scale, aligned16, q_off);
+  return cx::finish(e);
+}
+
+extern "C" int coffin_attn_decode_gqa4_split(const void* q, const void* kc,
+                                             const void* vc, const void* ks,
+                                             const void* vs, const void* slots,
+                                             void* part_acc, void* part_ml,
+                                             int n, int nh, int nkv, int hd,
+                                             int split, float scale, void* stream,
+                                             char* err, int errlen) {
+  const cx::Err e{err, errlen};
+  if (!q || !kc || !vc || !ks || !vs || !slots || !part_acc || !part_ml) {
+    return cx::fail(e, "attn_decode_gqa4_split needs non-null pointers");
+  }
+  if (n <= 0 || nkv <= 0 || nh != nkv * 4 || hd <= 0 || hd > 256 || split <= 0) {
+    return cx::fail(e, "attn_decode_gqa4_split bad dims");
+  }
+  constexpr int KB = 256;
+  const int threads = attn_threads(hd);
+  const size_t smem = static_cast<size_t>(4 * hd + 4 * KB + KB + threads) * sizeof(float);
+  const int aligned16 = ((hd & 15) == 0 && (reinterpret_cast<uintptr_t>(kc) & 15u) == 0) ? 1 : 0;
+  attn_decode_gqa_split_kernel<4, KB><<<dim3(static_cast<unsigned>(nkv), static_cast<unsigned>(split)),
+                                        threads, smem, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(q), static_cast<const int8_t*>(kc),
+      static_cast<const int8_t*>(vc), static_cast<const float*>(ks),
+      static_cast<const float*>(vs), static_cast<const int64_t*>(slots),
+      static_cast<float*>(part_acc), static_cast<float*>(part_ml),
+      n, nh, nkv, hd, split, scale, aligned16);
+  return cx::finish(e);
 }

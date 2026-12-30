@@ -1,0 +1,20 @@
+{
+  "patch_size": 2,
+  "merge_size": 2,
+  "temporal_patch_size": 1,
+  "in_channels": 3,
+  "image_mean": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "image_std": [
+    0.5,
+    0.5,
+    0.5
+  ],
+  "size": {
+    "shortest_edge": 64,
+    "longest_edge": 16777216
+  }
+}

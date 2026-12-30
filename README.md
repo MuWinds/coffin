@@ -1,326 +1,278 @@
-# coffin — 推理引擎
+# coffin.cpp
 
-面向国产加速卡的大模型推理引擎，分成两层：一个常驻的引擎进程持有模型和 KV，通过 unix socket 应答请求；外侧是命令行客户端与 OpenAI 兼容的 HTTP 适配器，两者都不持有模型。
+coffin 推理引擎的 C++17 重写，参照 llama.cpp 的工程形态：一个自包含的静态库
+`libcoffin` + 若干命令行工具，**零第三方依赖**（只用 C++17 标准库与系统 socket）。
+C++ 实现独立成体系，不依赖 Python 运行时，也不提供 Python 绑定/兼容层。
 
-已接入两家硬件：天垓100（Iluvatar CoreX，BI-V100，ISA `ivcore10`）和海光 DCU（gfx906 级，Z100 / Z200 同族）。没有加速卡的主机也能起来，但是后端会解析到纯 torch 的参考实现， 测试套件就跑在这条路径上。
-
-目前已在天垓 100 实现 Qwen3.5 到 Qwen4 新模型的适配，实现了单卡 prefill 2000+ tps，decode 60+ tps，在海光 DCU 完成 Qwen3.5-Qwen3.8 新模型的适配。
-
-## 快速测试与气动
-
-```sh
-cd coffin
-export PYTHONPATH=$PWD MKL_THREADING_LAYER=GNU TORCH_EXTENSIONS_DIR=$HOME/torch_ext_coffin
-
-# 1) 先确认这张卡还能出文本（单进程、无服务端、无分页缓存）
-python3 run_chat.py --raw "The capital of France is" -n 32
-
-# 2) 起常驻引擎，前台跑，Ctrl-C 或 stop 子命令结束
-python3 -m entrypoints.cli.runtime --serve --model $HOME/models/Qwen3.5-4B
-
-# 3) 另开一个终端，走同一条 socket 问它
-python3 -m entrypoints.cli.runtime ping
-python3 -m entrypoints.cli.runtime chat --user "用一句话介绍你自己" -n 64
+```powershell
+build/bin/coffin-cli        -m <model_dir> -p "你好" -n 128     # 文本生成 / 对话 / 查看模型信息
+build/bin/coffin-server     -m <model_dir> --port 8080          # OpenAI 兼容 HTTP/SSE 服务
+build/bin/coffin-quantize   --input <raw_ckpt> --output <dir>   # 离线 int8-nk 权重预量化
+build/bin/coffin-qwenimage  -m <model_dir> --prompt "..." --out x.png   # Qwen-Image 文生图/图生图
+build/bin/coffin-mossimage  -m <model_dir> --prompt "..." --out x.png   # MOSS-Image 文生图
+build/bin/coffin-tests                                          # 单元测试（178 条，golden 对齐参考实现）
+build/bin/bench_backend                                         # 后端性能探针：计时 linear / decode / prefill 注意力
 ```
 
-三个环境变量不能省：`PYTHONPATH` 指向 `coffin/` 本身（`backends`、`serving`、
-`entrypoints` 都是这里的顶层包）；`MKL_THREADING_LAYER=GNU` 是因为容器里的 torch 只带
-`libmkl_gnu_thread.so`；`TORCH_EXTENSIONS_DIR` 是内核 JIT 缓存目录，**每个部署一个**。
+## 特性
 
-## 1. 前置条件
+* **完整的主机侧引擎**：分页 KV 池（int8 per-head KV + fp32 scale）、基数前缀树（RadixCache，
+  带线性注意力状态快照）、块引用计数、分块预填充、抢占、贪心/温度/top-k/top-p/presence-penalty 采样、
+  请求超时、OpenAI 兼容 HTTP/SSE 服务、字节级 BPE 分词与 ChatML / think / tool_call 解析。
+* **分布式并行（TP / EP / PP）**：`include/coffin/parallel.hpp` 提供 `ParallelConfig{tp,ep,pp,rank,world}`、
+  进程内多 rank 通信总线（all-reduce / all-gather / all-to-all / broadcast / relay / barrier）与权重切分；
+  Qwen3.5 已按 TP 切注意力头与 MLP 中间维、按 EP 切 routed experts、按 PP 切 decoder 层并接力激活，
+  支持纯 TP / 纯 EP / 纯 PP 及 TP×EP、TP×PP、EP×PP、TP×EP×PP 组合（tiny 夹具上 fp32 误差 1e-4 内对齐单卡）。
+  CLI/server 通过 `--tp/--ep/--pp/--rank/--world` 或 `COFFIN_TP/COFFIN_EP/COFFIN_PP/COFFIN_RANK/COFFIN_WORLD` 配置。
+  当前传输为进程内线程总线（跨机 socket 传输、多 microbatch 流水、Qwen4-Exp 并行、MTP 与并行叠加尚未实现）。
+* **三种计算后端**（`include/coffin/backend.hpp` 的 `Backend` 纯虚接口 + 运行时选择）：
+  * `cpu`：内置单线程 fp32 参考后端（默认，已完整验证）。
+  * `hip`：AMD HIP 后端，`src/backend_hip.cpp` + `backends/hip/*.hip` 内核，覆盖全部 16 个算子；
+    权重按 host 标识驻留设备缓存、激活缓冲复用，含整批 GEMM 与多 token 因果 prefill 注意力。
+    需 `-DCOFFIN_ENABLE_HIP=ON` 且本机有 HIP 工具链才会编入；**代码已完成，尚未在 GPU 上编译/验证**。
+  * `corex`：CoreX 设备后端，`src/backend_corex.cpp` + `backends/corex/**`（整批 GEMM、设备 mRoPE、
+    decode/prefill 注意力）；权重驻留缓存与缓冲复用。需 `-DCOFFIN_ENABLE_COREX=ON` 与 CoreX SDK；
+    **代码已完成，尚未在设备上编译/验证**。
+  * 选择方式：CLI/server 的 `--backend cpu|hip|corex`，或环境变量 `COFFIN_BACKEND`（默认 `cpu`）。
+    未编入的加速后端会返回清晰报错并列出可用后端。
+* **模型族**（`coffin/models/` 全部四族均已移植到 C++）：
+  * **Qwen3.5**（`include/coffin/models/qwen35/qwen35.hpp` / `src/models/qwen35/qwen35.cpp`）：GDN 线性注意力 + GQA 全注意力 + partial RoPE + output gate；
+    稠密与 **MoE**（router top-k、shared expert、routed experts）前向、tied/untied `lm_head`；
+    模型侧 **MTP**（`has_mtp()` / `mtp_step()` / 校验多 token logits 与 hidden）+ 引擎单流
+    **投机解码**闭环（`--spec-k`）与独立 **VisionTower**（`include/coffin/models/qwen35/qwen35_vision.hpp`）。
+  * **Qwen4-Exp**（`include/coffin/models/qwen4exp/qwen4exp.hpp` / `src/models/qwen4exp/qwen4exp.cpp`，架构键 `qwen4exp`）：config、GatedResidual 多流残差、
+    分组零中心 RMSNorm、GDN、全注意力、MoE、RoPE、PagedKVCache、线性状态 snapshot/restore；已注册到
+    `create_model()`。现状：主链路完成并通过 tiny golden；带 MTP 草稿头装载（稠密 GQA 回退，缺权重清晰报错）；
+    QSA 稀疏 indexer、ngram/PLE、vision 未实现（注意力走稠密 GQA 回退）。
+  * **Qwen-Image-2.1**（`include/coffin/models/qwenimage/qwenimage.hpp` + 同目录 `*.hpp`）：FlowMatch 调度器、文本塔（纯文本）、
+    32 层 single-stream DiT、VAE 编解码、`Pipeline::t2i()` 端到端（含内置 BPE 分词）、`i2i` 简化路径、
+    最小 PNG/PPM 图像 IO；`coffin-qwenimage` CLI。已支持多分片 safetensors（`index.json` + glob）、
+    `model.` 前缀别名、tokenizer 多路径回退、负向提示/CFG 双分支。缺口：Qwen3-VL 视觉塔/patch merger/图像槽位。
+  * **MOSS-Image**（`include/coffin/models/mossimage/mossimage*.hpp`）：FlowMatch V2 调度器、TextTower、adaLN DiT、FLUX.2 VAE 解码器、
+    `Pipeline` 出图与 PNG/PPM 图像 IO；`coffin-mossimage` CLI。已支持多分片加载、`model.` 前缀别名、
+    `skip_layer` 真跳过（uncond 分支跳块）、`multistep2` 二阶采样器、tokenizer 多路径回退。
+* **权重**：直接读 BF16/F16/F32 safetensors；`int8-nk`（每输出行一个 fp32 scale 的对称 int8）
+  内存权重或磁盘预量化目录（`quant_index.json`，格式 `coffin-int8-nk-v1`，与 Python 版 `quant_disk.py` 兼容）。
 
-### 依赖
+各模型/后端详细的完成度、数值口径与未迁移清单见 [`PORTING.md`](PORTING.md) 以及
+`backends/hip/README.md`、`backends/corex/README.md`。
 
-| 项 | 说明 |
-| --- | --- |
-| Python | 3.10（集群上的 `py310` 环境） |
-| `torch` | 跟卡走：海光用 ROCm 构建，天垓用 CoreX 构建，纯 CPU 用任意构建 |
-| `tokenizers` | 读 checkpoint 的 `tokenizer.json`，`run_chat.py` 直接用它 |
-| `safetensors` | 读权重 |
-| `transformers` | 只服务进程用：`AutoTokenizer` / `AutoProcessor` 加载分词器与图像处理器 |
-| `Pillow` / `numpy` | 只有多模态请求用（解码图片、算 mRoPE 位置） |
+## 构建
 
-### 环境变量
+要求：CMake ≥ 3.16，支持 C++17 的编译器（GCC 9+ / Clang 10+ / MSVC 2019+），Ninja 可选。
 
-| 变量 | 作用 |
-| --- | --- |
-| `PYTHONPATH` | 指向 `coffin/`；不设的话 `python3 -m entrypoints.cli.runtime` 只在 `coffin/` 目录里才找得到包 |
-| `MKL_THREADING_LAYER=GNU` | 容器里 torch 只有 GNU 版 MKL 线程层，不设时任何脚本都在起来之后报符号错 |
-| `TORCH_EXTENSIONS_DIR` | 内核 JIT 缓存。共享一个目录时，每个新目录都触发全量重编译并抢同一把构建锁，多人并发即死等 |
-| `ENGINE_MODEL` | checkpoint 目录，`--model` 不写时取它 |
-| `ENGINE_SOCK` | 引擎 socket，默认 `/tmp/qwen35.sock`；跑第二个模型必须换一个 |
-| `COFFIN_BACKEND` | 钉住后端（`hip` / `corex` / `reference`），不设则自动探测 |
-| `COFFIN_PARALLEL` | 多卡拓扑：`tp`（默认）/ `pp` / `ep` |
-| `COFFIN_COREX_EXT` | 覆盖 CoreX 扩展名后缀，同一棵树里多人改内核时各自拥有独立构建目录 |
-
-
-## 2. 单机测试：`run_chat.py`
-
-改完内核之后第一个要跑的检查。它不启服务、不调度、不分页，只回答「这次构建还能不能出
-文本、有多快」。
-
-```sh
-python3 run_chat.py --raw "The capital of France is" -n 32
-python3 run_chat.py --chat "introduce yourself" --system "Keep it short" -n 64
-python3 run_chat.py --bench -n 128                               # 固定 prompt，报 tok/s
-python3 run_chat.py --raw "..." -n 32 --no-graph                 # 不重放设备图，跑即时路径
-python3 run_chat.py --model $HOME/models/Qwen3.5-4B-int8-nk --int8 --raw "..." -n 32
+```powershell
+# Windows (MSYS2 UCRT64 g++)
+$env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
-三点要记住：
-
-1. 解码是贪心的，同一个 prompt 每次都可复现；`--bench` 的数字因此能和早先的运行比。
-2. 预量化目录（带 `quant_index.json` 的那种）**必须加 `--int8`**，否则加载器会把它当普通
-   checkpoint 走反量化路径，稠密权重在卡上就是 OOM 而不是一句「用错了目录」。
-3. `--max-seq` 只影响这一次冒烟（默认 4096），部署时的窗口由服务端的 `--max-seq` 决定。
-
-## 3. 起常驻引擎
-
-引擎进程独占模型和 socket，所有客户端都只是连上去。
-
-```sh
-python3 -m entrypoints.cli.runtime --serve \
-    --model $HOME/models/Qwen3.5-4B \
-    --sock /tmp/qwen35.sock \
-    --max-seq 32768
+```bash
+# Linux / macOS
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
-起来之后日志里有四行，运维时只看这四行（字段值随部署而变）：
+构建产物：`build/libcoffin.a`、`build/bin/{coffin-cli,coffin-server,coffin-quantize,coffin-qwenimage,coffin-mossimage,coffin-tests,bench_backend}`。
 
-```
-[serve] model Qwen3.5-4B (qwen3_5) at /home/x/models/Qwen3.5-4B
-[serve] backend=corex device=cuda:0 native=N/M graph=1 autotune=1
-[serve] weights 12.3s + build 4.1s  eos=[...]  int8=True  max_seq=32768  prefix_cache=paged (bs=64, snapshots=8)  batch=off  blocks=...  spec_k=0  max_seconds=none  vision=fp16 (...)  gpu_after_load=...
-[serve] listening on /tmp/qwen35.sock
-```
+CMake 选项：
 
-- 第一行给出 checkpoint 与架构族：架构从 `config.json` 读，不是从开关读，所以换模型只换
-  `--model`。
-- 第二行是后端自报的状态。`native` 是已生效的原生算子数与契约算子总数；其余走参考实现。
-  出现你意料之外的 `backend=` 时，先怀疑卡和构建，不要怀疑模型。
-- `gpu_after_load=` 是权重占用的显存，用来判断下一次 OOM 是谁吃掉的。
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `COFFIN_BUILD_TOOLS` | ON | 构建命令行工具 |
+| `COFFIN_BUILD_TESTS` | ON | 构建 `coffin-tests` |
+| `COFFIN_NATIVE` | OFF | `-march=native` |
+| `COFFIN_ENABLE_HIP` | OFF | 编入 HIP 后端（需 HIP 工具链，见 `backends/hip/README.md`） |
+| `COFFIN_ENABLE_COREX` | OFF | 编入 CoreX 后端（需 CoreX SDK，见 `backends/corex/README.md`） |
 
-首次启动比之后慢：内核是懒编译的 `.cu`，编出来落在 `TORCH_EXTENSIONS_DIR`。换了缓存目录
-或改了内核源码就得再付一次。
+## 用法
 
-### 客户端命令
+### coffin-cli
 
-`sock` 之后跟子命令，不写就是 `ping`。
-
-```sh
-python3 -m entrypoints.cli.runtime ping
-python3 -m entrypoints.cli.runtime generate --prompt "The capital of France is" -n 32
-python3 -m entrypoints.cli.runtime chat --think --user "What is 2+2? Number only." -n 96
-python3 -m entrypoints.cli.runtime chat --tools tools_demo.json --user "天气和 12*8"
-python3 -m entrypoints.cli.runtime bench -n 128                    # 稳态 decode tok/s
-python3 -m entrypoints.cli.runtime profile -n 64                   # 逐内核归因
-python3 -m entrypoints.cli.runtime ops -n 64                       # 逐算子归因
-python3 -m entrypoints.cli.runtime spec --spec-k 2 -n 64           # 投机解码对拍
-python3 -m entrypoints.cli.runtime reload                          # 热重载，权重不重读
-python3 -m entrypoints.cli.runtime reset
-python3 -m entrypoints.cli.runtime stop
-```
-
-`profile` / `ops` / `bench` / `spec` 只在单流引擎上可用（`--max-num-seqs` 为 1），批引擎上它们直接报错。客户端调用建议自己套 `timeout`：引擎卡在集合通信上时，没有超时的调用会占住队尾。
-
-
-## 4. OpenAI 兼容 HTTP
-
-适配器是独立进程，把 HTTP/SSE 转成引擎 socket 调用；模型和 KV 都不在它这边。
-
-```sh
-python3 -m entrypoints.cli.openai \
-    --sock /tmp/qwen35.sock \
-    --host 0.0.0.0 --port 18080 \
-    --served-model-name qwen35
+```text
+-m, --model <dir>          模型目录（config.json + safetensors / 预量化目录 / tokenizer.json）
+-p, --prompt <text>        单次生成提示词（缺省从 stdin 读一行）
+-n, --n-predict <N>        生成 token 上限（默认 64）
+    --temp <f>             采样温度（默认 0 = 贪心）
+    --top-p <f> / --top-k <N>
+    --presence-penalty <f> presence penalty
+    --max-seq <N>          上下文长度（默认 4096）
+    --quant / --no-quant   原始 checkpoint 是否在内存量化成 int8-nk（默认开启）
+    --prefix-cache / --no-prefix-cache   基数前缀缓存（默认开启）
+    --num-blocks <N>       分页 KV 池块数（默认 ceil(max_seq/block_size)）
+    --block-size <N>       每块 token 数（默认 64）
+    --max-num-seqs <N>     并发序列上限
+    --spec-k <N>           投机解码草稿宽度（默认 0 = 关闭；需模型带 MTP 头，单流）
+    --tp/--ep/--pp <N>     张量/专家/流水线并行度（默认 1，见下方“分布式并行”）
+    --rank <i> / --world <N>  当前 rank 与总 rank 数（world = tp*ep*pp）
+    --system <text>        --chat 的系统提示
+    --chat                 多轮对话（读 stdin 逐行）
+    --stream               流式打印
+    --info                 打印模型信息（架构/词表/层数/量化状态/当前后端）后退出
+    --arch <name>          覆盖架构自动识别（qwen3_5 / qwen4exp）
+    --backend <name>       cpu | hip | corex（默认读 COFFIN_BACKEND，否则 cpu）
+    --seed <N>             预留（当前采样器未使用）
 ```
 
-它启动时先轮询 `ping` 拿引擎信息（模型 id、路径、有没有视觉能力），连续三次失败就退出
-——带着空配置起 HTTP 服务只会把每个请求变成 500。可用的端点只有三个：
+### coffin-server（OpenAI 兼容）
 
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| GET | `/health`、`/healthz` | 转发 `ping`，引擎不通时回 503 |
-| GET | `/v1/models` | 直接用缓存状态回答，不碰引擎 |
-| POST | `/v1/chat/completions` | 非流式与 SSE 流式，带 `tool_calls` |
-
-```sh
-curl -s http://127.0.0.1:18080/health | python3 -m json.tool
-
-curl -s http://127.0.0.1:18080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"qwen35","messages":[{"role":"user","content":"用一句话介绍你自己"}]}'
+```powershell
+build/bin/coffin-server -m C:\models\qwen3.5-4b --host 127.0.0.1 --port 8080 --max-seq 8192 --backend cpu
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d `
+  '{"model":"qwen","messages":[{"role":"user","content":"你好"}],"stream":true}'
 ```
 
-图片走 OpenAI 的 `image_url` data URL，服务端解码成 PIL 再喂视觉塔。像素上限是显存和延迟
-的唯一真开关（默认 1 MP 约 1024 图像 token），见第 6 节的图像一组。
+路由：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（`stream: true` 走 SSE，
+支持 `image_url` data URL 多模态输入、tool_calls 流式增量、`stream_options.include_usage`、
+`tool_choice`、legacy `functions`、思考段分离与 reasoning_tokens 统计）。
+其它参数：`--backend`、`--quant/--no-quant`、`--prefix-cache/--no-prefix-cache`、`--num-blocks`、
+`--block-size`、`--max-num-seqs`、`--spec-k`、`--tp/--ep/--pp/--rank/--world`、
+`--default-max-tokens`、`--enable-thinking`、`--verbose`、`--no-vision`、`--vision-int8`、
+`--max-images`、`--max-image-bytes`、`--max-image-total-bytes`、`--max-decode-pixels`、
+`--image-min-pixels`、`--image-max-pixels`、`--max-seconds`。
 
-思考与工具调用跟 checkpoint 的对话模板走，不跟模型名走：qwen3.5（4B）和
-occamy 1.0（MoE）共用 Qwen3.5 那一族的线格式，模板来源却不同——前者写在
-`tokenizer_config.json`，后者是同目录的 `chat_template.jinja`，加载时统一补成
-`tokenizer.chat_template`。
+### coffin-quantize
 
-| 行为 | 契约 |
-| --- | --- |
-| 推理段 | 走 `reasoning_content`，与 `content` 同时流出；`usage.reasoning_tokens` 报落在推理段里的 token 数 |
-| 工具调用 | `<tool_call>` 转成结构化 `tool_calls`，`finish_reason` 为 `tool_calls`；推理段里写出来的调用不算 |
-| 参数类型 | 只认请求 `tools` 里声明的那一个：`{"type": "string"}` 的 `0755` 保持字符串，`integer` 才转数字 |
-| 流式一致性 | 把 `function.arguments` 的片段拼起来，与非流式返回的字符串逐字相同 |
-
-`--served-model-name` 不参与这些判断：同一个引擎既能服务 4B，也能服务 occamy 1.0，
-换模型不需要改外壳。
-
-## 5. 多卡
-
-多卡的约定是环境变量，不是新入口：`RANK` / `WORLD_SIZE` / `MASTER_ADDR` /
-`MASTER_PORT` 由 torch 的 `env://` 初始化读，`COFFIN_PARALLEL` 决定切分方式。
-
-| `COFFIN_PARALLEL` | 切什么 | 生成期能不能并发多条请求 |
-| --- | --- | --- |
-| `tp`（默认） | 张量并行，每层跨卡归约 | 能：归约走设备侧 P2P，gloo 只剩请求广播；P2P 没起来时自动退回串行 |
-| `pp` | 按层切分，段间走 UDP | 能 |
-| `ep` | 专家并行，每卡持全部层、只切专家 | 能（跨卡归约已搬到设备 P2P） |
-
-TP4 能并发的条件是：`COFFIN_TP_COLLECTIVE` 不是 `gloo`、world=4、启动自检通过
-（日志里 `[tp] p2p combine ready`）。自检失败会退回 CPU 归约，服务随之回到「一次生成
-独占广播循环」的老形态，`--max-num-seqs` 就只有 1 的效果。
-
-并发时四个 rank 的准入顺序由一条**提交门**保证：非 0 rank 的广播循环等这条请求真的
-进了本地调度器，才去收下一条广播。批组成因此在四张卡上一致；P2P 归约按轮次自旋等
-对端，某一端落后只是等，不会算错。
-
-TP 下的视觉塔是**每个 rank 完整一份**（不分片、视觉侧没有归约），所以产物里必须有
-`model.visual.*`：用 `tools/quant_disk.py --include-vision`。`--vision-int8` 与 TP
-互斥，加载器会直接拒绝。细节与验证方法见 `docs/TP4-BATCH-VISION.md`。
-
-现成脚本在 `tools/`，做的是同一件事：挑健康卡、错峰启动各 rank、等 socket、跑一组请求、收工。
-
-```sh
-OCCAMY_WORLD=2 bash tools/launch_occamy_ep.sh     # 先验两卡
-OCCAMY_WORLD=4 bash tools/launch_occamy_ep.sh
-bash tools/launch_occamy_tp4.sh
-bash tools/launch_occamy_pp.sh
+```powershell
+build/bin/coffin-quantize --input .\Qwen3.5-4B --output .\Qwen3.5-4B-int8 [--include-vision] [--shard-bytes N]
 ```
 
-`ep` 多两个前提：共享区必须在任何进程启动前建好（`COFFIN_EP_SHM`），因为 `EpShmReduce`
-只映射、不 ftruncate；各 rank 要错峰 4 秒启动，否则一起抢构建锁，后面的 rank 撞上连接超时。
-两条都写在 `tools/launch_occamy_ep.sh` 里。
+输出目录含 `quant_index.json` + `quant-000NN-of-000MM.safetensors`（可量化的 2-D 投影写成
+`<key>` int8 `[N, K]` 与 `<key>#scale` fp32 `[N]`，不可量化张量以 fp32 原样写入），并复制
+`config.json` 以及存在的 `tokenizer.json / tokenizer_config.json / generation_config.json` 等附属文件，
+使输出目录可直接被 `coffin-cli` / `coffin-server` 加载。
 
-`tp` / `pp` / `ep` 三者互斥；`pp`+`ep` 的形态只能是 PD 分离，不在这个入口里。
+### coffin-qwenimage / coffin-mossimage
 
-## 6. 开关怎么选
-
-运行时开关集中在 `entrypoints/cli/runtime.py`，按用途分四组。
-
-模型与显存
-
-| 开关 | 默认 | 什么时候动它 |
-| --- | --- | --- |
-| `--model` | `$ENGINE_MODEL` | 换 checkpoint；架构由它的 `config.json` 决定 |
-| `--max-seq` | 262144 | KV 池按窗口一次性分配，256k 大约 4.4 GB 显存（8 层 int8 全注意力） |
-| `--fp16` | 关（即 int8 权重） | 多花约 4 GiB、decode 更慢，换约 0.3% 更好的困惑度 |
-| `--num-blocks` | 0（按窗口推算） | 窗口拉长时显式调小；池是预分配的 |
-| `--no-vision` | 关（有视觉塔就加载） | 省 0.62 GiB；之后图片请求回 503 |
-
-前缀缓存与批
-
-| 开关 | 默认 | 说明 |
-| --- | --- | --- |
-| `--no-prefix-cache` | 开 | 关掉分页基数缓存；agent 反复重发自己的对话时这是最贵的一项 |
-| `--block-size` | 64 | KV 块粒度 |
-| `--snapshots` / `--snapshot-interval` | 8 / 2048 | 循环态快照预算与间隔，快照点就是后续请求能复用的接点 |
-| `--max-num-seqs` | 1 | 大于 1 才有批解码步；请求仍排队，调度器最多准入这么多。TP4 上还要求 P2P 归约可用（见第 5 节） |
-| `--prefill-quantum` | 2048 | 一个请求每步最多预填充多少 token，防止长 prompt 堵住短 prompt |
-
-投机解码
-
-| 开关 | 说明 |
-| --- | --- |
-| `--spec-k` | 每个投机步的草稿数，0 为关 |
-| `--spec-batch` | 批引擎里也投机，约 0.79x 一个普通批 decode 步（输出一致） |
-| `--spec-min-ctx` | 序列缓存够长才在批引擎里投机 |
-| `--spec-sparse-k` | 近似的批验证，只留每行 top-k 历史块；**输出不再保证一致** |
-
-图像
-
-| 开关 | 默认 | 说明 |
-| --- | --- | --- |
-| `--image-max-pixels` | 1048576 | 超了就在处理器里降采样 |
-| `--image-min-pixels` | 65536 | 放大后的最小尺寸，一张图至少 64 token |
-| `--max-images` | 4 | 单请求图片数（四张 1 MP 已近 4k 图像 token） |
-| `--max-image-bytes` | 8 MiB | 单图解码字节上限 |
-| `--vision-int8` | 关 | 视觉塔二维权重压到 int8，按 GEMM 逐个解量化；张量并行下不可用（视觉塔不分片） |
-
-后端与图
-
-| 开关 | 说明 |
-| --- | --- |
-| `--backend` | 只在带 `--serve` 的同进程里生效 |
-| `--no-graph` | 不重放捕获图、跑即时 decode。图回放不可信的后端只能这么选；声明不支持图的后端自动即时 |
-
-OpenAI 适配器侧的开关与它对应：`--default-max-tokens`（默认 8192）、
-`--max-decode-seconds`（默认 180 秒）、`--enable-thinking`、`--timeout`、`--max-images`、
-`--max-image-bytes`、`--max-image-total-bytes`。引擎是单流且没有取消通道，这两个默认值
-就是给「客户端不读了却不挂断」兜底的。
-
-## 7. 量化产物
-
-权重可以是原始 checkpoint（加载时量化），也可以是离线量化好的目录：后者省掉每次启动的量化开销，也让大模型不必在显存里先铺一份稠密副本，推荐使用 int8 量化进行推理部署。
-
-```sh
-python3 tools/quant_disk.py      --checkpoint $HOME/models/occamy-1.0 --out $HOME/models/occamy-1.0-W8A8-nk --include-vision
-python3 tools/quant_disk.py      --checkpoint $HOME/models/Qwen3.5-4B --out $HOME/models/Qwen3.5-4B-int8-nk
+```powershell
+build/bin/coffin-qwenimage -m .\Qwen-Image-2.1 --prompt "a red fox in snow" `
+    --size 1024x1024 --steps 4 --seed 7 --out fox.png [--image src.png] `
+    [--negative "blurry"] [--guidance 3.0]
+build/bin/coffin-mossimage -m .\MOSS-Image --prompt "a cat" `
+    --height 512 --width 512 --steps 20 --seed 7 --guidance 3.0 `
+    [--solver euler|multistep2] [--skip-layer 22] [--no-cfg-cache] `
+    [--no-vae] [--fake-text] `
+    [--verbose] [--device cpu] --out cat.png
 ```
 
-产物目录里有一份 `quant_index.json`（格式 `coffin-int8-nk-v1`，权重布局 `nk`：盘上
-`int8 [N, K]` + 每行一个 fp32 scale），加载时用 `--int8` 认它。`tools/launch_occamy_w8a8.sh`
-是完整链路示例：挑健康卡 → 量化到磁盘 → 回读校验每个源张量都在产物里 → 打印产物大小。校验那一
-步不要跳，漏张量的表现是权重看着齐了但输出不对。
+输出格式按 `--out` 扩展名选择 `.png`（内置 zlib stored 块 + CRC32/Adler32）或 `.ppm`。
+两者均有 `tests/fixtures/*_tiny` 小夹具可供冒烟（`coffin-qwenimage` 支持 tiny 端到端出图；
+`coffin-mossimage` 需要模型目录内带 `tokenizer/tokenizer.json`）。
 
-## 8. 文生图：MOSS-Image（纯 cxrt）
+## 作为 C++ 库嵌入
 
-生成链和 chat 链是两套入口。`models/mossimage` 是个**完全不 import torch** 的扩散引擎
-（Qwen3.5-9B 文本塔 + 42 层 DiT + FLUX.2 VAE，权重 bf16 常驻、VAE 全 fp32），只吃
-`cxrt`（ctypes 直调 libcudart）与 numpy：
+```cpp
+#include "coffin/engine.hpp"
+#include "coffin/model.hpp"
+#include "coffin/tokenizer.hpp"
+#include "coffin/backend_registry.hpp"
 
-```sh
-python3 -m models.mossimage.run --prompt "a photo of a corgi puppy on a sandy beach at sunset" \
-    --out corgi.png                       # 512² / 20 步二阶多步 / cfg 3.0
-python3 -m models.mossimage.run --prompt "..." --height 1024 --width 1024 --out big.png
+coffin::select_backend("cpu");          // 或 "hip" / "corex"
+
+coffin::EngineConfig cfg;
+cfg.model_dir = "path/to/model";
+cfg.max_seq = 4096;
+cfg.prefix_cache = true;
+cfg.finalize();
+
+auto model = coffin::create_model(cfg.model_dir, cfg.max_seq, /*quant=*/true);
+coffin::LLMEngine engine(cfg, std::move(model));
+engine.build();
+
+auto tok = coffin::Tokenizer::load(cfg.model_dir);
+auto prompt = tok.encode("你好", /*add_special=*/false);
+
+coffin::SamplingParams sp;
+sp.max_tokens = 128;
+sp.temperature = 0.0;  // greedy
+auto out = engine.generate(prompt, sp);
+std::string text = tok.decode(out, /*skip_special=*/true);
 ```
 
-模型默认指 `/data/home/2024240384035/coffin-work/models/MOSS-Image-SFT`（ModelScope
-`openmoss/MOSS-Image-SFT`），用 `--model` 改。512² 整进程约 24 s（采样 14.5 s、VAE
-0.7 s、装载 8.3 s），1024² 约 97 s。入口在开头和收尾各断言一次 `sys.modules` 里没有任何
-`torch*`，所以这条路径的 torch-free 是运行时保证，不是靠 grep。数值验收、踩过的坑与
-步时细节见 `docs/COREX-NO-TORCH.md` §8。
+更底层地，`coffin::Qwen35` / `coffin::Qwen4Exp` 实现 `coffin::Model`：
+`enable_paging()` → `forward(ForwardRequest{tokens, start_pos, row, slot_row})` → last-token logits，
+以及 `snapshot_linear_state()/restore_linear_state()`。
 
-要服务化就起这个（OpenAI Images 的形状，`/v1/images/generations`）：
+### 多模态（图像）接入
 
-```sh
-python3 -m entrypoints.cli.images --port 18100      # 默认 --keep auto（三块常驻）
-curl -s localhost:18100/v1/images/generations -H 'content-type: application/json' \
-    -d '{"prompt":"a corgi on a beach","size":"512x512","seed":7}' | jq -r '.data[0].b64_json' \
-    | base64 -d > corgi.png
-```
+C++ 侧的图像输入值类型在 `include/coffin/mm.hpp` / `include/coffin/mm_prep.hpp` / `include/coffin/image_io.hpp`
+（实现 `src/mm.cpp` / `src/mm_prep.cpp` / `src/image_io.cpp`），与 Python `utils/mm_input.py` 对齐。一个带图请求由以下部分描述：
 
-三块权重合计 24.4 GiB（文本塔 15139 MiB + DiT 9695 MiB + VAE 132 MiB），1024² 的
-激活峰值 28.1 GiB，32 GiB 的卡装得下，所以默认 `--keep auto` 落在三块常驻：一条请求
-只付采样的钱。采样默认是**二阶多步 20 步**（`--solver` / `--steps` 可改）：512² 一条
-15.2 s（采样 14.5 s + VAE 0.7 s + 编码 0.2 s），1024² 约 88 s；`quality=medium` 走 14 步
-是 10.9 s / 63 s，`quality=low` 走 12 步。优化前（Euler 28 步、逐请求装卸）是 41.8 s /
-146.7 s。一条请求里 `n` 张共用一次编码，DiT/VAE 也不重复装。
-`/v1/images/edits`、`variations` 不实现（没有图生图 encoder），`background=transparent`
-直接 400（VAE 没有 alpha 通道）。
+* `MMInput::embeds`：`[n_image_tokens, hidden]` 视觉塔嵌入（行主序），按 prompt 绝对位置排列；
+* `MMInput::positions`：`[3, prompt_len]` 三维 mRoPE 位置（T/H/W 三轴）；
+* `MMInput::rope_delta`：`max(pos)+1-prompt_len`，解码阶段旋转表下标叠加该偏移；
+* `MMInput::digest` / `MMInput::spans`：内容 digest 与每张图的绝对占位区间；
+* 辅助函数：`find_image_spans`、`mrope_positions`、`image_digest`、`media_id_for`、
+  `media_ids`、`make_mm`、`slice_embeds`、`mrope_cos_sin`、`expand_image_tokens`；
+  `pixel_values_from_rgb` / `grid_from_image` 与 `mm_prep` 请求级编排（data URL/Png/PPM 解码、
+  min/max pixels 缩放补边、归一化、Qwen35 视觉塔权重懒加载 → `MMInput`）。
 
-## 10. 排障
+`coffin-cli --image <path|data-url>`（可重复）与 `coffin-server` 的 OpenAI `image_url` data URL
+（数量/字节/像素限额校验，无视觉塔模型返回 503）均走同一预处理链路。
 
-| 症状 | 先看什么 |
-| --- | --- |
-| 任何脚本在 import 之后报符号错 | `MKL_THREADING_LAYER=GNU` 设了吗 |
-| 启动卡在编译、进程停在 `kfd_wait_on_events` | 有没有两个部署共享同一个 `TORCH_EXTENSIONS_DIR` |
-| 输出像是「模型不确定」 | `enable_paging()` 之后、`prefill()` 之前有没有 `assign_table` |
-| OOM 但窗口不长 | 启动横幅里的 `gpu_after_load=` 和 KV 池谁占的 |
-| HTTP 全 500 | 引擎 socket 通不通：`python3 -m entrypoints.cli.runtime --sock <path> ping` |
-| 慢十倍 | 启动横幅第二行是不是 `backend=reference` |
-| 权重加载后立刻 OOM | 预量化目录漏了 `--int8`，走了反量化路径 |
+调度语义：
+
+* `LLMEngine::add_request(token_ids, params, mm)` 准入带图请求；旧的两参重载行为不变
+  （等价于 `mm=nullptr` 的纯文本请求）。`Sequence` 持有一份不可变的 `MMInput`，抢占/恢复时随序列保留。
+* `ForwardRequest` 携带 `mm` 与 `rope_delta`；分块 prefill 时按绝对 prompt 位置切片嵌入与位置，
+  跨块边界的图像 token 注入、mRoPE 位置、rope_delta 与线性状态快照保持一致。
+* 前缀缓存键用 digest 派生的媒体 id 给块键加盐：两张占位 token 相同但内容不同的图片不会命中同一前缀。
+* `Qwen35` 前向在占位位置覆盖文本嵌入，全注意力层按三轴 mRoPE 旋转；无 mm 时走原一维 RoPE 路径，
+  逐位/数值不变。模型自带 `has_vision()` / `enable_vision()` / `image_embeds()`，可从 checkpoint 懒加载
+  `model.visual.*` 权重。`Qwen4Exp` 已接通 MM 文本侧占位注入、三维 mRoPE 与图像嵌入；视觉塔前向见
+  `Qwen4Exp` 的视觉塔接口。
+* 引擎支持 `max_num_seqs>1` 的按序列行隔离（`BlockManager::attach(..., rows)` + `Sequence.row`），
+  采样支持 `SamplingParams.seed`（0 为随机）与最近 1024 token 的 presence penalty 窗口；
+  投机解码仅在贪心采样（temperature<=0）且上下文长度满足阈值时启用。
+* 投机解码（`spec_k>0`）需要单流与带 `mtp.*` 的 checkpoint；带图请求在投机开启时自动退回普通解码。
+  批量投机、MTP 与 TP/EP/PP 叠加、多 microbatch 流水暂未实现。
+
+### 分布式并行（TP / EP / PP）
+
+`ParallelConfig` 中 `world == tp * ep * pp`，rank 分解为 `tp_rank = rank % tp`、
+`ep_rank = (rank / tp) % ep`、`pp_rank = rank / (tp * ep)`。模型构建按拓扑切分权重：
+TP 切线性层输出/输入维与注意力头、EP 按专家号切 routed experts（shared expert 全复制）、
+PP 按层区间切 stage 并在前向用 `relay_send/relay_recv` 接力激活。
+
+* 库内测试可使用 `CommWorld` 起每个 rank 一个线程，线程内 `set_current_comm(&world.context(r))` 后
+  构建/前向 `Qwen35(dir, max_seq, quant, rows, cfgs[r])`；集合通信默认进程内线程总线，带 30s 超时与错误传播。
+* 单维与组合拓扑（纯 TP/EP/PP、TP×EP、TP×PP、EP×PP、TP×EP×PP）在 CPU tiny 夹具上与单卡数值对齐（1e-4）。
+* 已知限制：仅 Qwen3.5 接入并行（Qwen4-Exp 会明确报错）；通信层尚无跨进程 socket 实现，
+  CLI/server 的并行参数用于配置/校验，多 rank 实际运行需嵌入 `CommWorld` 提供线程通信上下文
+  （单进程直接以 world>1 前向会明确报错）；PP 为单 chunk 顺序接力，无多 microbatch 流水；
+  MTP 草稿头在 TP/PP 下会明确拒绝而非静默算错。
+
+已知限制：
+
+* 图像解码仅支持 PNG（stored deflate）与 PPM P6；WebP/JPEG/BMP 在协议校验层会报
+  `unsupported image format`。图像缩放在 C++ 侧用双线性（Python 参考用 PIL BICUBIC）。
+* mRoPE 频率分段取配置值或默认 `(11,11,10)`；checkpoint 的自定义 `mrope_section` 会被模型读取。
+
+## 与 Python 实现的数值口径差异
+
+* C++ 全部使用 **fp32 激活**计算；Python 参考后端用 bf16 激活。算子级误差约 1e-5~1e-4，
+  端到端 logits 误差约 1e-2 量级；tiny golden 测试逐 token/逐元素对齐参考实现。
+* KV cache 的 int8 量化、int8-nk 权重、采样与调度语义与 Python 保持一致。
+* `coffin-quantize` 的量化策略比 Python 更保守（embed_tokens / lm_head / norm / conv1d / visual /
+  路由门保持稠密），dense 张量在预量化目录里以 f32 存储。
+* 扩散模型的 tiny golden 由等价参考脚本生成并逐元素对拍（1e-3~1e-5 容差）；真实大权重联调现状与
+  集群复现脚本见 [`docs/IMAGE-REAL-BENCH.md`](docs/IMAGE-REAL-BENCH.md)。
+
+## 测试
+
+`build/bin/coffin-tests`（可传子串过滤，如 `coffin-tests MossImage`）当前包含 **225** 条用例：
+核心/JSON/dtype/tensor、全部 CPU 算子（对照 Python golden）、safetensors/int8 量化/权重加载（含多分片
+`index.json` 与前缀别名）、分页 KV 缓存/基数树/块管理、LLMEngine 调度与采样（含多行隔离、seed、1024 惩罚窗口、
+调度公平性/抢占）、Qwen3.5 稠密/MoE/Vision（独立塔 + 模型内集成）/MTP（golden）、
+多模态输入辅助函数与图像 IO/预处理/占位展开、引擎端到端（注入区分、分块/整段一致、digest 前缀隔离、重复一致、纯文本回归）、
+投机解码校验闭环（Qwen3.5/Qwen4-Exp 调度，贪心一致性、温度守卫）、TP/EP/PP 配置/集合通信/单维与组合数值等价、
+Qwen4-Exp（golden + PLE/QSA/视觉塔冒烟）、Qwen-Image（视觉塔/i2i/文本/VAE/DiT golden）与 MOSS-Image
+（golden + 端到端小图 + 层跳过/二阶采样/CFG 路径 + fake-text/no-vae 等新特性）、
+分词/对话协议/OpenAI 路由（流式分片/工具调用/多模态）、后端选择。
+
+## 许可证
+
+本项目以 [MIT License](LICENSE) 开源，Copyright (c) 2026 MuWinds。

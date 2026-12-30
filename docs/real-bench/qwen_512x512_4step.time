@@ -1,0 +1,23 @@
+	Command being timed: "/data/home/2024240384035/coffin-work/qwenfast1/coffin/cpp/build/bin/coffin-qwenimage -m /data/home/2024240384035/coffin-work/models/Qwen-Image-2.1 --prompt a red fox in snow --size 512x512 --steps 4 --seed 7 --out /data/home/2024240384035/coffin-work/qwenfast1/bench_out/qwenimage.png"
+	User time (seconds): 280280.21
+	System time (seconds): 61.65
+	Percent of CPU this job got: 7155%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 1:05:17
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 123511824
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 10
+	Minor (reclaiming a frame) page faults: 3754722
+	Voluntary context switches: 299417
+	Involuntary context switches: 180142
+	Swaps: 0
+	File system inputs: 13804600
+	File system outputs: 1552
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

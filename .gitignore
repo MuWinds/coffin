@@ -38,3 +38,14 @@ __pycache__/
 .tmp_*.py
 .cleanup_*.py
 
+
+# C++ build artifacts
+build/
+build-*/
+*.obj
+*.o
+*.exe
+.cache/
+compile_commands.json
+CTestTestfile.cmake
+Testing/

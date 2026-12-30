@@ -1,0 +1,13 @@
+{
+  "bos_token": "<|endoftext|>",
+  "eos_token": {
+    "content": "<|im_end|>",
+    "lstrip": false,
+    "rstrip": false,
+    "normalized": false,
+    "single_word": false
+  },
+  "pad_token": "<|endoftext|>",
+  "token_class": "Encode",
+  "chat_template": "builtin-qwen-chatml"
+}

@@ -1,41 +1,46 @@
 // @file attn_reduce.cuh
-// @brief 块内归约：``block_reduce``。被 ``attn.cuh`` 与 ``attn_slice.cuh`` 共用。
-//
-// Module: coffin/backends/corex/kernels（设备侧）。这两个使用方共用同一份实现，因为
-// 归约的**顺序**决定了结果：attn 的在线 softmax 把 ``lsum`` 按块累进来，写方和读方
-// 若用了不同的结合顺序，长序列上会算出最后一个 token 的分布差别，而形状检查看不见。
+// @brief 注意力与量化共用的 block 归约：warp 内 shuffle + 跨 warp 共享内存树。
 //
 // Constraints:
-//   * 块大小必须是 2 的幂：循环从 ``blockDim.x >> 1`` 起对半砍，192 线程的块会在
-//     96/48/24/12/6/3 之后丢掉尾巴。使用方因此都按行宽定块大小（``kv_quant_threads``）。
-//   * ``red`` 是调用方给的共享内存，长度不小于 ``blockDim.x``；两个使用方都取
-//     ``extern __shared__ float red[]``。
-//   * 归约后所有通道都能读到结果，所以调用方不必再广播一次。
-//   * 每次调用内部自带屏障；调用方在写入 ``red`` 之前**不能**有未完成的依赖。
+//   * blockDim.x 必须为 2 的幂且 <= 1024；所有调用方通过 pow2 helper 取线程数。
+//   * 本部件实测 __shfl_down_sync 按 32 通道工作（见 gemv.cuh）。
 
 #ifndef COFFIN_ATTN_REDUCE_DEVICE_INC
 #define COFFIN_ATTN_REDUCE_DEVICE_INC
 
 #include <cuda_runtime.h>
 
-// @brief 把 ``val`` 在整块内归约，结果对块内所有通道可见。
-//
-// @param val    本通道的值。
-// @param red    共享内存暂存，长度 >= ``blockDim.x``。
-// @param is_max ``true`` 取最大（amax），``false`` 求和。
-// @return 归约结果，每个通道拿到同一个值。
+__device__ __forceinline__ float warp_reduce_op(float val, bool is_max) {
+  for (int off = 16; off > 0; off >>= 1) {
+    const float other = __shfl_down_sync(0xffffffffu, val, off);
+    val = is_max ? fmaxf(val, other) : (val + other);
+  }
+  return val;
+}
+
 __device__ __forceinline__ float block_reduce(float val, float* red, bool is_max) {
-    const int t = (int)threadIdx.x;
-    const int n = (int)blockDim.x;
-    red[t] = val;
-    __syncthreads();
-    for (int off = n >> 1; off > 0; off >>= 1) {
-        if (t < off) {
-            red[t] = is_max ? fmaxf(red[t], red[t + off]) : (red[t] + red[t + off]);
-        }
-        __syncthreads();
-    }
-    return red[0];
+  const int t = static_cast<int>(threadIdx.x);
+  const int nt = static_cast<int>(blockDim.x);
+  const int lane = t & 31;
+  const int wid = t >> 5;
+  const int nwarps = (nt + 31) >> 5;
+
+  val = warp_reduce_op(val, is_max);
+  if (nwarps == 1) {
+    // 单 warp：把 lane 0 结果广播给全块，零 __syncthreads()。
+    return __shfl_sync(0xffffffffu, val, 0);
+  }
+  if (lane == 0) red[wid] = val;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < nwarps) ? red[lane] : (is_max ? -1e30f : 0.f);
+    v = warp_reduce_op(v, is_max);
+    if (lane == 0) red[0] = v;
+  }
+  __syncthreads();
+  const float total = red[0];
+  __syncthreads();
+  return total;
 }
 
 #endif  // COFFIN_ATTN_REDUCE_DEVICE_INC
