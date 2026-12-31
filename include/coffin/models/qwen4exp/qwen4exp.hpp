@@ -108,6 +108,7 @@ struct Qwen4ExpConfig {
     int temporal_patch_size = 2;
     int out_hidden_size = 0;
     int num_position_embeddings = 0;
+    float layer_norm_eps = 1e-6f;
     double rope_theta = 10000.0;
     std::string rope_type = "axial";
     bool present = false;

@@ -1,4 +1,4 @@
-// Coffin.cpp -- 零依赖图像解码与预处理实现（对应 Python serving 图像前端）。
+// Coffin.cpp -- 图像解码与预处理实现（对应 Python serving 图像前端）。
 
 #include "coffin/image_io.hpp"
 
@@ -7,9 +7,14 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <unordered_set>
+
+#ifdef COFFIN_HAVE_ZLIB
+#include <zlib.h>
+#endif
 
 namespace coffin {
 
@@ -33,49 +38,73 @@ std::string lower(std::string s) {
   return s;
 }
 
-// 逆 zlib stored 块（与 qwenimage 编写器配套），不解 DEFLATE 压缩块。
-std::vector<unsigned char> zlib_unstore(const std::vector<unsigned char>& z) {
-  if (z.size() < 2) throw std::runtime_error("png: truncated zlib stream");
+// IHDR and the pixel limit bound the output even for highly compressed input.
+std::vector<unsigned char> inflate_png(const std::vector<unsigned char>& z, size_t expected) {
+  if (z.size() < 6) throw std::runtime_error("png: truncated zlib stream");
+#ifdef COFFIN_HAVE_ZLIB
+  if (expected > std::numeric_limits<uLongf>::max() || z.size() > std::numeric_limits<uLong>::max())
+    throw std::runtime_error("png: zlib stream too large");
+  std::vector<unsigned char> raw(expected);
+  uLongf size = static_cast<uLongf>(expected);
+  if (uncompress(raw.data(), &size, z.data(), static_cast<uLong>(z.size())) != Z_OK ||
+      size != expected)
+    throw std::runtime_error("png: invalid zlib stream or scanline length");
+#else
+  // The built-in PNG writers emit stored blocks followed by an Adler-32 trailer.
   size_t p = 2;
   std::vector<unsigned char> raw;
-  while (p < z.size()) {
+  const size_t end = z.size() - 4;
+  for (;;) {
+    if (end - p < 5) throw std::runtime_error("png: truncated deflate block");
     unsigned char b = z[p++];
-    if ((b & 0x06) != 0) throw std::runtime_error("png: only stored deflate blocks supported");
-    size_t len = static_cast<unsigned char>(z[p]) | (static_cast<unsigned char>(z[p + 1]) << 8);
-    p += 2;
-    p += 2;  // NLEN
-    size_t avail = z.size() - p;
-    if (len > avail) len = avail;
+    if ((b & 0x06) != 0) throw std::runtime_error("png: compressed input requires a build with zlib");
+    size_t len = z[p] | (z[p + 1] << 8);
+    size_t nlen = z[p + 2] | (z[p + 3] << 8);
+    p += 4;
+    if ((len ^ nlen) != 0xffff || len > end - p || len > expected - raw.size())
+      throw std::runtime_error("png: invalid stored block length");
     raw.insert(raw.end(), z.begin() + p, z.begin() + p + len);
     p += len;
     if (b & 1) break;
   }
+  if (raw.size() != expected || p != end) throw std::runtime_error("png: invalid scanline length");
+#endif
   return raw;
 }
 
 // PNG 解码：8-bit、filter 0/Sub/Up/Average/Paeth，灰度/RGB/RGBA/灰度alpha。
 ImageData decode_png(const std::vector<unsigned char>& raw, int max_decode_pixels) {
-  if (raw.size() < 8 || std::memcmp(raw.data() + 1, "PNG", 3) != 0) {
+  if (raw.size() < 8 || std::memcmp(raw.data(), "\x89PNG\r\n\x1a\n", 8) != 0) {
     throw std::runtime_error("unsupported image format: not a PNG");
   }
   size_t p = 8;
   int w = 0, h = 0, bit_depth = 0, color_type = 0;
   std::vector<unsigned char> idat;
-  while (p + 8 <= raw.size()) {
+  bool have_end = false;
+  while (raw.size() - p >= 12) {
     uint32_t len = (uint32_t(raw[p]) << 24) | (uint32_t(raw[p + 1]) << 16) |
                    (uint32_t(raw[p + 2]) << 8) | raw[p + 3];
+    if (len > raw.size() - p - 12) throw std::runtime_error("png: truncated chunk");
     std::string type(raw.begin() + p + 4, raw.begin() + p + 8);
     const unsigned char* data = raw.data() + p + 8;
     if (type == "IHDR") {
+      if (p != 8 || len != 13 || data[0] >= 128 || data[4] >= 128)
+        throw std::runtime_error("png: invalid IHDR");
+      if (data[10] || data[11] || data[12])
+        throw std::runtime_error("png: unsupported compression, filter or interlace method");
       w = (data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3];
       h = (data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7];
       bit_depth = data[8];
       color_type = data[9];
     } else if (type == "IDAT") {
       idat.insert(idat.end(), data, data + len);
+    } else if (type == "IEND") {
+      have_end = len == 0;
+      break;
     }
-    p += 8 + len + 4;
+    p += size_t{12} + len;
   }
+  if (!have_end) throw std::runtime_error("png: missing or invalid IEND");
   if (w <= 0 || h <= 0) throw std::runtime_error("png: invalid dimensions");
   if (static_cast<int64_t>(w) * h > max_decode_pixels) {
     throw std::runtime_error("image exceeds decode pixel limit");
@@ -91,7 +120,11 @@ ImageData decode_png(const std::vector<unsigned char>& raw, int max_decode_pixel
     default: throw std::runtime_error("png: unsupported color type");
   }
 
-  std::vector<unsigned char> raw_scan = zlib_unstore(idat);
+  const uint64_t scan_size = (uint64_t(w) * ch + 1) * h;
+  if (scan_size > std::numeric_limits<size_t>::max() ||
+      uint64_t(w) * h * 3 > std::numeric_limits<size_t>::max())
+    throw std::runtime_error("png: image too large");
+  const auto raw_scan = inflate_png(idat, static_cast<size_t>(scan_size));
   const size_t row_bytes = static_cast<size_t>(w) * ch;
   ImageData img;
   img.width = w;
@@ -103,7 +136,6 @@ ImageData decode_png(const std::vector<unsigned char>& raw, int max_decode_pixel
   std::vector<unsigned char> cur(row_bytes, 0);
   for (int y = 0; y < h; ++y) {
     size_t row_off = y * (1 + row_bytes);
-    if (row_off >= raw_scan.size()) throw std::runtime_error("png: truncated scanline");
     unsigned char filt = raw_scan[row_off];
     std::copy(raw_scan.begin() + row_off + 1,
               raw_scan.begin() + row_off + 1 + row_bytes, cur.begin());
@@ -131,13 +163,11 @@ ImageData decode_png(const std::vector<unsigned char>& raw, int max_decode_pixel
     }
     for (int x = 0; x < w; ++x) {
       unsigned char r = 0, g = 0, b = 0;
-      if (ch == 1) {
-        r = g = b = cur[x];
-      } else if (ch == 3) {
-        r = cur[x * 3]; g = cur[x * 3 + 1]; b = cur[x * 3 + 2];
+      const size_t offset = static_cast<size_t>(x) * ch;
+      if (ch <= 2) {
+        r = g = b = cur[offset];
       } else {
-        // 4: 灰度+alpha；6: RGBA；alpha 直接丢弃。
-        r = cur[x * ch]; g = cur[x * ch + 1]; b = cur[x * ch + (ch == 4 ? 0 : 2)];
+        r = cur[offset]; g = cur[offset + 1]; b = cur[offset + 2];
       }
       size_t dst = (static_cast<size_t>(y) * w + x) * 3;
       img.pixels[dst] = r;

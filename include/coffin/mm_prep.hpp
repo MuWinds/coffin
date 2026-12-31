@@ -14,6 +14,8 @@
 
 namespace coffin {
 
+class Qwen4Exp;
+
 struct PreparedMM {
   std::shared_ptr<MMInput> mm;       // 纯文本请求为空
   std::vector<int> prompt_ids;      // 占位符展开后的 prompt token
@@ -29,6 +31,11 @@ struct PreparedMM {
 // @param vision_int8: 视觉塔 2D 权重是否保留 int8（对齐 Python ``--vision-int8``）。
 // @throws std::runtime_error: 无视觉塔、解码失败或几何不一致。
 PreparedMM prepare_request_mm(const std::vector<ImagePart>& images, Qwen35& model,
+                              const Tokenizer& tok, std::vector<int> prompt_ids,
+                              const ServerLimits& limits, bool vision_int8 = false);
+
+// Qwen4-Exp / Qwen4-35B-A3B overload (same semantics, q4exp::VisionConfig).
+PreparedMM prepare_request_mm(const std::vector<ImagePart>& images, Qwen4Exp& model,
                               const Tokenizer& tok, std::vector<int> prompt_ids,
                               const ServerLimits& limits, bool vision_int8 = false);
 

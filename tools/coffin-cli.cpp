@@ -9,6 +9,7 @@
 #include "coffin/model.hpp"
 #include "coffin/protocol.hpp"
 #include "coffin/models/qwen35/qwen35.hpp"
+#include "coffin/models/qwen4exp/qwen4exp.hpp"
 #include "coffin/server.hpp"
 #include "coffin/tokenizer.hpp"
 #include "coffin/backend_registry.hpp"
@@ -337,11 +338,18 @@ coffin::PreparedMM prepare_cli_mm(const std::vector<coffin::ImagePart>& images,
     throw std::runtime_error("this server was started with --no-vision: image inputs are disabled");
   }
   coffin::Qwen35* q = dynamic_cast<coffin::Qwen35*>(&engine.model_ref());
-  if (!q || !q->has_vision()) {
-    throw std::runtime_error("this server cannot serve images (no vision tower was loaded; see --no-vision)");
-  }
+  coffin::Qwen4Exp* q4 = dynamic_cast<coffin::Qwen4Exp*>(&engine.model_ref());
   coffin::ServerLimits limits;
-  return coffin::prepare_request_mm(images, *q, tok, prepared.prompt_ids, limits, vision_int8);
+  if (q && q->has_vision()) {
+    return coffin::prepare_request_mm(images, *q, tok, prepared.prompt_ids, limits,
+                                      vision_int8);
+  }
+  if (q4 && q4->has_vision()) {
+    return coffin::prepare_request_mm(images, *q4, tok, prepared.prompt_ids, limits,
+                                      vision_int8);
+  }
+  throw std::runtime_error(
+      "this server cannot serve images (no vision tower was loaded; see --no-vision)");
 }
 
 }  // namespace

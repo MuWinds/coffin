@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -219,6 +220,52 @@ struct Qwen4DeviceLayer {
   Qwen4ExpertW4Ref experts_w4;
 };
 
+struct Qwen4VisionLayerWeights {
+  const float* n1w = nullptr;
+  const float* n1b = nullptr;
+  const float* n2w = nullptr;
+  const float* n2b = nullptr;
+  const float* qkv_w = nullptr;
+  const float* qkv_b = nullptr;
+  const float* proj_w = nullptr;
+  const float* proj_b = nullptr;
+  const float* fc1_w = nullptr;
+  const float* fc1_b = nullptr;
+  const float* fc2_w = nullptr;
+  const float* fc2_b = nullptr;
+};
+
+// Qwen4-Exp 视觉塔设备常驻执行器权重描述（f32 主机指针，生命周期由模型持有）。
+struct Qwen4VisionSpec {
+  bool enabled = false;
+  int depth = 0;
+  int hidden = 0;
+  int intermediate = 0;
+  int num_heads = 0;
+  int head_dim = 0;
+  int in_channels = 3;
+  int patch_size = 16;
+  int temporal_patch_size = 2;
+  int spatial_merge_size = 2;
+  int merge_unit = 0;
+  int patch_dim = 0;
+  int num_position_embeddings = 0;
+  int num_grid_per_side = 0;
+  int out_hidden_size = 0;
+  float layer_norm_eps = 1e-6f;
+  float rope_theta = 10000.0f;
+  const float* patch_w = nullptr;    // [hidden, patch_dim]
+  const float* patch_b = nullptr;    // [hidden]
+  const float* pos_embed = nullptr;  // [num_position_embeddings, hidden]
+  std::vector<Qwen4VisionLayerWeights> layers;
+  const float* mnorm_w = nullptr;
+  const float* mnorm_b = nullptr;
+  const float* mfc1_w = nullptr;
+  const float* mfc1_b = nullptr;
+  const float* mfc2_w = nullptr;
+  const float* mfc2_b = nullptr;
+};
+
 struct Qwen4DeviceSpec {
   int hidden = 0;
   int vocab = 0;
@@ -252,6 +299,7 @@ struct Qwen4DeviceSpec {
   std::vector<int64_t> experts_gu_w4_off, experts_gu_gs_off;
   std::vector<int64_t> experts_dn_w4_off, experts_dn_gs_off;
   std::vector<Qwen4DeviceLayer> layers;
+  Qwen4VisionSpec vision;
 };
 
 class Qwen4DeviceRunner {
@@ -260,6 +308,14 @@ class Qwen4DeviceRunner {
   // ple_emb_bf16: [T, ple_dim] BF16 host buffer gathered from mmap'd host ngram shards (nullable if no PLE).
   virtual VerifyResult run(const ForwardRequest& req, int keep, bool want_hidden,
                            const uint16_t* ple_emb_bf16) = 0;
+  // 视觉塔设备执行器（q4pack + CoreX）：把一批图像 patch 张量编码成 [Σtokens, hidden]。
+  virtual bool has_device_vision() const { return false; }
+  virtual std::vector<float> vision_forward(const std::vector<float>& pixel_values,
+                                            const std::vector<int>& grid_thw) {
+    (void)pixel_values;
+    (void)grid_thw;
+    throw std::runtime_error("device vision not supported by this runner");
+  }
   virtual void reset_all() = 0;
   virtual void reset_row(int row) = 0;
   virtual void mark_kv_dirty() = 0;
@@ -294,6 +350,11 @@ class Qwen4DeviceRunner {
 
 std::unique_ptr<Qwen4DeviceRunner> create_corex_qwen4_runner(
     Backend& b, const Qwen4DeviceSpec& spec, std::string* err);
+
+// CoreX f32 视觉塔直接执行入口（测试 / 离线视觉编码；权重由调用方持有）。
+std::vector<float> corex_vision_forward(Backend& b, const Qwen4VisionSpec& spec,
+                                        const std::vector<float>& pixel_values,
+                                        const std::vector<int>& grid_thw);
 
 // MOSS-Image 设备常驻执行器接口（直接流式加载原始 safetensors 到 BI-V100 显存）
 struct MossImageRunTiming {

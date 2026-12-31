@@ -618,6 +618,11 @@ int coffin_hc_inject_f32(const void* h_f32, const void* prev_xn_f32,
                          void* stream, char* err, int errlen);
 
 // MoE router + shared expert
+// Single-token Qwen4 router only (E=256, H=2048, K=8). Row-major BF16 or F32 weights.
+int coffin_q4_router_top8_decode(
+    const void* router_w, int weights_bf16, const void* x_f32, void* logits_f32,
+    void* sel_i32, void* wgt_f32, int norm_topk, void* stream, char* err, int errlen);
+
 int coffin_moe_router_topk_f32(const void* router_w_f32, const void* x_f32,
                                void* logits_f32, void* sel_i32, void* wgt_f32,
                                int T, int E, int H, int top_k, int norm_topk,
@@ -788,6 +793,14 @@ int coffin_conv_delta_rms_gated_sig_f16_decode(
     const void* conv_state_in, void* conv_state_out,
     void* rec_state, const void* norm_w, const void* z,
     void* out_f16, float qscale, int rep, int nv, int dk, int dv,
+    int kdim, float eps, void* stream, char* err, int errlen);
+
+int coffin_conv_delta_rms_gated_sig_bf16_decode(
+    const void* conv_w, const void* qkv, const void* b, const void* a,
+    const void* neg_expA, const void* dt_bias,
+    const void* conv_state_in, void* conv_state_out,
+    void* rec_state, const void* norm_w, const void* z,
+    void* out_bf16, float qscale, int rep, int nv, int dk, int dv,
     int kdim, float eps, void* stream, char* err, int errlen);
 
 int coffin_dequant_w4g128_batch_to_f16(const void* w4_base, const void* gs_base,
@@ -974,6 +987,22 @@ int coffin_gemv_w4_mrow(const void* w4, const void* gs, const void* xh,
 int coffin_gemm_i8_bf16x_m(const void* wtn, const void* x_bf16, const void* scale,
                             void* y_f32, long long N, long long K, int rows,
                             void* stream, char* err, int errlen);
+
+// Qwen4-Exp vision tower (f32) kernels
+int coffin_vision_layernorm_f32(const void* x, const void* w, const void* b, void* y,
+                                int rows, int cols, float eps, void* stream, char* err,
+                                int errlen);
+int coffin_vision_gelu_f32(const void* x, void* y, long long n, int mode, void* stream,
+                           char* err, int errlen);
+int coffin_vision_qkv_rope_f32(const void* qkv, const void* cos_t, const void* sin_t,
+                               void* q_out, void* k_out, void* v_out, int rows, int nh,
+                               int hd, float qscale, void* stream, char* err,
+                               int errlen);
+int coffin_vision_heads_to_tokens_f32(const void* src, void* dst, int N, int nh, int hd,
+                                      void* stream, char* err, int errlen);
+int coffin_vision_overwrite_embed_f32(void* x, const void* embeds, int local_start,
+                                      int count, int embed_row_start, int H, int hc,
+                                      void* stream, char* err, int errlen);
 
 #ifdef __cplusplus
 }  // extern "C"

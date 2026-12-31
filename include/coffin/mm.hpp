@@ -143,21 +143,27 @@ void mrope_cos_sin(int64_t t, int64_t h, int64_t w, const float* inv_freq, int h
 // 最小图像前端（可选；调用方也可直接传入 embeddings）
 
 // 由解码后的 RGB 像素切 patch 并按 Qwen 视觉标准归一化，返回 ``[n_patches, patch_dim]``
-// 行优先，顺序与视觉塔 ``forward(pixel_values, grid_thw)`` 期望一致。
+// 行优先，顺序与视觉塔 ``forward(pixel_values, grid_thw)`` 期望一致：
+//   * 每行内部布局 ``(C, T, ph, pw)``，静态图的时间维把同一帧复制 ``temporal_patch_size``
+//     次（与 Qwen processor / PatchEmbed Conv3d 一致）；
+//   * 行序是 merge 块顺序 ``(block_row, block_col, intra_r, intra_c)``，当
+//     ``spatial_merge_size == 1`` 时退化为普通行主序。
 //
 // 注意：这里只做整图切片 + 归一化；按长宽比 resize / 补边 / 多帧堆叠等预处理仍在
-// processor 侧完成。尺寸必须是 ``patch_size``、``temporal_patch_size`` 的整数倍。
+// processor 侧完成。尺寸必须是 ``patch_size``、``spatial_merge_size`` 的整数倍。
 //
 // @param rgb: HWC 像素缓冲（RGB 三通道）。
 // @param width/height: 图像宽高（像素）。
 // @param channels: 通道数（必须为 3）。
 // @param patch_size: 空间 patch 边长。
-// @param temporal_patch_size: 时间 patch 边长（静态图取 1）。
+// @param temporal_patch_size: 时间 patch 边长（静态图取 1；真实 Qwen 配置为 2）。
+// @param spatial_merge_size: 2x2 合并边长，决定行序。
 // @return 展平的 patch 张量。
-// @throws std::runtime_error: 通道不符或尺寸不被 patch 整除。
+// @throws std::runtime_error: 通道不符或尺寸不被 patch/merge 整除。
 std::vector<float> pixel_values_from_rgb(const unsigned char* rgb, int width, int height,
                                          int channels, int patch_size,
-                                         int temporal_patch_size);
+                                         int temporal_patch_size,
+                                         int spatial_merge_size = 1);
 
 // 由图像尺寸得到单帧网格 ``(t, h, w)``，t 恒为 1；h/w 为 patch 网格行列数。
 std::vector<int> grid_from_image(int width, int height, int patch_size,

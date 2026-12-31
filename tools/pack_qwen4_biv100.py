@@ -357,6 +357,50 @@ def main():
             }
             print(f"  PLE shards={len(shards)}, total_rows={row_cur}, dim={shards[0]['dim']}", flush=True)
 
+    # Vision tower (model.visual.* -> visual.* F32). Packed only when the
+    # checkpoint has both vision_config and visual weights.
+    vc_cfg = cfg_raw.get("vision_config")
+    if not isinstance(vc_cfg, dict):
+        vc_cfg = tc.get("vision_config")
+    vis_prefix = None
+    for cand in ("model.visual.", "model.language_model.visual.", "visual."):
+        if reader.has(cand + "patch_embed.proj.weight"):
+            vis_prefix = cand
+            break
+    if isinstance(vc_cfg, dict) and vis_prefix is not None:
+        depth = int(vc_cfg.get("depth", 0))
+        print(f"[vision] packing {depth} ViT blocks (prefix={vis_prefix})...", flush=True)
+        pw = reader.read_f32(vis_prefix + "patch_embed.proj.weight")
+        write_f32("visual.patch_w", pw.reshape(pw.shape[0], -1))
+        write_f32("visual.patch_b", reader.read_f32(vis_prefix + "patch_embed.proj.bias"))
+        write_f32("visual.pos_embed", reader.read_f32(vis_prefix + "pos_embed.weight"))
+        for bi in range(depth):
+            vp = vis_prefix + f"blocks.{bi}."
+            op = f"visual.l{bi}."
+            write_f32(op + "n1w", reader.read_f32(vp + "norm1.weight"))
+            write_f32(op + "n1b", reader.read_f32(vp + "norm1.bias"))
+            write_f32(op + "n2w", reader.read_f32(vp + "norm2.weight"))
+            write_f32(op + "n2b", reader.read_f32(vp + "norm2.bias"))
+            write_f32(op + "qkv_w", reader.read_f32(vp + "attn.qkv.weight"))
+            write_f32(op + "qkv_b", reader.read_f32(vp + "attn.qkv.bias"))
+            write_f32(op + "proj_w", reader.read_f32(vp + "attn.proj.weight"))
+            write_f32(op + "proj_b", reader.read_f32(vp + "attn.proj.bias"))
+            write_f32(op + "fc1_w", reader.read_f32(vp + "mlp.linear_fc1.weight"))
+            write_f32(op + "fc1_b", reader.read_f32(vp + "mlp.linear_fc1.bias"))
+            write_f32(op + "fc2_w", reader.read_f32(vp + "mlp.linear_fc2.weight"))
+            write_f32(op + "fc2_b", reader.read_f32(vp + "mlp.linear_fc2.bias"))
+        write_f32("visual.mnorm_w", reader.read_f32(vis_prefix + "merger.norm.weight"))
+        write_f32("visual.mnorm_b", reader.read_f32(vis_prefix + "merger.norm.bias"))
+        write_f32("visual.mfc1_w", reader.read_f32(vis_prefix + "merger.linear_fc1.weight"))
+        write_f32("visual.mfc1_b", reader.read_f32(vis_prefix + "merger.linear_fc1.bias"))
+        write_f32("visual.mfc2_w", reader.read_f32(vis_prefix + "merger.linear_fc2.weight"))
+        write_f32("visual.mfc2_b", reader.read_f32(vis_prefix + "merger.linear_fc2.bias"))
+        manifest["vision"] = {
+            "depth": depth,
+            "hidden_size": int(vc_cfg.get("hidden_size", 0)),
+            "out_hidden_size": int(vc_cfg.get("out_hidden_size", 0)),
+        }
+
     df.close()
     print(f"  dense.bin size = {d_off/1e9:.3f} GB ({time.time()-t0:.1f}s)", flush=True)
 

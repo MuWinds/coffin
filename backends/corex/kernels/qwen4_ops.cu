@@ -1374,6 +1374,83 @@ __global__ void dequant_w4g128_batch_to_f16_kernel(
   dst[3] = __hmul2(__hadd2(*reinterpret_cast<__half2*>(&u3), h_bias), g2);
 }
 
+// Keep the original four FMA chains and the order of the 32-lane sum.
+// One block per expert. Each warp runs one chain over 16 strides of 128.
+template <typename W>
+__global__ void router_logits_decode_kernel(const W* __restrict__ w,
+                                            const float* __restrict__ x,
+                                            float* __restrict__ y) {
+  const int i = threadIdx.x;
+  const int e = blockIdx.x;
+  __shared__ float s[128];
+  float a = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int k = j * 128 + i;
+    const W weight = w[e * 2048 + k];
+    const float f = sizeof(W) == 2 ? q4_bf16_to_f32(weight) : static_cast<float>(weight);
+    a = fmaf(f, x[k], a);
+  }
+  s[i] = a;
+  __syncthreads();
+  if (i < 32) {
+    float v = q4_warp_sum((a + s[i + 32]) + (s[i + 64] + s[i + 96]));
+    if (i == 0) y[e] = v;
+  }
+}
+
+// A single warp owns all 256 probabilities. Preserve the two-stage softmax
+// reduction tree, including the original warp-sum order 0,4,2,6,1,5,3,7.
+__global__ void router_top8_decode_kernel(const float* __restrict__ logits,
+                                          int32_t* __restrict__ sel,
+                                          float* __restrict__ wgt, int norm_topk) {
+  const int lane = threadIdx.x;
+  float v[8];
+  float mx = -1e30f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    v[i] = logits[lane + 32 * i];
+    mx = fmaxf(mx, v[i]);
+  }
+  mx = __shfl_sync(0xffffffffu, q4_warp_max(mx), 0);
+  float s[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    v[i] = __expf(v[i] - mx);
+    s[i] = q4_warp_sum(v[i]);
+  }
+  float sum = ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]));
+  sum = __shfl_sync(0xffffffffu, sum, 0);
+  const float inv = sum > 0.f ? 1.f / sum : 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] *= inv;
+  float weights[8], wsum = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const float m0 = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
+    const float m1 = fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7]));
+    const float best = __shfl_sync(0xffffffffu, q4_warp_max(fmaxf(m0, m1)), 0);
+    // Resolve equal probabilities by smallest expert ID, including underflow.
+    int id = 256;
+#pragma unroll
+    for (int i = 7; i >= 0; --i)
+      if (v[i] == best) id = lane + i * 32;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) id = min(id, __shfl_xor_sync(0xffffffffu, id, o));
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      if (lane + 32 * i == id) v[i] = -2.f;
+    if (lane == 0) sel[j] = id;
+    weights[j] = best;
+    wsum += best;
+  }
+  if (lane == 0) {
+    const float iw = norm_topk && wsum > 0.f ? 1.f / wsum : 1.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) wgt[j] = weights[j] * iw;
+  }
+}
+
 // Step 1: compute router logits [T, E] = x[T, H] @ router_w[E, H]^T
 // BI-V100 fast path: 32-bit coalesced float loads (4B/lane -> 420+ GB/s; float4 collapses on BI-V100!)
 // + U=4 unroll + 1 warp per (t, e), 4 warps/block -> 64 blocks on 16 SMs!
@@ -2613,11 +2690,12 @@ __global__ void ple_dilated_conv_add_kernel(const float* __restrict__ gated,
 //   - attn_hc: hc_inj + down_write + up_mix (3 kernels -> 1!)
 //   - mlp_hc:  hc_inj + down_write + up_mix + router_logits + router_topk (5 kernels -> 1!)
 
-// 10. Fused Qwen4 GDN Decode: conv1d+silu + L2norm + beta/g + delta + rms_gated_sig -> f16
+// 10. Fused Qwen4 GDN Decode: conv1d+silu + L2norm + beta/g + delta + rms_gated_sig
 // Eliminates conv_delta_prologue_decode launch (30 launches/tok), caches q/k/v in shared memory
 // (eliminates 32x redundant global reads of q/k inside the delta loop!).
 // Race-free for rep>=1 via double-buffered conv_state_in/out (owner vh%rep==0 writes q/k rows).
-__global__ void conv_delta_rms_gated_sig_f16_decode_kernel(
+template <bool BF16>
+__global__ void conv_delta_rms_gated_sig_decode_kernel(
     const float* __restrict__ conv_w,
     const float* __restrict__ qkv,
     const float* __restrict__ b,
@@ -2629,7 +2707,7 @@ __global__ void conv_delta_rms_gated_sig_f16_decode_kernel(
     float* __restrict__ st,
     const float* __restrict__ norm_w,
     const float* __restrict__ z,
-    __half* __restrict__ out_f16,
+    void* __restrict__ out,
     float qscale, int rep, int nv, int kdim, float eps) {
   constexpr int dk = 128;
   constexpr int dv = 128;
@@ -2705,8 +2783,10 @@ __global__ void conv_delta_rms_gated_sig_f16_decode_kernel(
   }
   __syncthreads();
   if (tid == 0) {
-    const float totq = (red[0] + red[1]) + (red[2] + red[3]);
-    const float totk = (red[4] + red[5]) + (red[6] + red[7]);
+    // Match the unfused BF16 prologue's shuffle reduction (stride 2 then 1).
+    const int a1 = BF16 ? 2 : 1, a2 = BF16 ? 1 : 2;
+    const float totq = (red[0] + red[a1]) + (red[a2] + red[3]);
+    const float totk = (red[4] + red[4 + a1]) + (red[4 + a2] + red[7]);
     s_invq = rsqrtf(totq + 1e-6f) * qscale;
     s_invk = rsqrtf(totk + 1e-6f);
   }
@@ -2750,7 +2830,7 @@ __global__ void conv_delta_rms_gated_sig_f16_decode_kernel(
   }
   __syncthreads();
 
-  // Step 3: Sigmoid-gated RMSNorm -> f16 (ftz)
+  // Step 3: Sigmoid-gated RMSNorm, matching the output projection dtype.
   if (tid < 128) {
     const float ov = s_out[tid];
     float ss = q4_warp_sum(ov * ov);
@@ -2758,14 +2838,17 @@ __global__ void conv_delta_rms_gated_sig_f16_decode_kernel(
   }
   __syncthreads();
   if (tid == 0) {
-    const float tot = (red[0] + red[1]) + (red[2] + red[3]);
+    const float tot = BF16 ? (red[0] + red[2]) + (red[1] + red[3])
+                           : (red[0] + red[1]) + (red[2] + red[3]);
     red[0] = rsqrtf(tot * (1.0f / 128.0f) + eps);
   }
   __syncthreads();
   if (tid < 128) {
     const float gv = z[static_cast<size_t>(vh) * dv + tid];
     const float yv = s_out[tid] * red[0] * norm_w[tid] * q4_sig(gv);
-    out_f16[static_cast<size_t>(vh) * dv + tid] = q4_f32_to_f16_ftz(yv);
+    const size_t idx = static_cast<size_t>(vh) * dv + tid;
+    if (BF16) static_cast<uint16_t*>(out)[idx] = q4_f32_to_bf16(yv);
+    else static_cast<__half*>(out)[idx] = q4_f32_to_f16_ftz(yv);
   }
 }
 
@@ -3917,6 +4000,28 @@ extern "C" int coffin_gemv_i4_g128_h2_tpr64(
   return cx::finish(e);
 }
 
+extern "C" int coffin_q4_router_top8_decode(
+    const void* router_w, int weights_bf16, const void* x_f32, void* logits_f32,
+    void* sel_i32, void* wgt_f32, int norm_topk, void* stream, char* err, int errlen) {
+  cx::Err e{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (!router_w || !x_f32 || !logits_f32 || !sel_i32 || !wgt_f32)
+    return cx::fail(e, "q4_router_top8_decode bad args");
+  auto cs = reinterpret_cast<cudaStream_t>(stream);
+  auto* logits = static_cast<float*>(logits_f32);
+  const auto* x = static_cast<const float*>(x_f32);
+  if (weights_bf16) {
+    router_logits_decode_kernel<<<256, 128, 0, cs>>>(
+        static_cast<const uint16_t*>(router_w), x, logits);
+  } else {
+    router_logits_decode_kernel<<<256, 128, 0, cs>>>(
+        static_cast<const float*>(router_w), x, logits);
+  }
+  router_top8_decode_kernel<<<1, 32, 0, cs>>>(
+      logits, static_cast<int32_t*>(sel_i32), static_cast<float*>(wgt_f32), norm_topk);
+  return cx::finish(e);
+}
+
 extern "C" int coffin_moe_router_topk_f32(
     const void* router_w_f32, const void* x_f32, void* logits_f32,
     void* sel_i32, void* wgt_f32, int T, int E, int H, int top_k, int norm_topk,
@@ -4649,7 +4754,7 @@ extern "C" int coffin_conv_delta_rms_gated_sig_f16_decode(
   if (dk != 128 || dv != 128 || nv <= 0 || rep <= 0) {
     return cx::fail(er, "conv_delta_rms_gated_sig_f16_decode requires dk=dv=128");
   }
-  conv_delta_rms_gated_sig_f16_decode_kernel<<<dim3(static_cast<unsigned>(nv)), 512, 0,
+  conv_delta_rms_gated_sig_decode_kernel<false><<<dim3(static_cast<unsigned>(nv)), 512, 0,
       reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<const float*>(conv_w), static_cast<const float*>(qkv),
       static_cast<const float*>(b), static_cast<const float*>(a),
@@ -4657,6 +4762,33 @@ extern "C" int coffin_conv_delta_rms_gated_sig_f16_decode(
       static_cast<const float*>(conv_state_in), static_cast<float*>(conv_state_out),
       static_cast<float*>(rec_state), static_cast<const float*>(norm_w),
       static_cast<const float*>(z), static_cast<__half*>(out_f16),
+      qscale, rep, nv, kdim, eps);
+  return cx::finish(er);
+}
+
+extern "C" int coffin_conv_delta_rms_gated_sig_bf16_decode(
+    const void* conv_w, const void* qkv, const void* b, const void* a,
+    const void* neg_expA, const void* dt_bias,
+    const void* conv_state_in, void* conv_state_out,
+    void* rec_state, const void* norm_w, const void* z,
+    void* out_bf16, float qscale, int rep, int nv, int dk, int dv,
+    int kdim, float eps, void* stream, char* err, int errlen) {
+  cx::Err er{err, errlen};
+  if (err && errlen > 0) err[0] = 0;
+  if (!conv_w || !qkv || !b || !a || !neg_expA || !dt_bias || !conv_state_in ||
+      !conv_state_out || conv_state_in == conv_state_out || !rec_state || !norm_w || !z || !out_bf16)
+    return cx::fail(er, "conv_delta_rms_gated_sig_bf16_decode invalid buffers");
+  if (dk != 128 || dv != 128 || nv <= 0 || rep <= 0) {
+    return cx::fail(er, "conv_delta_rms_gated_sig_bf16_decode requires dk=dv=128");
+  }
+  conv_delta_rms_gated_sig_decode_kernel<true><<<dim3(static_cast<unsigned>(nv)), 512, 0,
+      reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(conv_w), static_cast<const float*>(qkv),
+      static_cast<const float*>(b), static_cast<const float*>(a),
+      static_cast<const float*>(neg_expA), static_cast<const float*>(dt_bias),
+      static_cast<const float*>(conv_state_in), static_cast<float*>(conv_state_out),
+      static_cast<float*>(rec_state), static_cast<const float*>(norm_w),
+      static_cast<const float*>(z), out_bf16,
       qscale, rep, nv, kdim, eps);
   return cx::finish(er);
 }

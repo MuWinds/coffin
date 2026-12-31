@@ -15,6 +15,7 @@
 #include "coffin/dtype.hpp"
 #include "coffin/kv_cache.hpp"
 #include "coffin/mm.hpp"
+#include "coffin/models/qwen4exp/qwen4exp_vision.hpp"
 #include "coffin/ops.hpp"
 #include "coffin/quant.hpp"
 #include "coffin/weight_cache.hpp"
@@ -203,6 +204,22 @@ class CublasGemm {
                        x_f32, CX_CUDA_R_32F, K,
                        &beta,
                        y_f32, CX_CUDA_R_32F, N,
+                       compute_32f_, CX_CUBLAS_GEMM_DEFAULT);
+  }
+
+  // Zero-copy NN f32 GEMM: y[M,N] = x_mk[M,K] @ w_kn[K,N] (both row-major).
+  int gemm_ex_f32_nn(const float* w_kn, const float* x_mk, float* y_mn,
+                     int M, int N, int K, CXstream stream) {
+    if (!ok_) return -1;
+    if (set_stream_fn_(handle_, stream) != 0) return -1;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    return gemm_ex_fn_(handle_, CX_CUBLAS_OP_N, CX_CUBLAS_OP_N,
+                       N, M, K, &alpha,
+                       w_kn, CX_CUDA_R_32F, N,
+                       x_mk, CX_CUDA_R_32F, K,
+                       &beta,
+                       y_mn, CX_CUDA_R_32F, N,
                        compute_32f_, CX_CUBLAS_GEMM_DEFAULT);
   }
 
@@ -4437,6 +4454,287 @@ Qwen4DeviceSpec slice_qwen4_spec_for_tp(const Qwen4DeviceSpec& full, int rank, i
   return sp;
 }
 
+// CorexVisionEngine: f32 Qwen4-Exp vision tower (ViT) on CoreX (BI-V100).
+//
+// All linear layers run through cublas f32 GEMM; elementwise/layout steps use
+// vision_ops.cu + moss_ops.cu. Position embeddings and axial RoPE tables are
+// precomputed on host (fp32) per request and uploaded once.
+class CorexVisionEngine {
+ public:
+  CorexVisionEngine(CorexBackend& be, const Qwen4VisionSpec& spec)
+      : be_(be), spec_(spec) {
+    if (!spec_.enabled) throw std::runtime_error("CorexVisionEngine: vision disabled");
+    if (!be_.cublas().available())
+      throw std::runtime_error("CorexVisionEngine: cublas unavailable");
+    if (spec_.depth <= 0 || spec_.hidden <= 0 || spec_.intermediate <= 0 ||
+        spec_.num_heads <= 0 || spec_.head_dim <= 0 || spec_.patch_dim <= 0 ||
+        spec_.merge_unit <= 0 || spec_.out_hidden_size <= 0) {
+      throw std::runtime_error("CorexVisionEngine: bad vision geometry");
+    }
+    if (spec_.hidden != spec_.num_heads * spec_.head_dim) {
+      throw std::runtime_error("CorexVisionEngine: hidden != num_heads * head_dim");
+    }
+    if (static_cast<int>(spec_.layers.size()) != spec_.depth) {
+      throw std::runtime_error("CorexVisionEngine: layer weight count mismatch");
+    }
+    if (spec_.num_grid_per_side <= 0) {
+      throw std::runtime_error("CorexVisionEngine: num_position_embeddings is not a square");
+    }
+    if (!spec_.pos_embed) {
+      throw std::runtime_error("CorexVisionEngine: missing pos_embed");
+    }
+    upload_weights();
+  }
+
+  std::vector<float> forward(const std::vector<float>& pixel_values,
+                             const std::vector<int>& grid_thw) {
+    const Qwen4VisionSpec& c = spec_;
+    const int H = c.hidden, heads = c.num_heads, hd = c.head_dim;
+    const int m = c.spatial_merge_size, mu = c.merge_unit;
+    const int inter = c.intermediate;
+    const int out_h = c.out_hidden_size;
+
+    int n_patches = 0;
+    for (size_t i = 0; i + 2 < grid_thw.size(); i += 3) {
+      const int t = grid_thw[i], hh = grid_thw[i + 1], ww = grid_thw[i + 2];
+      if (t <= 0 || hh <= 0 || ww <= 0) {
+        throw std::runtime_error("CorexVisionEngine: bad grid_thw");
+      }
+      n_patches += t * hh * ww;
+    }
+    if (n_patches <= 0) return {};
+    if (static_cast<size_t>(n_patches) * c.patch_dim != pixel_values.size()) {
+      throw std::runtime_error("CorexVisionEngine: pixel_values shape mismatch");
+    }
+    if (n_patches % mu != 0) {
+      throw std::runtime_error("CorexVisionEngine: patch count not divisible by merge_unit");
+    }
+
+    q4exp::VisionConfig vc;
+    vc.depth = c.depth;
+    vc.hidden_size = H;
+    vc.intermediate_size = inter;
+    vc.num_heads = heads;
+    vc.in_channels = c.in_channels;
+    vc.patch_size = c.patch_size;
+    vc.spatial_merge_size = m;
+    vc.temporal_patch_size = c.temporal_patch_size;
+    vc.num_position_embeddings = c.num_position_embeddings;
+    vc.out_hidden_size = out_h;
+    vc.head_dim = hd;
+    vc.num_grid_per_side = c.num_grid_per_side;
+    vc.merge_unit = mu;
+    vc.patch_dim = c.patch_dim;
+    vc.spatial_rotary_dim = hd / 2;
+    vc.layer_norm_eps = c.layer_norm_eps;
+    vc.rope_theta = c.rope_theta;
+
+    std::vector<float> pos, cos_h, sin_h;
+    q4exp::vision_position_embedding(vc, grid_thw, c.pos_embed, pos);
+    q4exp::vision_rope_tables(vc, grid_thw, cos_h, sin_h);
+    const std::vector<q4exp::VisionSegment> segs = q4exp::vision_segments(grid_thw);
+    int max_seg = 0;
+    for (const auto& sg : segs) max_seg = std::max(max_seg, sg.end - sg.start);
+    if (max_seg <= 0) return {};
+
+    const size_t NH = static_cast<size_t>(n_patches) * H;
+    CXstream st = be_.device().stream();
+    CxErrBuf err;
+
+    void* pv_d = ws_pv_.ptr(static_cast<size_t>(n_patches) * c.patch_dim * sizeof(float));
+    void* pos_d = ws_pos_.ptr(NH * sizeof(float));
+    void* cos_d = ws_cos_.ptr(static_cast<size_t>(n_patches) * hd * sizeof(float));
+    void* sin_d = ws_sin_.ptr(static_cast<size_t>(n_patches) * hd * sizeof(float));
+    void* x_d = ws_x_.ptr(NH * sizeof(float));
+    void* ln_d = ws_ln_.ptr(NH * sizeof(float));
+    void* qkv_d = ws_qkv_.ptr(static_cast<size_t>(n_patches) * 3 * H * sizeof(float));
+    void* q_d = ws_q_.ptr(NH * sizeof(float));
+    void* k_d = ws_k_.ptr(NH * sizeof(float));
+    void* v_d = ws_v_.ptr(NH * sizeof(float));
+    void* attn_h_d = ws_attnh_.ptr(NH * sizeof(float));
+    void* attn_tok_d = ws_attntok_.ptr(NH * sizeof(float));
+    void* proj_d = ws_proj_.ptr(NH * sizeof(float));
+    void* mlp_d = ws_mlp_.ptr(static_cast<size_t>(n_patches) * inter * sizeof(float));
+    void* merge_d = ws_merge_.ptr(NH * sizeof(float));
+    void* scores_d = ws_scores_.ptr(static_cast<size_t>(max_seg) * max_seg * sizeof(float));
+    const int n_out = n_patches / mu;
+    const size_t OUT_N = static_cast<size_t>(n_out) * out_h;
+    void* out_d = ws_out_.ptr(OUT_N * sizeof(float));
+
+    auto h2d = [&](void* dst, const void* src, size_t bytes) {
+      corex::detail::cudaMemcpyAsync(dst, src, bytes, corex::CX_MEMCPY_HOST_TO_DEVICE, st);
+    };
+    h2d(pv_d, pixel_values.data(), static_cast<size_t>(n_patches) * c.patch_dim * sizeof(float));
+    h2d(pos_d, pos.data(), NH * sizeof(float));
+    h2d(cos_d, cos_h.data(), static_cast<size_t>(n_patches) * hd * sizeof(float));
+    h2d(sin_d, sin_h.data(), static_cast<size_t>(n_patches) * hd * sizeof(float));
+
+    auto gemm_tn = [&](const CxDeviceBuffer& w, const void* x, void* y, int M, int N, int K) {
+      if (be_.cublas().gemm_ex_f32_tn(static_cast<const float*>(w.ptr()),
+                                      static_cast<const float*>(x),
+                                      static_cast<float*>(y), M, N, K, st) != 0) {
+        throw corex::CxError("CorexVisionEngine: f32 TN GEMM failed");
+      }
+    };
+    auto add_bias = [&](void* y, const CxDeviceBuffer& b, int cols, long long total,
+                        const char* what) {
+      err.check(coffin_moss_add_bias(y, b.ptr(), cols, total, CX_KF32, st, err.buf,
+                                     CX_ERR_LEN),
+                what);
+    };
+    auto res_add = [&](void* inout, const void* add, const char* what) {
+      err.check(coffin_moss_res(inout, add, nullptr, H, static_cast<long long>(NH), CX_KF32, 1,
+                                st, err.buf, CX_ERR_LEN),
+                what);
+    };
+
+    // Patch embed + bias + learned position embedding.
+    gemm_tn(patch_w_, pv_d, x_d, n_patches, H, c.patch_dim);
+    add_bias(x_d, patch_b_, H, static_cast<long long>(NH), "vision patch bias");
+    res_add(x_d, pos_d, "vision pos add");
+
+    const float qscale = 1.0f / std::sqrt(static_cast<float>(hd));
+    for (int li = 0; li < c.depth; ++li) {
+      const VLayer& dl = layers_[li];
+      err.check(coffin_vision_layernorm_f32(x_d, dl.n1w.ptr(), dl.n1b.ptr(), ln_d,
+                                            n_patches, H, c.layer_norm_eps, st, err.buf,
+                                            CX_ERR_LEN),
+                "vision ln1");
+      gemm_tn(dl.qkv_w, ln_d, qkv_d, n_patches, 3 * H, H);
+      add_bias(qkv_d, dl.qkv_b, 3 * H, static_cast<long long>(n_patches) * 3 * H,
+               "vision qkv bias");
+      err.check(coffin_vision_qkv_rope_f32(qkv_d, cos_d, sin_d, q_d, k_d, v_d, n_patches,
+                                           heads, hd, qscale, st, err.buf, CX_ERR_LEN),
+                "vision qkv_rope");
+      for (const auto& sg : segs) {
+        const int s = sg.start, e = sg.end, S = e - s;
+        if (S <= 0) continue;
+        for (int h = 0; h < heads; ++h) {
+          const float* qh = static_cast<const float*>(q_d) +
+                            (static_cast<size_t>(h) * n_patches + s) * hd;
+          const float* kh = static_cast<const float*>(k_d) +
+                            (static_cast<size_t>(h) * n_patches + s) * hd;
+          const float* vh = static_cast<const float*>(v_d) +
+                            (static_cast<size_t>(h) * n_patches + s) * hd;
+          float* oh = static_cast<float*>(attn_h_d) +
+                      (static_cast<size_t>(h) * n_patches + s) * hd;
+          if (be_.cublas().gemm_ex_f32_tn(kh, qh, static_cast<float*>(scores_d), S, S, hd,
+                                          st) != 0) {
+            throw corex::CxError("CorexVisionEngine: QK^T GEMM failed");
+          }
+          err.check(coffin_moss_softmax(scores_d, S, S, CX_KF32, st, err.buf, CX_ERR_LEN),
+                    "vision softmax");
+          if (be_.cublas().gemm_ex_f32_nn(vh, static_cast<const float*>(scores_d), oh, S, hd,
+                                          S, st) != 0) {
+            throw corex::CxError("CorexVisionEngine: PV GEMM failed");
+          }
+        }
+      }
+      err.check(coffin_vision_heads_to_tokens_f32(attn_h_d, attn_tok_d, n_patches, heads, hd,
+                                                  st, err.buf, CX_ERR_LEN),
+                "vision heads_to_tokens");
+      gemm_tn(dl.proj_w, attn_tok_d, proj_d, n_patches, H, H);
+      add_bias(proj_d, dl.proj_b, H, static_cast<long long>(NH), "vision proj bias");
+      res_add(x_d, proj_d, "vision attn residual");
+
+      err.check(coffin_vision_layernorm_f32(x_d, dl.n2w.ptr(), dl.n2b.ptr(), ln_d,
+                                            n_patches, H, c.layer_norm_eps, st, err.buf,
+                                            CX_ERR_LEN),
+                "vision ln2");
+      gemm_tn(dl.fc1_w, ln_d, mlp_d, n_patches, inter, H);
+      add_bias(mlp_d, dl.fc1_b, inter, static_cast<long long>(n_patches) * inter,
+               "vision fc1 bias");
+      err.check(coffin_vision_gelu_f32(mlp_d, mlp_d,
+                                       static_cast<long long>(n_patches) * inter, 0, st,
+                                       err.buf, CX_ERR_LEN),
+                "vision mlp gelu");
+      gemm_tn(dl.fc2_w, mlp_d, proj_d, n_patches, H, inter);
+      add_bias(proj_d, dl.fc2_b, H, static_cast<long long>(NH), "vision fc2 bias");
+      res_add(x_d, proj_d, "vision mlp residual");
+    }
+
+    // Merger: LayerNorm on hidden before merge -> 2x2 concatenation (the
+    // [n_patches, H] row-major layout is already [n_out, merge_unit * H]) ->
+    // fc1 -> exact-erf GELU -> fc2.
+    const int merge_dim = H * mu;
+    err.check(coffin_vision_layernorm_f32(x_d, mnorm_w_.ptr(), mnorm_b_.ptr(), ln_d,
+                                          n_patches, H, c.layer_norm_eps, st, err.buf,
+                                          CX_ERR_LEN),
+              "vision merger ln");
+    gemm_tn(mfc1_w_, ln_d, merge_d, n_out, merge_dim, merge_dim);
+    add_bias(merge_d, mfc1_b_, merge_dim, static_cast<long long>(n_out) * merge_dim,
+             "vision merger fc1 bias");
+    err.check(coffin_vision_gelu_f32(merge_d, merge_d,
+                                     static_cast<long long>(n_out) * merge_dim, 1, st,
+                                     err.buf, CX_ERR_LEN),
+              "vision merger gelu");
+    gemm_tn(mfc2_w_, merge_d, out_d, n_out, out_h, merge_dim);
+    add_bias(out_d, mfc2_b_, out_h, static_cast<long long>(OUT_N), "vision merger fc2 bias");
+
+    std::vector<float> out(OUT_N);
+    be_.device().synchronize();
+    corex::detail::cudaMemcpy(out.data(), out_d, OUT_N * sizeof(float),
+                              corex::CX_MEMCPY_DEVICE_TO_HOST);
+    return out;
+  }
+
+ private:
+  struct VLayer {
+    CxDeviceBuffer n1w, n1b, n2w, n2b;
+    CxDeviceBuffer qkv_w, qkv_b, proj_w, proj_b;
+    CxDeviceBuffer fc1_w, fc1_b, fc2_w, fc2_b;
+  };
+
+  static void up(const float* src, size_t n, CxDeviceBuffer& dst, const std::string& what) {
+    if (!src || n == 0) throw std::runtime_error("CorexVisionEngine: missing " + what);
+    dst = CxDeviceBuffer(n * sizeof(float));
+    dst.copy_host_to_device(src, n * sizeof(float));
+  }
+
+  void upload_weights() {
+    const Qwen4VisionSpec& c = spec_;
+    const size_t H = static_cast<size_t>(c.hidden);
+    const size_t I = static_cast<size_t>(c.intermediate);
+    const size_t H3 = 3 * H;
+    const size_t md = H * static_cast<size_t>(c.merge_unit);
+    up(c.patch_w, H * static_cast<size_t>(c.patch_dim), patch_w_, "patch_w");
+    up(c.patch_b, H, patch_b_, "patch_b");
+    layers_.resize(c.depth);
+    for (int i = 0; i < c.depth; ++i) {
+      const Qwen4VisionLayerWeights& lw = c.layers[i];
+      VLayer& dl = layers_[i];
+      const std::string p = "layer " + std::to_string(i) + ".";
+      up(lw.n1w, H, dl.n1w, p + "n1w");
+      up(lw.n1b, H, dl.n1b, p + "n1b");
+      up(lw.n2w, H, dl.n2w, p + "n2w");
+      up(lw.n2b, H, dl.n2b, p + "n2b");
+      up(lw.qkv_w, H3 * H, dl.qkv_w, p + "qkv_w");
+      up(lw.qkv_b, H3, dl.qkv_b, p + "qkv_b");
+      up(lw.proj_w, H * H, dl.proj_w, p + "proj_w");
+      up(lw.proj_b, H, dl.proj_b, p + "proj_b");
+      up(lw.fc1_w, I * H, dl.fc1_w, p + "fc1_w");
+      up(lw.fc1_b, I, dl.fc1_b, p + "fc1_b");
+      up(lw.fc2_w, H * I, dl.fc2_w, p + "fc2_w");
+      up(lw.fc2_b, H, dl.fc2_b, p + "fc2_b");
+    }
+    up(c.mnorm_w, H, mnorm_w_, "mnorm_w");
+    up(c.mnorm_b, H, mnorm_b_, "mnorm_b");
+    up(c.mfc1_w, md * md, mfc1_w_, "mfc1_w");
+    up(c.mfc1_b, md, mfc1_b_, "mfc1_b");
+    up(c.mfc2_w, static_cast<size_t>(c.out_hidden_size) * md, mfc2_w_, "mfc2_w");
+    up(c.mfc2_b, static_cast<size_t>(c.out_hidden_size), mfc2_b_, "mfc2_b");
+  }
+
+  CorexBackend& be_;
+  Qwen4VisionSpec spec_;
+  std::vector<VLayer> layers_;
+  CxDeviceBuffer patch_w_, patch_b_;
+  CxDeviceBuffer mnorm_w_, mnorm_b_, mfc1_w_, mfc1_b_, mfc2_w_, mfc2_b_;
+  GrowBuf ws_pv_, ws_pos_, ws_cos_, ws_sin_, ws_x_, ws_ln_, ws_qkv_;
+  GrowBuf ws_q_, ws_k_, ws_v_, ws_attnh_, ws_attntok_, ws_proj_, ws_mlp_;
+  GrowBuf ws_merge_, ws_scores_, ws_out_;
+};
+
 // CorexQwen4Runner: VRAM-resident single/TP Qwen4-35B-A3B engine
 
 class CorexQwen4Runner : public Qwen4DeviceRunner {
@@ -4466,6 +4764,16 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
   // Q4 设备路径不落地 MTP 草稿头（无独立 MTP 索引器/缓存），明确标记不支持；
   // 模型侧据此回退主机 CPU 草稿头，避免设备静默走错投机路径。
   bool has_device_mtp() const override { return false; }
+  // 视觉塔（q4pack 打包了 model.visual.* 时可用）；惰性上传权重以省显存。
+  bool has_device_vision() const override { return spec_.vision.enabled; }
+  std::vector<float> vision_forward(const std::vector<float>& pixel_values,
+                                    const std::vector<int>& grid_thw) override {
+    if (!spec_.vision.enabled) {
+      throw std::runtime_error("CorexQwen4Runner: vision weights were not loaded");
+    }
+    if (!vision_) vision_.reset(new CorexVisionEngine(be_, spec_.vision));
+    return vision_->forward(pixel_values, grid_thw);
+  }
   void sync_state_to_host(int row, int layer_idx, float* conv_dst, float* rec_dst) override;
   void upload_state_from_host(int row, int layer_idx, const float* conv_src,
                               const float* rec_src) override;
@@ -4509,6 +4817,7 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
     corex::CxDeviceBuffer k_norm;
     // MoE
     corex::CxDeviceBuffer router;
+    corex::CxDeviceBuffer router_bf16;
     corex::CxDeviceBuffer router_i8;
     corex::CxDeviceBuffer router_s;
     OwnedLinear shared_gu;
@@ -4570,6 +4879,8 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
   corex::CxDeviceBuffer embed_bf16_;
   OwnedLinear lm_head_;
   OwnedHyper terminal_;
+  std::unique_ptr<CorexVisionEngine> vision_;
+  GrowBuf mm_emb_dev_;
 
   // PLE (layer 1)
   bool has_ple_ = false;
@@ -4798,6 +5109,8 @@ void CorexQwen4Runner::init_weights_and_state() {
   }
 
   // Layers (dense weights)
+  const bool use_bf16_router = !router_i8_ && env_flag_default("COFFIN_CX_Q4_ROUTER_BF16", true);
+  std::vector<uint16_t> router_weights;
   layers_.resize(spec_.num_layers);
   for (int li = 0; li < spec_.num_layers; ++li) {
     const Qwen4DeviceLayer& sl = spec_.layers[li];
@@ -4819,6 +5132,26 @@ void CorexQwen4Runner::init_weights_and_state() {
       upload_f32(sl.k_norm, spec_.hd, dl.k_norm);
     }
     upload_f32(sl.router, static_cast<size_t>(sl.E) * spec_.hidden, dl.router);
+    if (use_bf16_router && sl.router && sl.E == 256 && spec_.hidden == 2048) {
+      // q4pack stores BF16 checkpoint values expanded to F32. Keep the F32
+      // prefill matrix and only compact layers that round-trip bit for bit.
+      router_weights.resize(static_cast<size_t>(sl.E) * spec_.hidden);
+      bool exact = true;
+      for (size_t i = 0; i < router_weights.size(); ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, sl.router + i, sizeof(bits));
+        if (bits & 0xffffu) {
+          exact = false;
+          break;
+        }
+        router_weights[i] = static_cast<uint16_t>(bits >> 16);
+      }
+      if (exact) {
+        const size_t bytes = router_weights.size() * sizeof(uint16_t);
+        dl.router_bf16 = corex::CxDeviceBuffer(bytes);
+        dl.router_bf16.copy_host_to_device(router_weights.data(), bytes);
+      }
+    }
     if (router_i8_ && sl.E > 0 && spec_.hidden > 0 && (spec_.hidden & 3) == 0) {
       dl.router_i8 = corex::CxDeviceBuffer(static_cast<size_t>(sl.E) * spec_.hidden);
       dl.router_s = corex::CxDeviceBuffer(static_cast<size_t>(sl.E) * sizeof(float));
@@ -5504,6 +5837,34 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   err.check(coffin_embed_lookup_bf16_repeat(embed_bf16_.ptr(), tok_d, x_d, T, H, hc,
                                             st, err.buf, CX_ERR_LEN),
             "embed_lookup_bf16_repeat");
+  // 多模态图像嵌入覆写：按 spans 与当前块 [start_pos, start_pos+T) 求交，
+  // 把 mm->embeds 的重叠行上传并覆写到 4 路残差流（占位 token 文本嵌入被替换）。
+  if (const MMInput* mm = req.mm.get(); mm != nullptr && mm->has_image()) {
+    int embed_row_base = 0;
+    for (const auto& sp : mm->spans) {
+      const int span_len = sp.second - sp.first;
+      const int a = std::max(sp.first, start_pos);
+      const int b = std::min(sp.second, start_pos + T);
+      if (b > a) {
+        const int count = b - a;
+        const int local_start = a - start_pos;
+        const int embed_row = embed_row_base + (a - sp.first);
+        const size_t rows_avail = mm->embeds.size() / static_cast<size_t>(H);
+        if (static_cast<size_t>(embed_row + count) > rows_avail) {
+          throw std::runtime_error("CorexQwen4Runner: mm embeds row count mismatch");
+        }
+        const size_t bytes = static_cast<size_t>(count) * H * sizeof(float);
+        void* emb_d = mm_emb_dev_.ptr(bytes);
+        corex::detail::cudaMemcpyAsync(
+            emb_d, mm->embeds.data() + static_cast<size_t>(embed_row) * H, bytes,
+            corex::CX_MEMCPY_HOST_TO_DEVICE, be_.device().stream());
+        err.check(coffin_vision_overwrite_embed_f32(x_d, emb_d, local_start, count, 0, H, hc,
+                                                    st, err.buf, CX_ERR_LEN),
+                  "vision_overwrite_embed");
+      }
+      embed_row_base += span_len;
+    }
+  }
   p_end(P_EMB);
   dbg_dump("emb_x", x_d, hcH);
 
@@ -5516,7 +5877,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       // Full-precision INT8 hyper-connection decode: 2 fused kernels (down+write, up+mix->f32+f16),
       // replacing 5 kernels (rms, gemv_down, silu, gemv_up, write_gate, up_mix).
       if (!xn_ready) {
-        err.check(coffin_grouped_rms_zero_multi(x_d, hc_w.gain.ptr(), xn_d, xn_f16_d,
+        err.check(coffin_grouped_rms_zero_multi(x_d, hc_w.gain.ptr(), xn_d, nullptr,
                                                 nullptr, nullptr, nullptr, T, hc, H,
                                                 spec_.rms_eps, st, err.buf, CX_ERR_LEN),
                   "grouped_rms_zero_multi(dec_i8)");
@@ -5607,7 +5968,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
     p_start();
     err.check(coffin_hc_inject_grouped_rms_multi(
                   h_d, x_d, inj_d, next_hc.gain.ptr(), xo, xn_d,
-                  (T == 1) ? xn_f16_d : nullptr, nullptr,
+                  nullptr, nullptr,  // INT8 hyper-connections only read xn_d.
                   (T > 1) ? xn_q_d : nullptr, (T > 1) ? xn_s_d : nullptr,
                   T, hc, H, spec_.rms_eps, st, err.buf, CX_ERR_LEN),
               "hc_inject_grouped_rms_multi");
@@ -5712,29 +6073,24 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       const void* a_strided = static_cast<const float*>(fused_d) + conv_dim + vdim + num_v;
 
       if (T == 1) {
-        void* qp = q_pro_.ptr(static_cast<size_t>(num_v) * dk * sizeof(float));
-        void* kp = k_pro_.ptr(static_cast<size_t>(num_v) * dk * sizeof(float));
-        void* vp = v_pro_.ptr(static_cast<size_t>(num_v) * dv * sizeof(float));
-        void* bp = beta_d_.ptr(static_cast<size_t>(num_v) * sizeof(float));
-        void* gp = g_d_.ptr(static_cast<size_t>(num_v) * sizeof(float));
-        void* lo_in_f16 = attn_f16_.ptr(static_cast<size_t>(vdim) * 2);
         static const bool fuse_cd_drg = env_flag_default("COFFIN_CX_Q4_FUSE_CD_DRG", true);
+        void* lo_in_bf16 = mixed_bf16_.ptr(static_cast<size_t>(vdim) * sizeof(uint16_t));
         p_start();
-        if (fuse_cd_drg && dl.lin_out.cw.w4.ptr() && dk == 128 && dv == 128) {
-          err.check(coffin_conv_delta_rms_gated_sig_f16_decode(
+        if (fuse_cd_drg && sl.kernel == 4 && dk == 128 && dv == 128) {
+          err.check(coffin_conv_delta_rms_gated_sig_bf16_decode(
                         dl.conv_w.ptr(), fused_d, b_strided, a_strided,
                         dl.neg_expA.ptr(), dl.dt_bias.ptr(),
                         conv_states_[st_idx].ptr(), conv_next_.ptr(),
                         rec_states_[st_idx].ptr(), dl.lin_norm.ptr(), z_strided,
-                        lo_in_f16, sl.qscale, lrep, num_v, dk, dv, kdim,
+                        lo_in_bf16, sl.qscale, lrep, num_v, dk, dv, kdim,
                         spec_.rms_eps, st, err.buf, CX_ERR_LEN),
-                    "conv_delta_rms_gated_sig_f16_decode");
-          std::swap(conv_states_[st_idx], conv_next_);
-          p_end(P_DELTA);
-          p_start();
-          lin_decode(dl.lin_out.cw, lo_in_f16, nullptr, h_d, true, err);
-          p_end(P_LOUT);
+                    "conv_delta_rms_gated_sig_bf16_decode");
         } else {
+          void* qp = q_pro_.ptr(static_cast<size_t>(num_v) * dk * sizeof(float));
+          void* kp = k_pro_.ptr(static_cast<size_t>(num_v) * dk * sizeof(float));
+          void* vp = v_pro_.ptr(static_cast<size_t>(num_v) * dv * sizeof(float));
+          void* bp = beta_d_.ptr(static_cast<size_t>(num_v) * sizeof(float));
+          void* gp = g_d_.ptr(static_cast<size_t>(num_v) * sizeof(float));
           err.check(coffin_conv_delta_prologue_decode(
                         dl.conv_w.ptr(), fused_d, b_strided, a_strided,
                         dl.neg_expA.ptr(), dl.dt_bias.ptr(),
@@ -5742,33 +6098,20 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
                         qp, kp, vp, bp, gp, sl.qscale, lrep, num_v, dk, dv, kdim, conv_dim,
                         st, err.buf, CX_ERR_LEN),
                     "conv_delta_prologue_decode");
-          std::swap(conv_states_[st_idx], conv_next_);
-          if (dl.lin_out.cw.w4.ptr()) {
-            err.check(coffin_delta_rms_gated_sig_f16(
-                          qp, kp, vp, bp, gp, rec_states_[st_idx].ptr(),
-                          dl.lin_norm.ptr(), z_strided, lo_in_f16,
-                          num_v, dk, dv, spec_.rms_eps, st, err.buf, CX_ERR_LEN),
-                      "delta_rms_gated_sig_f16");
-            p_end(P_DELTA);
-            p_start();
-            lin_decode(dl.lin_out.cw, lo_in_f16, nullptr, h_d, true, err);
-            p_end(P_LOUT);
-          } else {
-            void* lo_in_bf16 = mixed_bf16_.ptr(static_cast<size_t>(vdim) * 2);
-            err.check(coffin_delta_rms_gated_sig_bf16(
-                          qp, kp, vp, bp, gp, rec_states_[st_idx].ptr(),
-                          dl.lin_norm.ptr(), z_strided, lo_in_bf16,
-                          num_v, dk, dv, spec_.rms_eps, st, err.buf, CX_ERR_LEN),
-                      "delta_rms_gated_sig_bf16");
-            p_end(P_DELTA);
-            p_start();
-            err.check(coffin_gemv_nk_i8_bf16x(dl.lin_out.cw.w.ptr(), lo_in_bf16,
-                                              dl.lin_out.cw.s.ptr(), H, vdim, h_d,
-                                              st, err.buf, CX_ERR_LEN),
-                      "gemv_lin_out_bf16x");
-            p_end(P_LOUT);
-          }
+          err.check(coffin_delta_rms_gated_sig_bf16(
+                        qp, kp, vp, bp, gp, rec_states_[st_idx].ptr(),
+                        dl.lin_norm.ptr(), z_strided, lo_in_bf16,
+                        num_v, dk, dv, spec_.rms_eps, st, err.buf, CX_ERR_LEN),
+                    "delta_rms_gated_sig_bf16");
         }
+        std::swap(conv_states_[st_idx], conv_next_);
+        p_end(P_DELTA);
+        p_start();
+        err.check(coffin_gemv_nk_i8_bf16x(dl.lin_out.cw.w.ptr(), lo_in_bf16,
+                                          dl.lin_out.cw.s.ptr(), H, vdim, h_d,
+                                          st, err.buf, CX_ERR_LEN),
+                  "gemv_lin_out_bf16x");
+        p_end(P_LOUT);
       } else {
         void* conv_out_d = conv_out_.ptr(static_cast<size_t>(T) * conv_dim * sizeof(float));
         p_start();
@@ -6180,6 +6523,12 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
                                             sel_d, wgt_d, T, E, H, top_k,
                                             sl.norm_topk_prob ? 1 : 0, st, err.buf, CX_ERR_LEN),
                   "moe_router_topk_i8");
+      } else if (T == 1 && E == 256 && H == 2048 && top_k == 8) {
+        const void* bf16 = dl.router_bf16.ptr();
+        err.check(coffin_q4_router_top8_decode(
+                      bf16 ? bf16 : dl.router.ptr(), bf16 != nullptr, mix_d, rl_d,
+                      sel_d, wgt_d, sl.norm_topk_prob ? 1 : 0, st, err.buf, CX_ERR_LEN),
+                  "q4_router_top8_decode");
       } else {
         err.check(coffin_moe_router_topk_f32(dl.router.ptr(), mix_d, rl_d, sel_d, wgt_d,
                                              T, E, H, top_k, sl.norm_topk_prob ? 1 : 0,
@@ -6953,6 +7302,13 @@ class CorexQwen4TpRunner : public Qwen4DeviceRunner {
   }
 
   void reset_all() override { dispatch(Op::ResetAll, 0, 0); }
+  // 视觉塔只在 rank 0 上持有权重/执行（其余 rank 不占视觉权重显存）。
+  bool has_device_vision() const override { return runners_[0]->has_device_vision(); }
+  std::vector<float> vision_forward(const std::vector<float>& pixel_values,
+                                    const std::vector<int>& grid_thw) override {
+    corex::detail::cudaSetDevice(bus_.devs[0]);
+    return runners_[0]->vision_forward(pixel_values, grid_thw);
+  }
   void reset_row(int row) override { dispatch(Op::ResetRow, row, 0); }
   void mark_kv_dirty() override { dispatch(Op::MarkDirty, 0, 0); }
   void sync_state_to_host(int row, int layer_idx, float* conv_dst, float* rec_dst) override {
@@ -7088,6 +7444,15 @@ std::unique_ptr<Backend> create_corex_backend(std::string* err) {
   }
 }
 
+std::vector<float> corex_vision_forward(Backend& b, const Qwen4VisionSpec& spec,
+                                        const std::vector<float>& pixel_values,
+                                        const std::vector<int>& grid_thw) {
+  auto* cx = dynamic_cast<CorexBackend*>(&b);
+  if (cx == nullptr) throw std::runtime_error("corex_vision_forward: not a CoreX backend");
+  CorexVisionEngine engine(*cx, spec);
+  return engine.forward(pixel_values, grid_thw);
+}
+
 std::unique_ptr<Qwen35DeviceRunner> create_corex_qwen35_runner(
     Backend& b, const Qwen35DeviceSpec& spec, std::string* err) {
   auto* cx = dynamic_cast<CorexBackend*>(&b);
@@ -7143,6 +7508,16 @@ std::unique_ptr<Qwen4DeviceRunner> create_corex_qwen4_runner(
   (void)spec;
   if (err != nullptr) *err = "CoreX backend not compiled in";
   return nullptr;
+}
+
+std::vector<float> corex_vision_forward(Backend& b, const Qwen4VisionSpec& spec,
+                                        const std::vector<float>& pixel_values,
+                                        const std::vector<int>& grid_thw) {
+  (void)b;
+  (void)spec;
+  (void)pixel_values;
+  (void)grid_thw;
+  throw std::runtime_error("CoreX backend not compiled in");
 }
 
 }  // namespace coffin

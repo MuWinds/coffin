@@ -1,10 +1,10 @@
-// Coffin.cpp -- 零依赖图像解码与预处理（对齐 Python serving 图像前端）。
+// Coffin.cpp -- 图像解码与预处理（对齐 Python serving 图像前端）。
 //
 // 对应 ``entrypoints/openai/request.py`` 的 data URL 解析与 ``runtime_parts.py`` 的
 // 图像解码/缩放：base64 校验、PNG/PPM 解码到 RGB、按 min/max pixels 保持长宽比缩放，
 // 再补边到 patch 网格整数倍。归一化在 ``pixel_values_from_rgb`` 里完成。
 //
-// 本模块只依赖标准库，不引入模型或引擎类型。
+// 公共接口只依赖标准库。实现可用系统 zlib 解码压缩 PNG。
 #pragma once
 
 #include <string>

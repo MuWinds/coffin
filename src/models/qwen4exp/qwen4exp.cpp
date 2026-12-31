@@ -31,6 +31,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -170,6 +174,7 @@ q4exp::VisionConfig vision_config_from_cfg(const Qwen4ExpConfig::VisionCfg& v) {
   c.num_position_embeddings = v.num_position_embeddings;
   c.out_hidden_size = v.out_hidden_size;
   c.rope_theta = static_cast<float>(v.rope_theta);
+  c.layer_norm_eps = v.layer_norm_eps;
   c.head_dim = v.num_heads > 0 ? v.hidden_size / v.num_heads : 0;
   c.spatial_rotary_dim = c.head_dim / 2;
   c.merge_unit = v.spatial_merge_size * v.spatial_merge_size;
@@ -197,8 +202,16 @@ void apply_root_vision_config(Qwen4ExpConfig& cfg, const Json& root) {
   cfg.vision.temporal_patch_size = vc.get_int("temporal_patch_size", 2);
   cfg.vision.out_hidden_size = vc.get_int("out_hidden_size", 0);
   cfg.vision.num_position_embeddings = vc.get_int("num_position_embeddings", 0);
-  cfg.vision.rope_theta = vc.get_number("rope_theta", 10000.0);
-  cfg.vision.rope_type = vc.get_string("rope_type", "axial");
+  cfg.vision.layer_norm_eps = static_cast<float>(vc.get_number("layer_norm_eps", 1e-6));
+  {
+    Json vr = vc;
+    if (vc.contains("rope_parameters") && vc["rope_parameters"].is_object())
+      vr = vc["rope_parameters"];
+    else if (vc.contains("rope_scaling") && vc["rope_scaling"].is_object())
+      vr = vc["rope_scaling"];
+    cfg.vision.rope_theta = vr.get_number("rope_theta", 10000.0);
+    cfg.vision.rope_type = vr.get_string("rope_type", "axial");
+  }
   cfg.image_token_id = vc.get_int("image_token_id", cfg.image_token_id);
   cfg.video_token_id = vc.get_int("video_token_id", cfg.video_token_id);
   cfg.vision_start_token_id = vc.get_int("vision_start_token_id", cfg.vision_start_token_id);
@@ -670,8 +683,16 @@ Qwen4ExpConfig Qwen4ExpConfig::from_json(const Json& tc) {
     c.vision.temporal_patch_size = vc.get_int("temporal_patch_size", 2);
     c.vision.out_hidden_size = vc.get_int("out_hidden_size", 0);
     c.vision.num_position_embeddings = vc.get_int("num_position_embeddings", 0);
-    c.vision.rope_theta = vc.get_number("rope_theta", 10000.0);
-    c.vision.rope_type = vc.get_string("rope_type", "axial");
+    c.vision.layer_norm_eps = static_cast<float>(vc.get_number("layer_norm_eps", 1e-6));
+    {
+      Json vr = vc;
+      if (vc.contains("rope_parameters") && vc["rope_parameters"].is_object())
+        vr = vc["rope_parameters"];
+      else if (vc.contains("rope_scaling") && vc["rope_scaling"].is_object())
+        vr = vc["rope_scaling"];
+      c.vision.rope_theta = vr.get_number("rope_theta", 10000.0);
+      c.vision.rope_type = vr.get_string("rope_type", "axial");
+    }
   }
   c.image_token_id = tc.get_int("image_token_id", c.image_token_id);
   c.video_token_id = tc.get_int("video_token_id", c.video_token_id);
@@ -742,6 +763,7 @@ struct Qwen4Exp::Impl {
   q4exp::VisionConfig vision_cfg;
   WeightStore vision_weights;
   std::unique_ptr<q4exp::VisionTower> tower;
+  bool vision_device_enabled = false;
 
   struct LinearState {
     std::vector<float> conv;      // [conv_dim, kernel-1]
@@ -771,7 +793,7 @@ struct Qwen4Exp::Impl {
   std::unique_ptr<Qwen4DeviceRunner> dev_runner;
   bool dev_runner_tried = false;
 
-  // Host-mmap'd PLE n-gram table (0 VRAM, exact splitmix64/eos-segmented gather).
+  // Host PLE n-gram table, either file-backed or fully loaded at startup.
   struct PleShard {
     std::string file;
     int64_t offset = 0;
@@ -779,11 +801,12 @@ struct Qwen4Exp::Impl {
     int64_t rows = 0;
     int64_t dim = 0;
     int64_t row_start = 0;
+    std::unique_ptr<uint16_t[]> storage;
+    const uint16_t* data = nullptr;
 #if defined(__linux__) || defined(__APPLE__)
     int fd = -1;
     void* map_base = nullptr;
     size_t map_len = 0;
-    const uint16_t* data = nullptr;
 #endif
   };
   struct PleState {
@@ -802,6 +825,29 @@ struct Qwen4Exp::Impl {
     std::vector<PleShard> shards;
     std::vector<std::vector<int64_t>> contexts;  // [rows][context_len]
     std::vector<uint16_t> gather_buf;
+    bool preloaded = false;
+
+    void preload_shards() {
+      // Allocate outside OpenMP so allocation failure propagates to the loader.
+      // The worker reading a shard also first-touches its pages.
+      for (auto& s : shards) {
+        s.storage.reset(new uint16_t[s.bytes / sizeof(uint16_t)]);
+      }
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(std::min(16, omp_get_max_threads())) schedule(dynamic)
+#endif
+      for (int i = 0; i < static_cast<int>(shards.size()); ++i) {
+        auto& s = shards[i];
+        std::ifstream file(s.file, std::ios::binary);
+        if (file.seekg(s.offset) &&
+            file.read(reinterpret_cast<char*>(s.storage.get()), s.bytes)) {
+          s.data = s.storage.get();
+        }
+      }
+      for (const auto& s : shards) {
+        if (!s.data) throw std::runtime_error("Qwen4Exp PLE: short read on " + s.file);
+      }
+    }
 
     ~PleState() {
 #if defined(__linux__) || defined(__APPLE__)
@@ -820,9 +866,7 @@ struct Qwen4Exp::Impl {
       if (it == shards.begin()) return nullptr;
       --it;
       if (global_row >= it->row_start && global_row < it->row_start + it->rows) {
-#if defined(__linux__) || defined(__APPLE__)
         if (it->data) return it->data + (global_row - it->row_start) * it->dim;
-#endif
       }
       return nullptr;
     }
@@ -849,8 +893,9 @@ struct Qwen4Exp::Impl {
       }
 
       gather_buf.assign(static_cast<size_t>(T) * ple_dim, 0);
-      // Parallelize random NFS shard page faults for prefill (T >= 8).
-      #pragma omp parallel for if (T >= 8) schedule(static)
+      // Compute addresses before touching the mapped pages. Even a single
+      // decode token can generate 16 independent network reads.
+      std::vector<const uint16_t*> sources(static_cast<size_t>(T) * ngram_heads);
       for (int t = 0; t < T; ++t) {
         const int i = context_len + t;
         const int64_t pos_in_seg = i - seg_start[i];
@@ -858,7 +903,6 @@ struct Qwen4Exp::Impl {
         for (int sh = 0; sh < ngram_size; ++sh) {
           shifted[sh] = (pos_in_seg >= sh && i - sh >= 0) ? hist[i - sh] : eos_token_id;
         }
-        uint16_t* dst = gather_buf.data() + static_cast<size_t>(t) * ple_dim;
         for (int ng = 2; ng <= ngram_size; ++ng) {
           int64_t mixed = shifted[0] * multipliers[0];
           for (int p = 1; p < ng; ++p) mixed ^= (shifted[p] * multipliers[p]);
@@ -869,12 +913,18 @@ struct Qwen4Exp::Impl {
             int64_t rem = mixed % vsize;
             if (rem < 0) rem += vsize;
             const int64_t grow = rem + head_offsets[h];
-            const uint16_t* src = lookup_row(grow);
-            if (src) {
-              std::memcpy(dst + static_cast<size_t>(h) * row_dim, src,
-                          static_cast<size_t>(row_dim) * sizeof(uint16_t));
-            }
+            sources[static_cast<size_t>(t) * ngram_heads + h] = lookup_row(grow);
           }
+        }
+      }
+#ifdef _OPENMP
+      const int threads = std::min(omp_get_max_threads(), T < 8 ? ngram_heads : T);
+#pragma omp parallel for if ((!preloaded || T >= 8) && threads > 1) num_threads(threads) schedule(static)
+#endif
+      for (int i = 0; i < T * ngram_heads; ++i) {
+        if (sources[i]) {
+          std::memcpy(gather_buf.data() + static_cast<size_t>(i) * row_dim, sources[i],
+                      static_cast<size_t>(row_dim) * sizeof(uint16_t));
         }
       }
       // Update context to last context_len tokens.
@@ -1046,7 +1096,7 @@ struct Qwen4Exp::Impl {
     dev_spec.n_linear = lin_idx;
     dev_spec.n_full = full_idx;
 
-    // PLE metadata + mmap'd host shards
+    // PLE metadata and host shards
     if (m.contains("ple") && m["ple"].is_object() && m["ple"].contains("layer_idx")) {
       const Json& pj = m["ple"];
       const int pli = pj["layer_idx"].as_int();
@@ -1056,13 +1106,27 @@ struct Qwen4Exp::Impl {
       ple.eos_token_id = pj["eos_token_id"].as_int64();
       ple.ngram_size = pj["ngram_size"].as_int();
       ple.heads_per_ngram = pj["heads_per_ngram"].as_int();
-      ple.ngram_heads = (ple.ngram_size - 1) * ple.heads_per_ngram;
-      ple.context_len = ple.ngram_size - 1;
       ple.ple_dim = pj["ple_embed_dim"].as_int();
       ple.row_dim = pj["dim"].as_int();
       for (const Json& v : pj["layer_multipliers"].items()) ple.multipliers.push_back(v.as_int64());
       for (const Json& v : pj["head_offsets"].items()) ple.head_offsets.push_back(v.as_int64());
       for (const Json& v : pj["head_vocab_sizes"].items()) ple.head_vocab_sizes.push_back(v.as_int64());
+      if (ple.ngram_size < 2 || ple.ngram_size > 8 || ple.heads_per_ngram <= 0 ||
+          ple.row_dim <= 0 || ple.ple_dim <= 0 || ple.ple_dim % ple.row_dim ||
+          ple.ple_dim / ple.row_dim != (ple.ngram_size - 1LL) * ple.heads_per_ngram) {
+        throw std::runtime_error("Qwen4Exp PLE: invalid n-gram geometry");
+      }
+      ple.context_len = ple.ngram_size - 1;
+      ple.ngram_heads = ple.context_len * ple.heads_per_ngram;
+      if (ple.multipliers.size() < static_cast<size_t>(ple.ngram_size) ||
+          ple.head_offsets.size() != static_cast<size_t>(ple.ngram_heads) ||
+          ple.head_vocab_sizes.size() != static_cast<size_t>(ple.ngram_heads) ||
+          std::any_of(ple.head_vocab_sizes.begin(), ple.head_vocab_sizes.end(),
+                      [](int64_t n) { return n <= 0; })) {
+        throw std::runtime_error("Qwen4Exp PLE: invalid head metadata");
+      }
+      const char* preload = std::getenv("COFFIN_CX_Q4_PLE_PRELOAD");
+      ple.preloaded = preload && *preload == '1';
       for (const Json& sj : pj["shards"].items()) {
         PleShard s;
         s.file = sj["file"].as_string();
@@ -1071,6 +1135,14 @@ struct Qwen4Exp::Impl {
         s.rows = sj["rows"].as_int64();
         s.dim = sj["dim"].as_int64();
         s.row_start = sj["row_start"].as_int64();
+        if (s.dim != ple.row_dim || s.offset < 0 || s.bytes <= 0 ||
+            s.bytes % (2 * s.dim) != 0 || s.bytes / (2 * s.dim) != s.rows) {
+          throw std::runtime_error("Qwen4Exp PLE: invalid shard geometry in " + s.file);
+        }
+        if (ple.preloaded) {
+          ple.shards.push_back(std::move(s));
+          continue;
+        }
 #if defined(__linux__) || defined(__APPLE__)
         s.fd = open(s.file.c_str(), O_RDONLY);
         if (s.fd < 0) throw std::runtime_error("Qwen4Exp PLE: cannot open shard " + s.file);
@@ -1084,10 +1156,15 @@ struct Qwen4Exp::Impl {
           s.fd = -1;
           throw std::runtime_error("Qwen4Exp PLE: mmap failed for " + s.file);
         }
+#ifdef __linux__
+        // Hash lookups have no spatial locality. Avoid large NFS read-around.
+        madvise(s.map_base, s.map_len, MADV_RANDOM);
+#endif
         s.data = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(s.map_base) + delta);
 #endif
         ple.shards.push_back(std::move(s));
       }
+      if (ple.preloaded) ple.preload_shards();
       dev_spec.ple.enabled = true;
       dev_spec.ple.layer_idx = pli;
       dev_spec.ple.key_proj = lin_of(pp + "key_proj");
@@ -1099,6 +1176,57 @@ struct Qwen4Exp::Impl {
       dev_spec.ple.ple_dim = ple.ple_dim;
       dev_spec.ple.conv_kernel = pj["conv_kernel_size"].as_int();
       dev_spec.ple.conv_dilation = pj["conv_dilation"].as_int();
+    }
+
+    // 视觉塔权重（q4pack 可选打包 model.visual.* -> visual.* F32 张量）。
+    if (c.vision.present && tensors.contains("visual.patch_w")) {
+      vision_cfg = vision_config_from_cfg(c.vision);
+      has_vision = true;
+      const q4exp::VisionConfig& vc = vision_cfg;
+      Qwen4VisionSpec& vs = dev_spec.vision;
+      vs.enabled = true;
+      vs.depth = vc.depth;
+      vs.hidden = vc.hidden_size;
+      vs.intermediate = vc.intermediate_size;
+      vs.num_heads = vc.num_heads;
+      vs.head_dim = vc.head_dim;
+      vs.in_channels = vc.in_channels;
+      vs.patch_size = vc.patch_size;
+      vs.temporal_patch_size = vc.temporal_patch_size;
+      vs.spatial_merge_size = vc.spatial_merge_size;
+      vs.merge_unit = vc.merge_unit;
+      vs.patch_dim = vc.patch_dim;
+      vs.num_position_embeddings = vc.num_position_embeddings;
+      vs.num_grid_per_side = vc.num_grid_per_side;
+      vs.out_hidden_size = vc.out_hidden_size;
+      vs.layer_norm_eps = vc.layer_norm_eps;
+      vs.rope_theta = vc.rope_theta;
+      vs.patch_w = f32_of("visual.patch_w");
+      vs.patch_b = f32_of("visual.patch_b");
+      vs.pos_embed = f32_of("visual.pos_embed");
+      vs.layers.resize(vc.depth);
+      for (int i = 0; i < vc.depth; ++i) {
+        const std::string p = "visual.l" + std::to_string(i) + ".";
+        Qwen4VisionLayerWeights& lw = vs.layers[i];
+        lw.n1w = f32_of(p + "n1w");
+        lw.n1b = f32_of(p + "n1b");
+        lw.n2w = f32_of(p + "n2w");
+        lw.n2b = f32_of(p + "n2b");
+        lw.qkv_w = f32_of(p + "qkv_w");
+        lw.qkv_b = f32_of(p + "qkv_b");
+        lw.proj_w = f32_of(p + "proj_w");
+        lw.proj_b = f32_of(p + "proj_b");
+        lw.fc1_w = f32_of(p + "fc1_w");
+        lw.fc1_b = f32_of(p + "fc1_b");
+        lw.fc2_w = f32_of(p + "fc2_w");
+        lw.fc2_b = f32_of(p + "fc2_b");
+      }
+      vs.mnorm_w = f32_of("visual.mnorm_w");
+      vs.mnorm_b = f32_of("visual.mnorm_b");
+      vs.mfc1_w = f32_of("visual.mfc1_w");
+      vs.mfc1_b = f32_of("visual.mfc1_b");
+      vs.mfc2_w = f32_of("visual.mfc2_w");
+      vs.mfc2_b = f32_of("visual.mfc2_b");
     }
   }
 };
@@ -1552,7 +1680,21 @@ const q4exp::VisionConfig& Qwen4Exp::vision_config() const { return impl_->visio
 void Qwen4Exp::enable_vision(bool quant) {
   Impl& im = *impl_;
   if (!im.has_vision) {
+    if (im.is_q4pack && im.cfg.vision.present) {
+      throw std::runtime_error(
+          "q4pack vision weights were not loaded (repack with model.visual.*)");
+    }
     throw std::runtime_error("this checkpoint has no vision_config");
+  }
+  if (im.is_q4pack) {
+    if (!im.dev_runner) {
+      throw std::runtime_error("Qwen4Exp q4pack vision requires enable_paging() first");
+    }
+    if (!im.dev_runner->has_device_vision()) {
+      throw std::runtime_error("q4pack vision weights were not loaded (repack with model.visual.*)");
+    }
+    im.vision_device_enabled = true;
+    return;
   }
   if (!im.tower) {
     if (im.vision_weights.keys().empty()) {
@@ -1565,6 +1707,12 @@ void Qwen4Exp::enable_vision(bool quant) {
 
 std::vector<float> Qwen4Exp::image_embeds(const std::vector<float>& pixel_values,
                                          const std::vector<int>& grid_thw) {
+  if (impl_->is_q4pack && impl_->vision_device_enabled) {
+    if (!impl_->dev_runner) {
+      throw std::runtime_error("vision tower not enabled (enable_vision())");
+    }
+    return impl_->dev_runner->vision_forward(pixel_values, grid_thw);
+  }
   if (!impl_->tower) {
     throw std::runtime_error("vision tower not enabled (enable_vision())");
   }

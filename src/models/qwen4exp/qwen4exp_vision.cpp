@@ -19,10 +19,6 @@ namespace coffin {
 namespace q4exp {
 namespace {
 
-}  // namespace
-
-namespace {
-
 constexpr float kPi = 3.14159265358979323846f;
 
 const Tensor& vs_tensor(const WeightStore& ws, const std::string& key) {
@@ -37,6 +33,18 @@ std::vector<float> ln_vec(const WeightStore& ws, const std::string& key) {
 LinearWeight vision_proj(const WeightStore& ws, const std::string& key) {
   if (ws.has(key)) return LinearWeight::from_store(ws, key);
   return LinearWeight::from_store(ws, "model.visual." + key);
+}
+
+// HF stores the Conv3d patch projection as [out, C, T, P, P]; the vision
+// forward consumes it as a flattened [out, C*T*P*P] GEMM weight.
+LinearWeight vision_patch_proj(const WeightStore& ws, const std::string& key) {
+  const std::string full = ws.has(key) ? key : "model.visual." + key;
+  const Tensor& t = ws.tensor(full);
+  if (t.dim() == 2) return LinearWeight::from_dense(t);
+  if (t.dim() < 2 || t.shape()[0] <= 0)
+    throw std::invalid_argument("VisionTower: bad patch_embed weight shape");
+  const int64_t n = t.shape()[0];
+  return LinearWeight::from_dense(t.view({n, t.numel() / n}));
 }
 
 void layer_norm(const float* x, const std::vector<float>& w,
@@ -125,7 +133,7 @@ VisionTower::VisionTower(const VisionConfig& cfg, WeightStore weights) : cfg_(cf
   Impl& im = *impl_;
   im.cfg = cfg;
 
-  im.patch_w = vision_proj(weights, "patch_embed.proj.weight");
+  im.patch_w = vision_patch_proj(weights, "patch_embed.proj.weight");
   im.patch_b = ln_vec(weights, "patch_embed.proj.bias");
   im.pos_embed = ln_vec(weights, "pos_embed.weight");
 
@@ -207,6 +215,96 @@ std::pair<int, int> merge_rc(int token, int h, int w, int m) {
 
 }  // namespace
 
+std::vector<VisionSegment> vision_segments(const std::vector<int>& grid_thw) {
+  std::vector<VisionSegment> segments;
+  int n_patches = 0;
+  for (size_t i = 0; i + 2 < grid_thw.size(); i += 3) {
+    const int t = grid_thw[i], h = grid_thw[i + 1], w = grid_thw[i + 2];
+    const int n = h * w;
+    for (int f = 0; f < t; ++f)
+      segments.push_back({n_patches + f * n, n_patches + (f + 1) * n});
+    n_patches += t * n;
+  }
+  return segments;
+}
+
+void vision_position_embedding(const VisionConfig& c, const std::vector<int>& grid_thw,
+                               const float* pos_embed, std::vector<float>& out) {
+  const int H = c.hidden_size;
+  const int m = c.spatial_merge_size;
+  const int side = c.num_grid_per_side;
+  int n_patches = 0;
+  for (size_t i = 0; i + 2 < grid_thw.size(); i += 3)
+    n_patches += grid_thw[i] * grid_thw[i + 1] * grid_thw[i + 2];
+  out.assign(static_cast<size_t>(n_patches) * H, 0.0f);
+
+  int off = 0;
+  for (size_t i = 0; i + 2 < grid_thw.size(); i += 3) {
+    const int t = grid_thw[i], h = grid_thw[i + 1], w = grid_thw[i + 2];
+    const auto taps = pos_taps(h, w, side);
+    const int n = h * w;
+    for (int f = 0; f < t; ++f) {
+      for (int tok = 0; tok < n; ++tok) {
+        const auto [row, col] = merge_rc(tok, h, w, m);
+        const Tap& tap = taps[row * w + col];
+        float* dst = out.data() + static_cast<size_t>(off + f * n + tok) * H;
+        for (int hh = 0; hh < H; ++hh) {
+          float acc = 0.0f;
+          for (int k = 0; k < 4; ++k) {
+            const int idx = tap.row[k] * side + tap.col[k];
+            acc += tap.wt[k] * pos_embed[static_cast<size_t>(idx) * H + hh];
+          }
+          dst[hh] = acc;
+        }
+      }
+    }
+    off += t * n;
+  }
+}
+
+void vision_rope_tables(const VisionConfig& c, const std::vector<int>& grid_thw,
+                        std::vector<float>& cos_out, std::vector<float>& sin_out) {
+  const int hd = c.head_dim;
+  const int half = hd / 2;
+  const int quarter = hd / 4;
+  const int m = c.spatial_merge_size;
+  int n_patches = 0;
+  for (size_t i = 0; i + 2 < grid_thw.size(); i += 3)
+    n_patches += grid_thw[i] * grid_thw[i + 1] * grid_thw[i + 2];
+  cos_out.assign(static_cast<size_t>(n_patches) * hd, 0.0f);
+  sin_out.assign(static_cast<size_t>(n_patches) * hd, 0.0f);
+
+  std::vector<float> inv(quarter);
+  for (int j = 0; j < quarter; ++j) {
+    const double freq = static_cast<double>(j) / quarter;
+    inv[j] = static_cast<float>(1.0 / std::pow(c.rope_theta, freq));
+  }
+  int off = 0;
+  for (size_t i = 0; i + 2 < grid_thw.size(); i += 3) {
+    const int t = grid_thw[i], h = grid_thw[i + 1], w = grid_thw[i + 2];
+    const int n = h * w;
+    for (int f = 0; f < t; ++f) {
+      for (int tok = 0; tok < n; ++tok) {
+        const auto [row, col] = merge_rc(tok, h, w, m);
+        const size_t base = static_cast<size_t>(off + f * n + tok) * hd;
+        for (int j = 0; j < quarter; ++j) {
+          const float fh = row * inv[j];
+          const float fw = col * inv[j];
+          cos_out[base + j] = std::cos(fh);
+          sin_out[base + j] = std::sin(fh);
+          cos_out[base + quarter + j] = std::cos(fw);
+          sin_out[base + quarter + j] = std::sin(fw);
+          cos_out[base + half + j] = std::cos(fh);
+          sin_out[base + half + j] = std::sin(fh);
+          cos_out[base + half + quarter + j] = std::cos(fw);
+          sin_out[base + half + quarter + j] = std::sin(fw);
+        }
+      }
+    }
+    off += t * n;
+  }
+}
+
 std::vector<float> VisionTower::forward(const std::vector<float>& pixel_values,
                                         const std::vector<int>& grid_thw) const {
   Impl& im = *impl_;
@@ -220,14 +318,9 @@ std::vector<float> VisionTower::forward(const std::vector<float>& pixel_values,
 
   // Count patches and segments.
   int n_patches = 0;
-  std::vector<std::pair<int, int>> segments;  // [start, end)
-  for (size_t i = 0; i + 2 < grid_thw.size(); i += 3) {
-    const int t = grid_thw[i], h = grid_thw[i + 1], w = grid_thw[i + 2];
-    const int n = h * w;
-    for (int f = 0; f < t; ++f)
-      segments.emplace_back(n_patches + f * n, n_patches + (f + 1) * n);
-    n_patches += t * n;
-  }
+  for (size_t i = 0; i + 2 < grid_thw.size(); i += 3)
+    n_patches += grid_thw[i] * grid_thw[i + 1] * grid_thw[i + 2];
+  const std::vector<VisionSegment> segments = vision_segments(grid_thw);
   if (static_cast<int>(pixel_values.size()) != n_patches * c.patch_dim)
     throw std::runtime_error(
         "VisionTower::forward: pixel_values row width/count mismatch");
@@ -246,69 +339,15 @@ std::vector<float> VisionTower::forward(const std::vector<float>& pixel_values,
   }
 
   // Positional embedding (bilinear taps, merge-block order).
-  std::vector<float> pos(n_patches * H, 0.0f);
-  {
-    const int side = c.num_grid_per_side;
-    int off = 0;
-    for (size_t i = 0; i + 2 < grid_thw.size(); i += 3) {
-      const int t = grid_thw[i], h = grid_thw[i + 1], w = grid_thw[i + 2];
-      const auto taps = pos_taps(h, w, side);
-      const int n = h * w;
-      for (int f = 0; f < t; ++f) {
-        for (int tok = 0; tok < n; ++tok) {
-          const auto [row, col] = merge_rc(tok, h, w, m);
-          const Tap& tap = taps[row * w + col];
-          for (int hh = 0; hh < H; ++hh) {
-            float acc = 0.0f;
-            for (int k = 0; k < 4; ++k) {
-              const int idx = tap.row[k] * side + tap.col[k];
-              acc += tap.wt[k] * im.pos_embed[idx * H + hh];
-            }
-            pos[(off + f * n + tok) * H + hh] += acc;
-          }
-        }
-      }
-      off += t * n;
-    }
-  }
+  std::vector<float> pos;
+  vision_position_embedding(c, grid_thw, im.pos_embed.data(), pos);
   for (int p = 0; p < n_patches * H; ++p) x[p] += pos[p];
 
   // Axial RoPE cos/sin [N, hd]. Layout: [ch, cw, ch, cw] (quarters of hd),
   // paired i with i + hd/2 in the HF half-swap convention.
   const int half = hd / 2;
-  const int quarter = hd / 4;
-  std::vector<float> inv(quarter);
-  for (int j = 0; j < quarter; ++j) {
-    const double freq = static_cast<double>(j) / quarter;
-    inv[j] = static_cast<float>(1.0 / std::pow(c.rope_theta, freq));
-  }
-  std::vector<float> cos_tbl(n_patches * hd), sin_tbl(n_patches * hd);
-  {
-    int off = 0;
-    for (size_t i = 0; i + 2 < grid_thw.size(); i += 3) {
-      const int t = grid_thw[i], h = grid_thw[i + 1], w = grid_thw[i + 2];
-      const int n = h * w;
-      for (int f = 0; f < t; ++f) {
-        for (int tok = 0; tok < n; ++tok) {
-          const auto [row, col] = merge_rc(tok, h, w, m);
-          for (int j = 0; j < quarter; ++j) {
-            const float fh = row * inv[j];
-            const float fw = col * inv[j];
-            const int base = (off + f * n + tok) * hd;
-            cos_tbl[base + j] = std::cos(fh);
-            sin_tbl[base + j] = std::sin(fh);
-            cos_tbl[base + quarter + j] = std::cos(fw);
-            sin_tbl[base + quarter + j] = std::sin(fw);
-            cos_tbl[base + half + j] = std::cos(fh);
-            sin_tbl[base + half + j] = std::sin(fh);
-            cos_tbl[base + half + quarter + j] = std::cos(fw);
-            sin_tbl[base + half + quarter + j] = std::sin(fw);
-          }
-        }
-      }
-      off += t * n;
-    }
-  }
+  std::vector<float> cos_tbl, sin_tbl;
+  vision_rope_tables(c, grid_thw, cos_tbl, sin_tbl);
   const float scale_attn = 1.0f / std::sqrt(static_cast<float>(hd));
 
   for (Impl::Block& blk : im.blocks) {
@@ -351,7 +390,7 @@ std::vector<float> VisionTower::forward(const std::vector<float>& pixel_values,
 
     std::vector<float> attn_out(n_patches * heads * hd, 0.0f);
     for (const auto& seg : segments) {
-      const int s = seg.first, e = seg.second;
+      const int s = seg.start, e = seg.end;
       for (int hh = 0; hh < heads; ++hh) {
         for (int qp = s; qp < e; ++qp) {
           std::vector<float> scores(e - s);

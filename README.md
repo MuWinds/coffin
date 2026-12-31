@@ -1,7 +1,7 @@
 # coffin.cpp
 
 coffin 推理引擎的 C++17 重写，参照 llama.cpp 的工程形态：一个自包含的静态库
-`libcoffin` + 若干命令行工具，**零第三方依赖**（只用 C++17 标准库与系统 socket）。
+`libcoffin` + 若干命令行工具。基础构建只需 C++17 标准库与系统 socket，压缩 PNG 输入可选用系统 zlib。
 C++ 实现独立成体系，不依赖 Python 运行时，也不提供 Python 绑定/兼容层。
 
 ```powershell
@@ -247,8 +247,10 @@ PP 按层区间切 stage 并在前向用 `relay_send/relay_recv` 接力激活。
 
 已知限制：
 
-* 图像解码仅支持 PNG（stored deflate）与 PPM P6；WebP/JPEG/BMP 在协议校验层会报
-  `unsupported image format`。图像缩放在 C++ 侧用双线性（Python 参考用 PIL BICUBIC）。
+* CLI 和服务端支持 PPM P6 及 8 位非交错 PNG（灰度、灰度加透明度、RGB、RGBA）。
+  CMake 检测到 zlib 时会显示 `PNG input: system zlib`，支持常规压缩截图。可用
+  `-DZLIB_ROOT=<安装目录>` 指定搜索位置。未找到 zlib 时仅支持未压缩的 PNG 数据块。
+  暂不解码 WebP/JPEG/BMP。图像缩放在 C++ 侧用双线性（Python 参考用 PIL BICUBIC）。
 * mRoPE 频率分段取配置值或默认 `(11,11,10)`；checkpoint 的自定义 `mrope_section` 会被模型读取。
 
 ## 与 Python 实现的数值口径差异

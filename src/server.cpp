@@ -11,6 +11,7 @@
 #include "coffin/model.hpp"
 #include "coffin/protocol.hpp"
 #include "coffin/models/qwen35/qwen35.hpp"
+#include "coffin/models/qwen4exp/qwen4exp.hpp"
 #include "coffin/backend_registry.hpp"
 #include "coffin/tokenizer.hpp"
 
@@ -218,19 +219,26 @@ bool prepare_chat(const ServerConfig& cfg, LLMEngine* engine, const Tokenizer& t
   std::shared_ptr<const MMInput> mm;
   if (!parsed.images.empty()) {
     Model* m = engine->model();
-    Qwen35* q = dynamic_cast<Qwen35*>(m);
     if (!cfg.vision) {
       if (err_out) *err_out = "this server was started with --no-vision: image inputs are disabled";
       if (status_out) *status_out = 503;
       return false;
     }
-    if (!q || !q->has_vision()) {
+    Qwen35* q = dynamic_cast<Qwen35*>(m);
+    Qwen4Exp* q4 = dynamic_cast<Qwen4Exp*>(m);
+    const bool qwen35_vision = q && q->has_vision();
+    const bool qwen4_vision = q4 && q4->has_vision();
+    if (!qwen35_vision && !qwen4_vision) {
       if (err_out) *err_out = "this server cannot serve images (no vision tower was loaded; see --no-vision)";
       if (status_out) *status_out = 503;
       return false;
     }
     try {
-      PreparedMM prepared = prepare_request_mm(parsed.images, *q, tok, ids, limits, cfg.vision_int8);
+      PreparedMM prepared = qwen35_vision
+                                ? prepare_request_mm(parsed.images, *q, tok, ids, limits,
+                                                     cfg.vision_int8)
+                                : prepare_request_mm(parsed.images, *q4, tok, ids, limits,
+                                                     cfg.vision_int8);
       mm = prepared.mm;
       ids = std::move(prepared.prompt_ids);
     } catch (const std::exception& e) {

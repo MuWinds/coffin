@@ -199,21 +199,47 @@ instantiated on fp32.
 
 ## Qwen4-35B-A3B 单卡 BI-V100 优化路径（`q4pack`）
 
-`~/models/Qwen4-35B-A3B` 主干（不含 40.96 GB 主机侧 PLE n-gram 表）在 BF16 下占 70.08 GB，但路由专家（256 选 8）转 W4G128 后仅 **16.61 GB**，叠加 INT8 稠密（3.40 GB）、直量化 W4 稠密（1.16 GB）与 BF16 Embedding（1.02 GB）可完整常驻单张 32 GB BI-V100，**彻底消除 TP4 跨卡 all-reduce 开销**；128 分片 PLE 表通过 Linux `mmap` 常驻主机内存（0 VRAM，二分查找 + `T >= 8` OpenMP 并行缺页）。
+当前单卡配置使用 W4G128 路由专家、INT8 稠密投影和 BF16 词嵌入。PLE 表分为 128 片，共 40.96 GB（38.15 GiB），保存在主机侧。两种 PLE 读取方式都沿用原有 q4pack，启动时需要能访问 manifest 中的源分片。
+
+### 单卡解码与主机内存
+
+长驻服务可以用 `COFFIN_CX_Q4_PLE_PRELOAD=1`。加载模型时最多 16 个线程并行顺序读取各分片，推理时直接从进程内存取数。单进程 TP 共享一份表，多进程各自分配。请为每个模型实例额外预留约 38.15 GiB 主机内存，冷启动还需要从存储读取整张表。
+
+默认值 `0` 保留按需映射，适合短任务或主机内存受限的场景。Linux 使用 `MADV_RANDOM`，避免对散列地址周围的页面预读。启用 OpenMP 时，同一个 token 的不同 n-gram 头可以并行取数。
+
+```sh
+export OMP_NUM_THREADS=16
+export COFFIN_CX_Q4_PLE_PRELOAD=1
+build-corex/bin/bench_q35 "$HOME/models/Qwen4-35B-A3B-q4pack" direct 0 128
+```
+
+2026-12-31，BI-V100 单卡，作业 7549，真实 PLE，热文件缓存。`bench_q35 direct` 使用默认 5 token 提示，生成 128 token，跳过前 4 次 decode，记录单步 forward 时间。以下为新旧程序交替运行各 3 次的结果，不含加载、采样和 HTTP 开销。
+
+| 指标 | 本轮前 | 本轮后 |
+| --- | ---: | ---: |
+| 解码吞吐中位数 | 49.82 tok/s | 51.45 tok/s（+3.3%） |
+| 三次吞吐范围 | 48.70–49.85 tok/s | 51.18–52.10 tok/s |
+| 热预填充 512 token 中位数 | 416.14 ms | 415.65 ms |
+
+另用 15 token 代码提示测试主机常驻模式，峰值 RSS 为 43.64 GiB，进程主缺页为 0，解码 51.10 tok/s。该次进程总耗时 12.67 秒，原版按需映射为 10.63 秒。两组提示的 128 个贪心 token 均与原版一致。文件缓存温度会影响加载时间和按需读取延迟。
+
+作业 7550 使用 2041 token 提示，保存 64 步全词表 FP32 logits。主机常驻、默认按需映射和关闭 BF16 路由三组输出均与旧版逐字节相同，每组 63,569,920 字节。单次测得解码分别为 48.50、48.53、47.35 tok/s，旧版为 46.43 tok/s。作业 7551 的 CLI 中文请求生成 96 token，正文一致，旧版和主机常驻新版分别为 43.87、44.52 tok/s，热缓存加载时间为 8.09、9.65 秒。
+
+CoreX 构建通过 258 项测试，含 `tests/test_corex_q4_decode.cpp` 的路由概率、专家编号、GDN 卷积与循环状态、BF16 输出对拍。CPU 构建通过 256 项测试。
 
 ### 离线打包
 
 ```sh
-# 1. 主权重 + 路由专家 W4G128 + PLE 分片元数据（~300s on compute node）
+# 主权重、路由专家 W4G128 及 PLE 分片元数据
 python tools/pack_qwen4_biv100.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-q4pack --workers 16
-
-# 2. 可选：稠密层直量化 BF16 -> W4G128（~34s，消除 BF16->INT8->W4 双重量化误差）。
-#    默认仅打包稠密辅助投影；lm_head 默认保留 INT8（--w4-lmhead 才打 W4）。
-#    该 dense_w4.bin 仅在 COFFIN_CX_Q4_W4_DENSE=1 时被设备侧启用。
-python tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-q4pack
 ```
 
-### 核心优化（`kernels/qwen4_ops.cu` + `CorexQwen4Runner`）
+### 当前解码实现
+
+- 路由投影按专家分块，128 线程并行保留原有四组 FP32 累加顺序。单个 warp 完成 256 个概率的 softmax 和 Top-8，概率相同时优先选择较小的专家编号。原始模型 40 层均可无损恢复 BF16 权重。作业 7545 的独立微基准中，路由投影从 18.26 降至 9.48 μs，Top-8 从 19.29 降至 10.76 μs。
+- 线性注意力在一个核中完成 4-tap 卷积、归一化、GDN 状态更新和 sigmoid 门控 RMSNorm，直接写入 INT8 输出投影所需的 BF16 激活，每个 token 减少 30 次发射。超连接 INT8 路径也跳过了多余的 FP16 归一化输出。
+
+### 历史实验（含已移除的 W4 稠密路径）
 
 - **修正残差写回语义**：对齐 `models/qwen4exp/gated_residual.py`，`fuse_inject_next_rms` 与 PLE 前 `hc_inject_f32` 写入**未归一化残差流 `x_d`**（而非 `xn_d`），40 层与 PyTorch 参考误差 0.04%–0.50%。
 - **Decode 融合与减发射**：
@@ -226,7 +252,7 @@ python tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-
   - `router`（`T > 4`）与 `hc_write_gate` 走 `libcublas` `gemm_ex_f32_tn`（`T=2041` 路由 `785.6 → 12.6 ms`，**62×**）。
   - MoE `moe_prefill_mode=1`：活跃专家按 `CB_MIN=32` 分流——大专家批量 `dequant_w4g128_batch_to_f16`（`gu` B=4、`dn` B=8，L2-hot）+ `libcublas` `gemm_ex_f16_tn_f32` + 单次全局 `silu`（3,713 次 → 40 次）；小专家走 `BM=4` 复用 `one_range`（跳过 6 MB 反量化与 `cublas`）。
 
-### 实测端到端成绩（`gpu-node-06` BI-V100 单卡，`~/models/Qwen4-35B-A3B-q4pack`）
+### 历史端到端成绩（`gpu-node-06` BI-V100 单卡，`~/models/Qwen4-35B-A3B-q4pack`）
 
 | 指标 | Python TP4 基线 (`qwen4-tp4-report.md`) | 初版 `q4c1` | `q4c11` | **`q4c16`（ATG 最终）** | 相对 TP4 加速 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -256,8 +282,9 @@ python tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-
 
 - `COFFIN_CX_Q4_DENSE_W4_DIRECT=1|0`（默认 `1`）：存在 `dense_w4.bin` 时加载 BF16 直量化 W4 权重（注：Qwen4 稠密层已固定走高精度 INT8 路径，不再提供 `COFFIN_CX_Q4_W4_DENSE` / `KEEP_LMHEAD` / `KEEP_OUT`）。
 - `COFFIN_CX_Q4_FUSE_SHARED=1|0`（默认 `1`）：decode 融合共享专家进路由专家核。
-- `COFFIN_CX_Q4_FUSE_CD_DRG=1|0`（默认 `1`）：decode 融合 `conv_delta_prologue` + `delta_rms_gated_sig_f16`。
-- `COFFIN_CX_Q4_ROUTER_I8=1|0`（默认 `0`）：decode 路由使用 INT8 per-row；默认 `0` 时 router 走 F32 高精度路径（`shared_gate` 始终 F32，不被 W4 化）。
+- `COFFIN_CX_Q4_FUSE_CD_DRG=1|0` 默认开启 BF16 输出的 GDN 融合解码，设为 `0` 可对照原来的两次发射。
+- `COFFIN_CX_Q4_ROUTER_BF16=1|0` 默认开启单 token 的 BF16 权重路径（256 专家、隐藏维 2048、Top-8）。每层先检查能否精确转换，不满足时回退 FP32。激活、累加、softmax 和路由权重输出仍为 FP32。预填充保留 FP32 矩阵，解码副本每卡额外占用 40 MiB。设为 `0` 使用 FP32 权重。
+- `COFFIN_CX_Q4_ROUTER_I8=1|0` 默认为 `0`，显式选择 INT8 路由时优先于 BF16。`shared_gate` 使用 FP32。
 - `COFFIN_CX_Q4_ROUTER_64BLK=0|1`（默认 `0`）：实验性单核 64-block 融合 router logits+topk。
 - `COFFIN_CX_Q4_PERSIST_HC_MODE=0|1|2`（默认 `0`）：实验性持久化 HC 融合（`1`=16-blk、`2`=64-blk；可叠加 `COFFIN_CX_Q4_PERSIST_ROUTER=1`）。
 - `COFFIN_CX_Q4_HC_RMS_MODE=2|1|0`（默认 `2`）：`2`=4-block 并行+原地更新，`1`=512 线程，`0`=256 线程。
@@ -270,7 +297,25 @@ python tools/pack_dense_w4.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-
 - `COFFIN_CX_Q4_MOE_GU_F16=0|1`（默认 `0`）：BI-V100 上 `gemm_ex_f16_tn_f32`（`0`）比 `tn_f16`（`1`）快 58 ms。
 - `COFFIN_CX_Q4_SKIP_PLE=0|1`（默认 `0`）：仅用于纯 GPU 性能基准，跳过主机 `ple.gather` 与设备 PLE 核。
 
-#### 状态同步、mRoPE 与 MTP 说明
+### 视觉（Vision）支持（CoreX / `q4pack`）
+
+Qwen4-35B-A3B 的视觉塔（ViT，`depth=27, hidden=1152, heads=16, head_dim=72, intermediate=4304, out_hidden=2048`）已接入 `q4pack` + CoreX：
+
+- **打包**：重新运行 `python tools/pack_qwen4_biv100.py --src ... --dst ...`，脚本会把 `model.visual.*`（patch_embed / pos_embed / 27×blocks / merger）按 F32 写入 `dense.bin`（张量名 `visual.*`，约 **1.8 GiB**），并在 `manifest.json` 记录 `vision` 元数据。旧 `q4pack` 未含 `visual.patch_w` 时仍可纯文本运行，带图请求会明确报 `q4pack vision weights were not loaded`。
+- **设备执行器（`CorexVisionEngine`）**：所有线性层走 `cublas` f32 GEMM（`gemm_ex_f32_tn` / 新增 `gemm_ex_f32_nn`）；LayerNorm / 两种 GELU（块内 `gelu_pytorch_tanh`、merger 精确 `erf`）/ qkv 拆分+轴向 2D RoPE / head→token / 图像嵌入覆写由 `kernels/vision_ops.cu` 提供；bias 复用 `coffin_moss_add_bias`，残差复用 `coffin_moss_res`，softmax 复用 `coffin_moss_softmax`（全部 f32，无 fp64）。位置嵌入双线性抽头与轴向 RoPE cos/sin 在 host 用 `q4exp::vision_position_embedding` / `vision_rope_tables` 预计算后上传；注意力按「每图每帧一段」逐头执行（`q @ k^T` → softmax → `scores @ v`）。权重在首次带图请求时惰性上传（`has_device_vision()` / `vision_forward()`），TP 模式仅在 rank 0 持有视觉权重。
+- **请求链路**：`Qwen4Exp::load_q4pack` 解析 `visual.*` 填充 `Qwen4DeviceSpec::vision`；`enable_vision()`/`image_embeds()` 在 q4pack+CoreX 下走 `dev_runner->vision_forward()`；`mm_prep` 的 `prepare_request_mm(Qwen4Exp&, ...)` 与 server/CLI 带图分支已泛化到 Qwen4Exp。`CorexQwen4Runner::run()` 在 `coffin_embed_lookup_bf16_repeat` 之后按 `mm->spans` 与当前块 `[start_pos, start_pos+T)` 求交，上传 `mm->embeds` 重叠行并用 `coffin_vision_overwrite_embed_f32` 覆写 4 路残差流；mRoPE/`rope_delta` 由既有 `prepare_request_rope` 处理。
+- **预处理布局**：`pixel_values_from_rgb(..., temporal_patch_size, spatial_merge_size)` 已对齐 Qwen processor——行内布局 `(C, T, ph, pw)`、静态帧沿时间维复制、行序为 merge 块顺序 `(block_row, block_col, intra_r, intra_c)`；旧调用不传后两个参数时保持向后兼容默认。
+- **真机验证（BI-V100，CoreX 3.2.1 / `ivcore10`）**：
+  - `vision_ops.cu` 与 `CorexVisionEngine` 已随 `coffin` 全量构建通过（CoreX clang，含 `coffin-tests` / `coffin-cli` / `coffin-server`）；真机全量 `coffin-tests` **256 passed, 0 failed**（含 `corex_qwen4_vision_matches_cpu_reference`，覆盖单图与多图多帧分段）。
+  - **真实 27 层权重数值对拍**（`~/models/Qwen4-35B-A3B` BF16 原始权重 vs q4pack CoreX 设备视觉塔）：`{1,4,4}` `max_diff=2.26e-6` / `mean_diff=2.59e-7`，`{1,8,8}` `max_diff=2.89e-6` / `mean_diff=1.99e-7`，输出全部 finite。
+  - **设备视觉编码耗时**：`16×16` grid（64 输出 token）**0.053 s**、`32×32`（256 token）**0.150 s**、`48×48`（576 token）**0.371 s**（首次调用含权重上传约 0.36 s，常驻约 1.8 GiB VRAM）。
+  - **端到端**：CLI 纯文本输出正常，带图请求（64×64 PPM）输出 `Red`；server 在 `--prefill-quantum 8` 分块 prefill 下纯文本 / 单图 / 双图 `image_url` 请求均 HTTP 200（`prompt_tokens=27/54/73`），跨块 `mm->spans` 图像嵌入覆写正常。
+  - 真实 HF 权重 `model.visual.patch_embed.proj.weight` 为 5D `[out,C,T,P,P]`，`VisionTower` 构造时展平为 2D，并补 `qwen4exp_vision_flattens_5d_patch_weight` 回归测试。
+  - 参考 q4pack 目录 `~/models/Qwen4-35B-A3B-q4pack-vision`：在旧 `dense.bin` 后追加 333 个 `visual.*` F32 张量（`dense.bin` 3,404,182,528 B → **5,191,221,248 B**），`experts_w4.bin` / `dense_w4.bin` / `dense_w4_manifest.json` 复用旧包硬链接。
+- **图像输入**支持 PPM P6 和 8 位非交错的灰度、灰度加透明度、RGB、RGBA PNG。部署截图识别服务时，确认 CMake 输出 `PNG input: system zlib`，以支持固定和动态 Huffman 压缩的 PNG。未检测到 zlib 时只能解码使用 stored 块的 PNG。
+- **已知限制**：注意力逐头逐段发射，小图可用但大图/多图延迟偏高，后续可合并 batched GEMM/softmax；视觉权重 f32 常驻约 1.8 GiB VRAM，仅在首次带图请求后占用。
+
+### 状态同步、mRoPE 与 MTP 说明
 
 - **线性状态双向同步**：GDN conv（fp32 ring）+ recurrent 状态、PLE conv/隐状态均支持 `sync_state_to_host` / `upload_state_from_host`（含 TP 通道散列/切片）；`reset_row` 清该 row 的 GDN/PLE 状态；prefix KV 块经 `export_kv_block_to_host` / `import_kv_block_from_host` 双向刷新并回写 `slot_resident_`。QSA indexer 选块状态与位置/rope offset 留在主机侧（设备路径无独立 indexer 缓存），由模型快照结构管理。
 - **mRoPE 三轴/interleaved**：Q4 runner 在 host 侧按请求逐 token 构建 cos/sin 行表——多模态请求取 `mm.positions` 的 T/H/W 三轴位置，调用与 CPU `mrope_cos_sin` 同一实现（section `[11,11,10]` 频率分配、`cat(half,half)` 交错配对）；纯文本复用一维位置表。设备内核按请求内行号 `i` 读 `cos[i*rot]`。**该 host 侧 mRoPE 路径需真机对拍验证**（CoreX 无法在本机编译/运行）。
@@ -391,7 +436,7 @@ build-corex/bin/coffin-cli -m "$MODEL" --backend corex --stream \
 
 ## 本机验证范围
 
-- 默认 CPU 构建（无 SDK）在 Windows（MSYS2 UCRT64）与 Linux 均通过，`coffin-tests` 均 **225 passed, 0 failed**（含 Qwen3.5/MTP、投机解码与回退对照测试）。
-- CoreX 后端在 BI-V100（CoreX 3.2.1，`ivcore10`）上用 CoreX clang 全量编译 `coffin` 库、`coffin-cli` 与 `bench_q35` 并实际运行；内核微基准对拍（`mrow`、MoE smallm、`delta_seq_record`/`delta_commit` 误差 ≤1e-4）与 35B-A3B 端到端贪婪一致性已实测通过。
+- 默认 CPU 构建（无 SDK）在 Windows（MSYS2 UCRT64）与 Linux 均通过，`coffin-tests` 均 **256 passed, 0 failed**（含 Qwen3.5/MTP、Qwen4-Exp 视觉塔 golden、5D patch 权重展平与几何/预处理布局、投机解码与回退对照测试）。
+- CoreX 后端在 BI-V100（CoreX 3.2.1，`ivcore10`）上用 CoreX clang 全量编译 `coffin` 库、`coffin-cli`、`coffin-server` 与 `bench_q35` 并实际运行；`coffin-tests` 真机 **256 passed, 0 failed**；内核微基准对拍（`mrow`、MoE smallm、`delta_seq_record`/`delta_commit` 误差 ≤1e-4）、Qwen4 视觉塔真实权重对拍（`max_diff≈2.9e-6`）与 35B-A3B 端到端贪婪一致性已实测通过。
 - 探针工具 `tools/bench_backend.cpp`：列出编译进的后端，计时 dense/int8 linear
   与 decode/prefill 注意力；`tools/bench_q35.cpp`：针对 `q35pack` 的端到端 prefill/decode/投机解码基准与 verify 对拍工具。

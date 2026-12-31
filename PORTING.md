@@ -1,7 +1,7 @@
 # coffin.cpp — 移植说明（Python `coffin/` → C++17）
 
 根目录是 coffin 引擎的 C++17 重写，参照 llama.cpp 的工程形态：一个自包含的静态库
-`libcoffin` + 若干个可执行文件，零第三方依赖（只用 C++17 标准库；网络用系统 socket）。
+`libcoffin` + 若干个可执行文件。基础构建只需 C++17 标准库与系统 socket，系统 zlib 可选。
 
 ```
 .
@@ -99,22 +99,22 @@ C++ 实现是独立成体系的：不依赖 Python 运行时、不提供 Python 
 |---|---|---|
 | CPU 参考后端（全部算子） | ✅ | ✅ 单线程 fp32，算子级/pipeline golden 对齐 |
 | HIP 后端 | ✅ | ✅ 代码完成（`Backend` 16 方法 + 批量扩展接口，`backends/hip/*.hip` 内核 + `cmake/hip.cmake`；权重驻留缓存、激活缓冲复用、整批 GEMM、多 token prefill 注意力）；本机无 HIP SDK，**未编译/未在 GPU 上验证**，见 `backends/hip/README.md` |
-| CoreX 后端 | ✅ | ✅ 代码完成（16 方法 + 批量扩展接口，整批 GEMM、设备 mRoPE、decode/prefill 注意力；`backends/corex/**` + `cmake/corex.cmake`）；本机无 CoreX 工具链，**未编译/未在设备上验证**，见 `backends/corex/README.md` |
+| CoreX 后端 | ✅ | ✅ 代码完成（16 方法 + 批量扩展接口，整批 GEMM、设备 mRoPE、decode/prefill 注意力；`backends/corex/**` + `cmake/corex.cmake`）；已在 BI-V100 真机（CoreX 3.2.1 / `ivcore10`）编译并运行验证，见 `backends/corex/README.md` |
 | 后端运行时选择 | ✅ | ✅ `--backend cpu\|hip\|corex`、`COFFIN_BACKEND` 环境变量、`backend_registry.hpp`（`available_backends/create_backend/select_backend`） |
 | safetensors / int8-nk 预量化读写（含 q8-moe 索引） | ✅ | ✅（dense 写 f32；量化策略比 Python 更保守：不量化 embed/lm_head/norm/conv1d/visual/路由门） |
 | PagedKVCache / RadixCache / BlockManager | ✅ | ✅ |
 | LLMEngine（分块预填充、分页、前缀复用、采样、超时） | ✅ | ✅ 单流/多流行隔离（`max_num_seqs>1` 时 `Sequence.row` + `BlockManager::attach(rows)`，按序列独立状态行；调度仍逐序列前向）；采样对齐 Python（最近 1024 token presence penalty 窗口、`SamplingParams.seed` 确定性、top-k/top-p/贪心语义），投机仅在 temp<=0 时启用；调度器对齐轮转公平性、预填充 token 预算、抢占打分与冷却；新增 `generate(..., on_token)` / `stream(Sequence*)` 回调接口 |
 | Qwen3.5 稠密模型（GDN 线性注意力 + GQA 全注意力） | ✅ | ✅ golden 对齐（argmax 31/31，最大 logit 差 ~1e-2） |
 | Qwen3.5 MoE（SparseMoE） | ✅ | ✅ router softmax/top-k/renorm、shared expert（sigmoid 门）、routed experts 加权求和；dense / int8-nk / q8-moe 三维栈；golden 对齐 |
-| Qwen3.5 Vision tower | ✅ | ✅ 独立 `VisionTower` + 模型内集成（懒加载 `model.visual.*` / vision_config，`has_vision()/enable_vision()/image_embeds()`）；`MMInput`（嵌入/三维 mRoPE 位置/rope_delta/digest/spans）随 `Sequence` 调度，前缀缓存按 digest 媒体 id 加盐；`image_io`/`mm_prep` 提供 data URL/base64、PNG/PPM 解码、min/max pixels 缩放补边、归一化与 `<|image_pad|>` 占位展开；CLI `--image` 与 server `image_url` 接入。**剩余**：仅支持 PNG(stored)/PPM（无 JPEG/WebP），缩放为双线性（Python 为 PIL BICUBIC） |
+| Qwen3.5 Vision tower | ✅ | ✅ 独立 `VisionTower` + 模型内集成（懒加载 `model.visual.*` / vision_config，`has_vision()/enable_vision()/image_embeds()`）；`MMInput`（嵌入/三维 mRoPE 位置/rope_delta/digest/spans）随 `Sequence` 调度，前缀缓存按 digest 媒体 id 加盐；`image_io`/`mm_prep` 提供 data URL/base64、PNG/PPM 解码、min/max pixels 缩放补边、归一化与 `<|image_pad|>` 占位展开；CLI `--image` 与 server `image_url` 接入。**剩余**：支持 8 位非交错 PNG 和 PPM，压缩 PNG 需 zlib，暂不支持 JPEG/WebP，缩放为双线性（Python 为 PIL BICUBIC） |
 | Qwen3.5 MTP / 投机解码 | ✅ | 🟡 模型侧 `has_mtp()`/`mtp_step()`（独立草稿 KV 池）+ 引擎单流投机闭环：草稿链、主模型一次前向校验 K+1、贪心接受/拒绝、部分接受回滚线性状态与 KV 游标、EOS/max_tokens 截断、草稿/接受/轮数统计；`--spec-k` 开关；仅 temperature<=0 启用（与 Python 一致）、支持 `spec_min_ctx`；多模态请求自动退回普通解码。**剩余**：批量投机（`spec_step_batch`）、图捕获、MTP 与 TP/EP/PP 叠加未移植 |
-| Qwen4-Exp 模型族 | ✅ | 🟡 文本主链路（GatedResidual、分组零中心 RMSNorm、GDN、MoE、RoPE、PagedKVCache、snapshot/restore）tiny golden 20/20 对齐；已补 **PLE/n-gram 注入（CPU 稠密表 + splitmix64 哈希 + 短卷积 + 状态快照）**、**QSA 稀疏 indexer/索引注意力（CPU 参考路径，未启用时回退稠密 GQA）**、MM 文本侧占位注入 + 三维 mRoPE、MTP 草稿层对齐（`mtp.layer_types`、索引器装载）、**独立视觉塔**（`qwen4exp_vision.hpp/cpp`：PatchEmbed/双线性位置插值/轴向 VisionRoPE/双向 ViT 块/2×2 merger，支持 `vision.*` + `model.visual.*` 权重，`has_vision()/enable_vision()/image_embeds()`）。**剩余**：PLE/QSA/MTP/视觉嵌入与真实参考的数值逐位对拍尚未收敛（现有测试为形状/有限/确定性 + 宽松容差 6e-2 冒烟）；QSA 历史未纳入前缀快照；MTP 草稿步仍走稠密 GQA；流式分片 ngram 大表（95GB）未支持 |
+| Qwen4-Exp 模型族 | ✅ | 🟡 文本主链路（GatedResidual、分组零中心 RMSNorm、GDN、MoE、RoPE、PagedKVCache、snapshot/restore）tiny golden 20/20 对齐；已补 **PLE/n-gram 注入（CPU 稠密表 + splitmix64 哈希 + 短卷积 + 状态快照）**、**QSA 稀疏 indexer/索引注意力（CPU 参考路径，未启用时回退稠密 GQA）**、MM 文本侧占位注入 + 三维 mRoPE、MTP 草稿层对齐（`mtp.layer_types`、索引器装载）、**独立视觉塔**（`qwen4exp_vision.hpp/cpp`：PatchEmbed/双线性位置插值/轴向 VisionRoPE/双向 ViT 块/2×2 merger，支持 `vision.*` + `model.visual.*` 权重，`has_vision()/enable_vision()/image_embeds()`；golden 已用修正 `transpose(0,1)` 的参考重生成并对齐到 `1e-4`）；**CoreX q4pack 视觉**：`pack_qwen4_biv100.py` 打包 `model.visual.*`（F32 `visual.*`），`CorexVisionEngine`（cublas f32 GEMM + `vision_ops.cu` + moss f32 算子，逐图逐帧段注意力，惰性上传权重，TP 仅 rank 0）、`CorexQwen4Runner::run()` 按 `mm->spans` 覆写图像嵌入、`mm_prep`/server/CLI 泛化到 Qwen4Exp；`pixel_values_from_rgb` 布局修正为 `(C,T,ph,pw)` + merge 块序 + 时间复制；视觉设备路径已在真机 BI-V100 编译并验证（真实权重对拍 `max_diff≈2.9e-6`、CLI/server 带图端到端通过、`coffin-tests` 真机 256 passed）。**剩余**：注意力逐头逐段发射（大图延迟待优化）；QSA 历史未纳入前缀快照；MTP 草稿步仍走稠密 GQA；流式分片 ngram 大表（95GB）未支持 |
 | Qwen-Image 扩散管线 | ✅ | 🟡 调度器 / VAE / DiT / Text（纯文本塔）对齐 tiny golden；`Pipeline::t2i` 端到端出图（`coffin-qwenimage`，复用 `coffin::Tokenizer`）；**已补**：Qwen3-VL 视觉塔（patch embed/pos_embed 双线性重采样/轴向 2D RoPE/双向 ViT 块/PatchMerger/deepstack 合并器）、SmartResize+归一化+patchify 与图像占位槽展开、mRoPE 三轴位置与 deepstack 注入、真实视觉特征条件的 i2i 联合序列。**剩余**：双线性缩放 vs PIL BICUBIC；i2i 需显式 16 倍数尺寸；真实大权重未联调 |
 | MOSS-Image 扩散管线 | ✅ | 🟡 Scheduler / TextTower / DiT / VAE / Pipeline 对齐 tiny golden；`coffin-mossimage` CLI。**已补**：`--no-cfg-cache`/默认 CFG cache 对齐 Python 语义、`--no-vae`、`--fake-text`（确定性随机条件）、`--verbose`、`--device`；保留 `skip_layer`/`multistep2`/多分片加载/`model.` 别名；**剩余**：CoreX 路径的 fake-text/skip-vae 仍回退 CPU，种子 RNG 为 PCG32（Python 为 PCG64），真实大权重未联调 |
 | TP / EP / PP 分布式并行、运行时 socket 分层 | ✅ | 🟡 Qwen3.5 已接入 TP/EP/PP 与组合拓扑（进程内多 rank 线程总线、all-reduce/all-gather/all-to-all/relay、权重切分；CPU tiny 夹具 1e-4 数值对齐）。CLI/server 支持 `--tp/--ep/--pp/--rank/--world` 与 `COFFIN_*` 环境变量；**跨进程 socket 传输、多 microbatch 流水、Qwen4-Exp 并行、MTP 并行未实现**（不支持的组合会明确报错） |
 | 分桶图捕获、GPU 性能优化 | ✅ | 🟡 CoreX/HIP 已做权重/scale 设备驻留缓存、激活缓冲复用、整批 GEMM、设备 mRoPE、多 token prefill 注意力与 record 单行修正（`weight_cache.hpp` + CPU 回退测试 + `bench_backend` 探针）；**未在真机 GPU/SDK 上编译验证，图捕获（`capture/graph_ready`）仍为空实现，模型层 chunk 批量前向未接线** |
 
-测试基线：`coffin-tests` 共 225 条用例全部通过（CPU 默认构建，含多模态/图像 IO、投机解码与引擎多行隔离、Qwen4-Exp PLE/QSA/视觉塔冒烟、Qwen-Image 视觉塔/I2I、MOSS-Image 新特性、TP/EP/PP 单维与组合、缓存簿记与批量接口 CPU 回退对照）。
+测试基线：`coffin-tests` 共 256 条用例全部通过（CPU 默认构建与真机 CoreX 构建，含多模态/图像 IO、投机解码与引擎多行隔离、Qwen4-Exp PLE/QSA/视觉塔 golden、5D patch 权重展平与几何/预处理布局、Qwen-Image 视觉塔/I2I、MOSS-Image 新特性、TP/EP/PP 单维与组合、缓存簿记与批量接口 CPU 回退对照、CoreX 视觉塔设备对拍）。
 HIP/CoreX 的 GPU 路径与真实大权重推理属于未验证区域，已在各自 README、`docs/IMAGE-REAL-BENCH.md` 与上表标注。
 
 ## 头文件速览（实现前先读）

@@ -1,14 +1,18 @@
 // Coffin.cpp -- 请求级多模态编排实现。
 #include "coffin/mm_prep.hpp"
 #include "coffin/image_io.hpp"
+#include "coffin/models/qwen4exp/qwen4exp.hpp"
 
 #include <utility>
 
 namespace coffin {
 
-PreparedMM prepare_request_mm(const std::vector<ImagePart>& images, Qwen35& model,
-                              const Tokenizer& tok, std::vector<int> prompt_ids,
-                              const ServerLimits& limits, bool vision_int8) {
+namespace {
+
+template <typename ModelT>
+PreparedMM prepare_request_mm_impl(const std::vector<ImagePart>& images, ModelT& model,
+                                   const Tokenizer& tok, std::vector<int> prompt_ids,
+                                   const ServerLimits& limits, bool vision_int8) {
   PreparedMM out;
   out.prompt_ids = std::move(prompt_ids);
   if (images.empty()) return out;
@@ -18,7 +22,7 @@ PreparedMM prepare_request_mm(const std::vector<ImagePart>& images, Qwen35& mode
     throw std::runtime_error("this checkpoint was loaded without its vision tower; "
                              "restart with vision enabled to accept images");
   }
-  const VisionConfig& vc = model.vision_config();
+  const auto& vc = model.vision_config();
 
   std::vector<float> all_pixel;
   std::vector<int> all_grid;
@@ -35,7 +39,7 @@ PreparedMM prepare_request_mm(const std::vector<ImagePart>& images, Qwen35& mode
 
     std::vector<float> pv = pixel_values_from_rgb(
         pic.pixels.data(), pic.width, pic.height, pic.channels,
-        vc.patch_size, vc.temporal_patch_size);
+        vc.patch_size, vc.temporal_patch_size, vc.spatial_merge_size);
     std::vector<int> grid =
         grid_from_image(pic.width, pic.height, vc.patch_size, vc.temporal_patch_size);
 
@@ -54,6 +58,22 @@ PreparedMM prepare_request_mm(const std::vector<ImagePart>& images, Qwen35& mode
                        vc.spatial_merge_size, digest);
   out.mm = std::shared_ptr<MMInput>(std::make_shared<MMInput>(std::move(mm)));
   return out;
+}
+
+}  // namespace
+
+PreparedMM prepare_request_mm(const std::vector<ImagePart>& images, Qwen35& model,
+                              const Tokenizer& tok, std::vector<int> prompt_ids,
+                              const ServerLimits& limits, bool vision_int8) {
+  return prepare_request_mm_impl(images, model, tok, std::move(prompt_ids), limits,
+                                 vision_int8);
+}
+
+PreparedMM prepare_request_mm(const std::vector<ImagePart>& images, Qwen4Exp& model,
+                              const Tokenizer& tok, std::vector<int> prompt_ids,
+                              const ServerLimits& limits, bool vision_int8) {
+  return prepare_request_mm_impl(images, model, tok, std::move(prompt_ids), limits,
+                                 vision_int8);
 }
 
 }  // namespace coffin

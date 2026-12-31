@@ -41,6 +41,25 @@ struct VisionConfig {
   static VisionConfig from_json(const Json& vision_config);
 };
 
+// Per-image-frame attention segment [start, end) in flattened patch order.
+struct VisionSegment {
+  int start = 0;
+  int end = 0;
+};
+
+// Segment boundaries: one segment per image frame (matches vision_attention_seqlens).
+std::vector<VisionSegment> vision_segments(const std::vector<int>& grid_thw);
+
+// Bilinear-interpolated learned position embeddings in merge-block order.
+// pos_embed is [num_position_embeddings, hidden_size] row-major. Output is
+// resized to [sum(t*h*w), hidden_size], accumulated in fp32.
+void vision_position_embedding(const VisionConfig& cfg, const std::vector<int>& grid_thw,
+                               const float* pos_embed, std::vector<float>& out);
+
+// Axial RoPE cos/sin tables [N, head_dim] in [ch, cw, ch, cw] quarter layout.
+void vision_rope_tables(const VisionConfig& cfg, const std::vector<int>& grid_thw,
+                        std::vector<float>& cos_out, std::vector<float>& sin_out);
+
 class VisionTower {
  public:
   // Build from an in-memory weight store. Weight keys keep the "model.visual."

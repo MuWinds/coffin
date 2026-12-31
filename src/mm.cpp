@@ -408,34 +408,50 @@ std::vector<int> expand_image_tokens(const std::vector<int>& tokens,
 
 std::vector<float> pixel_values_from_rgb(const unsigned char* rgb, int width, int height,
                                          int channels, int patch_size,
-                                         int temporal_patch_size) {
+                                         int temporal_patch_size,
+                                         int spatial_merge_size) {
   if (channels != 3) throw std::runtime_error("pixel_values_from_rgb: 仅支持 RGB 三通道");
-  if (width <= 0 || height <= 0 || patch_size <= 0) {
-    throw std::runtime_error("pixel_values_from_rgb: 尺寸/patch 必须为正");
+  if (width <= 0 || height <= 0 || patch_size <= 0 || temporal_patch_size <= 0 ||
+      spatial_merge_size <= 0) {
+    throw std::runtime_error("pixel_values_from_rgb: 尺寸/patch/merge 必须为正");
   }
   if (width % patch_size != 0 || height % patch_size != 0) {
     throw std::runtime_error("pixel_values_from_rgb: 图像尺寸不是 patch_size 的整数倍");
   }
   const int gh = height / patch_size;
   const int gw = width / patch_size;
+  const int m = spatial_merge_size;
+  if (gh % m != 0 || gw % m != 0) {
+    throw std::runtime_error("pixel_values_from_rgb: patch 网格不是 merge_size 的整数倍");
+  }
   const int n_patches = gh * gw;
-  const int patch_dim = 3 * patch_size * patch_size;
+  const int patch_dim = 3 * temporal_patch_size * patch_size * patch_size;
   std::vector<float> out(static_cast<size_t>(n_patches) * patch_dim, 0.0f);
-  // 时间维恒为 1 帧；temporal_patch_size 预留，不在这里堆叠多帧。
-  (void)temporal_patch_size;
+  const int gwm = gw / m;
+  const int T = temporal_patch_size;
 
-  for (int r = 0; r < gh; ++r) {
-    for (int c = 0; c < gw; ++c) {
-      const size_t patch_base = (static_cast<size_t>(r * gw + c)) * patch_dim;
-      for (int pr = 0; pr < patch_size; ++pr) {
-        for (int pc = 0; pc < patch_size; ++pc) {
-          const int y = r * patch_size + pr;
-          const int x = c * patch_size + pc;
-          const size_t src = (static_cast<size_t>(y * width) + x) * 3;
-          for (int ch = 0; ch < 3; ++ch) {
-            const float v = static_cast<float>(rgb[src + ch]) / 255.0f;
-            out[patch_base + (static_cast<size_t>(pr * patch_size) + pc) * 3 + ch] =
-                (v - kNormMean[ch]) / kNormStd[ch];
+  // Row order is merge-block order: (block_row, block_col, intra_r, intra_c).
+  for (int br = 0; br < gh / m; ++br) {
+    for (int bc = 0; bc < gwm; ++bc) {
+      for (int ir = 0; ir < m; ++ir) {
+        for (int ic = 0; ic < m; ++ic) {
+          const int tok = ((br * gwm + bc) * m + ir) * m + ic;
+          const int row = br * m + ir;
+          const int col = bc * m + ic;
+          const size_t patch_base = static_cast<size_t>(tok) * patch_dim;
+          for (int c = 0; c < 3; ++c) {
+            for (int t = 0; t < T; ++t) {
+              for (int pr = 0; pr < patch_size; ++pr) {
+                for (int pc = 0; pc < patch_size; ++pc) {
+                  const int y = row * patch_size + pr;
+                  const int x = col * patch_size + pc;
+                  const size_t src = (static_cast<size_t>(y * width) + x) * 3;
+                  const float v = static_cast<float>(rgb[src + c]) / 255.0f;
+                  const int idx = ((c * T + t) * patch_size + pr) * patch_size + pc;
+                  out[patch_base + idx] = (v - kNormMean[c]) / kNormStd[c];
+                }
+              }
+            }
           }
         }
       }
