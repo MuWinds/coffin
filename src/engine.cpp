@@ -621,8 +621,41 @@ void LLMEngine::Impl::record_snapshot(Sequence& s, int done) {
   }
 }
 
+namespace {
+// Keep independent maxima so the compiler can vectorize the vocabulary scan.
+// Start every lane with v[0] to retain the scalar scan's NaN semantics.
+int argmax_token(const std::vector<float>& v) {
+  constexpr int width = 8;
+  float maxima[width];
+  int ids[width] = {};
+  std::fill_n(maxima, width, v.front());
+  const int n = static_cast<int>(v.size());
+  int i = 0;
+  for (; i <= n - width; i += width) {
+    for (int k = 0; k < width; ++k) {
+      const float x = v[i + k];
+      if (x > maxima[k]) {
+        maxima[k] = x;
+        ids[k] = i + k;
+      }
+    }
+  }
+  int best = ids[0];
+  for (int k = 1; k < width; ++k) {
+    if (maxima[k] > v[best] || (maxima[k] == v[best] && ids[k] < best)) best = ids[k];
+  }
+  for (; i < n; ++i)
+    if (v[i] > v[best]) best = i;
+  return best;
+}
+}  // namespace
+
 int LLMEngine::Impl::sample(const std::vector<float>& logits, const Sequence& s) {
   const SamplingParams& p = s.params;
+  if (p.temperature <= 0.0 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0 &&
+      p.repetition_penalty == 1.0 && p.no_repeat_ngram_size <= 1) {
+    return argmax_token(logits);
+  }
   std::vector<float> x = logits;
 
   // 重复惩罚只回看最近 1024 个 token（对齐 Sequence.penalty_ids）：循环几乎只由
@@ -675,19 +708,7 @@ int LLMEngine::Impl::sample(const std::vector<float>& logits, const Sequence& s)
     }
   }
 
-  auto argmax = [&]() {
-    int best = 0;
-    float bv = x[0];
-    for (int i = 1; i < static_cast<int>(x.size()); ++i) {
-      if (x[i] > bv) {
-        bv = x[i];
-        best = i;
-      }
-    }
-    return best;
-  };
-
-  if (p.temperature <= 0.0) return argmax();
+  if (p.temperature <= 0.0) return argmax_token(x);
 
   for (auto& v : x) v = static_cast<float>(v / p.temperature);
 
@@ -747,7 +768,7 @@ int LLMEngine::Impl::sample(const std::vector<float>& logits, const Sequence& s)
     }
     cum += c.first;
   }
-  if (keep.empty()) return argmax();
+  if (keep.empty()) return argmax_token(x);
 
   double ksum = 0.0;
   for (float pr : keep_p) ksum += pr;
@@ -799,7 +820,7 @@ void LLMEngine::Impl::run_decode(Sequence& s, std::vector<EngineEvent>& events) 
   req.start_pos = s.num_cached_tokens;
   req.row = s.row;
   req.slot_row = bm->pool().slot_row(s.row);
-req.mm = s.mm;
+  req.mm = s.mm;
   req.rope_delta = s.mm ? s.mm->rope_delta : 0;
   // 走校验前向而不是裸 forward：投机被容量/上下文条件挡回普通解码时，顺带把
   // 末位 hidden 刷新成最新，下一轮投机草稿链才有正确种子。
@@ -811,18 +832,6 @@ req.mm = s.mm;
   commit_token(s, tok, events);
   ++s.num_cached_tokens;
 }
-
-namespace {
-// 贪心 argmax，用于草稿接受判定；采样温度由 sample() 负责，这里只比模型排序。
-int argmax_token(const std::vector<float>& v) {
-  int best = 0;
-  float bv = v[0];
-  for (int i = 1; i < static_cast<int>(v.size()); ++i) {
-    if (v[i] > bv) { bv = v[i]; best = i; }
-  }
-  return best;
-}
-}  // namespace
 
 void LLMEngine::Impl::run_spec_decode(Sequence& s, std::vector<EngineEvent>& events) {
   const int K = cfg.spec_k;
@@ -928,7 +937,9 @@ void LLMEngine::Impl::run_prefill(Sequence& s, int budget,
   const int last_full = (total / bs) * bs;
   const int start_cursor = s.prefill_cursor;
   int target;
-  if (start_cursor < last_full) {
+  // Without a prefix tree no checkpoint can be reused. Keep the tail in
+  // the same forward when it fits the existing scheduler budget.
+  if (has_radix() && start_cursor < last_full) {
     const int next_grid = ((start_cursor / snap_step) + 1) * snap_step;
     target = next_grid <= last_full ? next_grid : last_full;
   } else {
@@ -947,7 +958,7 @@ void LLMEngine::Impl::run_prefill(Sequence& s, int budget,
   req.start_pos = start_cursor;
   req.row = s.row;
   req.slot_row = bm->pool().slot_row(s.row);
-req.mm = s.mm;
+  req.mm = s.mm;
   req.rope_delta = s.mm ? s.mm->rope_delta : 0;
   // 投机开启时最后一个分块走校验前向，顺带取末位 hidden 作为草稿链种子；
   // 非投机模型的 verify_forward 默认退化为单 token 前向，行为不变。
@@ -959,7 +970,7 @@ req.mm = s.mm;
   made_progress = true;
   // The linear state now sits exactly at `end`; checkpoint it whenever `end`
   // is a block boundary (chunk ends are steered there above).
-  if (end % bs == 0) record_snapshot(s, end);
+  if (has_radix() && end % bs == 0) record_snapshot(s, end);
 
   if (end < total) return;  // prompt not finished: no event this step
 

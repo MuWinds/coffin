@@ -1,4 +1,4 @@
-// Standalone benchmark & correctness probe for Qwen3.5-MoE q35pack on CoreX.
+// Standalone benchmark & correctness probe for Qwen3.5 and Qwen4 on CoreX.
 #include "coffin/backend_registry.hpp"
 #include "coffin/engine.hpp"
 #include "coffin/model.hpp"
@@ -33,6 +33,10 @@ static double now_ms() {
 }
 
 static int argmax(const std::vector<float>& v) {
+  if (v.empty() || !std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); })) {
+    std::fprintf(stderr, "Empty or non-finite logits\n");
+    std::exit(1);
+  }
   int b = 0;
   float bv = v[0];
   for (int i = 1; i < static_cast<int>(v.size()); ++i)
@@ -46,11 +50,16 @@ int main(int argc, char** argv) {
   signal(SIGABRT, crash_bt);
 #endif
   if (argc < 3) {
-    std::cerr << "usage: bench_q35 <model_dir> <direct|engine> [spec_k] [n_dec] [prompt]\n";
+    std::cerr << "usage: bench_q35 <model_dir> <direct|engine> [spec_k] [n_dec] [prompt] [engine_runs] [prefill_budget]\n";
     return 2;
   }
   const std::string dir = argv[1];
   const std::string mode = argv[2];
+  if (mode != "engine" && mode != "direct" && mode != "spectime" &&
+      mode != "tracetest" && mode != "verifytest") {
+    std::cerr << "Unknown benchmark mode " << mode << "\n";
+    return 2;
+  }
   const int spec_k = argc > 3 ? std::atoi(argv[3]) : 0;
   const int n_dec = argc > 4 ? std::atoi(argv[4]) : 64;
   const std::string prompt = argc > 5 ? argv[5] : "The capital of France is";
@@ -63,12 +72,26 @@ int main(int argc, char** argv) {
   coffin::Tokenizer tok = coffin::Tokenizer::load(dir);
   std::vector<int> ids = tok.encode(prompt, false);
 
+  if (ids.empty() || n_dec < 1 || (mode == "direct" && n_dec <= 5) ||
+      ids.size() + n_dec - 1 > 4096) {
+    std::cerr << "Need a nonempty prompt and a positive generation length (direct >= 6) "
+                 "within the 4096-token context.\n";
+    return 2;
+  }
+
   if (mode == "engine") {
     coffin::EngineConfig ec;
     ec.model_dir = dir;
     ec.max_seq = 4096;
     ec.prefix_cache = false;
     ec.spec_k = spec_k;
+    if (argc > 7) {
+      ec.prefill_quantum = ec.max_num_batched_tokens = std::atoi(argv[7]);
+      if (ec.prefill_quantum <= 0) {
+        std::cerr << "Prefill budget must be positive\n";
+        return 2;
+      }
+    }
     auto model = coffin::create_model(dir, 4096, true, 1);
     coffin::LLMEngine engine(ec, std::move(model));
     const double t0 = now_ms();
@@ -78,44 +101,50 @@ int main(int argc, char** argv) {
     sp.temperature = 0.0;
     sp.max_tokens = n_dec;
     sp.ignore_eos = true;
-    coffin::Sequence* s = engine.add_request(ids, sp);
-    std::vector<double> step_ms;
-    double prefill_ms = 0;
-    bool pref_done = false;
-    double t_start = now_ms();
-    while (!s->finished()) {
-      const double a = now_ms();
-      engine.step();
-      const double b = now_ms();
-      if (!pref_done && s->num_cached_tokens == static_cast<int>(ids.size()) && s->num_generated() >= 1) {
-        pref_done = true;
+    const int runs = argc > 6 ? std::max(1, std::atoi(argv[6])) : 1;
+    for (int run = 0; run < runs; ++run) {
+      const auto before = engine.stats();
+      coffin::Sequence* s = engine.add_request(ids, sp);
+      std::vector<double> step_ms;
+      double prefill_ms = 0;
+      const double start = now_ms();
+      while (!s->finished()) {
+        const bool decoding = s->num_generated() > 0;
+        const double a = now_ms();
+        engine.step();
+        const double elapsed = now_ms() - a;
+        if (decoding) step_ms.push_back(elapsed);
+        else prefill_ms += elapsed;
       }
-      if (s->num_cached_tokens > static_cast<int>(ids.size()) || (pref_done && s->num_generated() > 1)) {
-        step_ms.push_back(b - a);
-      } else {
-        prefill_ms += b - a;
+      const double total_ms = now_ms() - start;
+      std::sort(step_ms.begin(), step_ms.end());
+      double sum = 0;
+      for (double v : step_ms) sum += v;
+      const auto after = engine.stats();
+      const auto drafted = after.spec_drafted - before.spec_drafted;
+      const auto accepted = after.spec_accepted - before.spec_accepted;
+      // First token is sampled by the final prefill step, including with spec_k=0.
+      std::printf("ENGINE spec_k=%d prompt=%zu gen=%d total_ms=%.1f prefill_ms=%.2f "
+                  "dec_steps=%zu dec_mean=%.3f ms p50=%.3f ms eff_dec_tok_s=%.2f "
+                  "prefill_tok_s=%.2f run=%d budget=%d\n",
+                  spec_k, ids.size(), s->num_generated(), total_ms, prefill_ms, step_ms.size(),
+                  step_ms.empty() ? 0 : sum / step_ms.size(),
+                  step_ms.empty() ? 0 : step_ms[step_ms.size() / 2],
+                  sum > 0 ? std::max(0, s->num_generated() - 1) * 1000.0 / sum : 0.0,
+                  prefill_ms > 0 ? ids.size() * 1000.0 / prefill_ms : 0.0, run, ec.prefill_quantum);
+      std::printf("SPEC stats: steps=%d drafted=%d accepted=%d accept_rate=%.3f\n",
+                  static_cast<int>(after.spec_steps - before.spec_steps),
+                  static_cast<int>(drafted), static_cast<int>(accepted),
+                  drafted > 0 ? static_cast<double>(accepted) / drafted : 0.0);
+      if (run == runs - 1) {
+        std::printf("prompt ids:");
+        for (int t : ids) std::printf(" %d", t);
+        std::vector<int> gen(s->token_ids.begin() + s->num_prompt_tokens, s->token_ids.end());
+        std::printf("\ngen ids:");
+        for (int t : gen) std::printf(" %d", t);
+        std::printf("\ndecoded: %s\n", tok.decode(gen, true).c_str());
       }
     }
-    const double total_ms = now_ms() - t_start;
-    std::sort(step_ms.begin(), step_ms.end());
-    double sum = 0;
-    for (double v : step_ms) sum += v;
-    auto st = engine.stats();
-    std::printf("ENGINE spec_k=%d prompt=%zu gen=%d total_ms=%.1f prefill_ms~=%.1f dec_steps=%zu dec_mean=%.3f ms p50=%.3f ms eff_dec_tok_s=%.2f\n",
-                spec_k, ids.size(), (int)st.n_generated, total_ms, prefill_ms,
-                step_ms.size(), step_ms.empty() ? 0 : sum / step_ms.size(),
-                step_ms.empty() ? 0 : step_ms[step_ms.size() / 2],
-                st.spec_steps > 0 ? (double)st.n_generated * 1000.0 / (total_ms - prefill_ms) : 0.0);
-    std::printf("SPEC stats: steps=%d drafted=%d accepted=%d accept_rate=%.3f\n",
-                st.spec_steps, st.spec_drafted, st.spec_accepted,
-                st.spec_drafted > 0 ? (double)st.spec_accepted / st.spec_drafted : 0.0);
-    std::printf("prompt ids:");
-    for (int t : ids) std::printf(" %d", t);
-    std::printf("\n");
-    std::vector<int> gen(s->token_ids.begin() + s->num_prompt_tokens, s->token_ids.end());
-    std::printf("gen ids:");
-    for (int t : gen) std::printf(" %d", t);
-    std::printf("\ndecoded: %s\n", tok.decode(gen, true).c_str());
     return 0;
   }
 

@@ -42,6 +42,7 @@
 
 #include "coffin/corex/corex_abi.h"
 #include "coffin/corex/corex_runtime.h"
+#include "coffin/corex/q4_expert_plan.h"
 
 namespace coffin {
 namespace {
@@ -156,6 +157,17 @@ class CublasGemm {
                           &beta, C, CX_CUDA_R_16F, ldc, strideC,
                           batchCount, CX_CUBLAS_COMPUTE_32F_LEGACY,
                           CX_CUBLAS_GEMM_DEFAULT);
+  }
+
+  int gemm_sb_f16_tn_f32(const void* w, const void* x, float* y, int m, int n, int k,
+                         int batch, CXstream stream) {
+    if (!has_strided_batched() || set_stream_fn_(handle_, stream) != 0) return -1;
+    const float alpha = 1.f, beta = 0.f;
+    return gemm_sb_ex_fn_(handle_, CX_CUBLAS_OP_T, CX_CUBLAS_OP_N, n, m, k, &alpha,
+                          w, CX_CUDA_R_16F, k, 1LL * n * k,
+                          x, CX_CUDA_R_16F, k, 1LL * m * k,
+                          &beta, y, CX_CUDA_R_32F, n, 1LL * m * n, batch,
+                          CX_CUBLAS_COMPUTE_32F_LEGACY, CX_CUBLAS_GEMM_DEFAULT);
   }
 
   // Zero-copy TN fp16->fp16 GEMM (ONLY safe when K <= 2048 on BI-V100; Hgemm K>=2049 truncates!).
@@ -3961,6 +3973,13 @@ struct TpAllReduceBus {
   corex::CxDeviceBuffer peer_recv[MAX_W][MAX_W];
   corex::CxPinnedBuffer host_in[MAX_W];
   std::vector<float> host_sum;
+  corex::CxPinnedBuffer decode_sum;
+  static constexpr int kDecodeWidth = 2048;
+  corex::CxPinnedBuffer mapped_host[MAX_W];
+  // [reading device][contributing rank], always a local mapping of host memory.
+  float* mapped_device[MAX_W][MAX_W] = {};
+  bool mapped_decode = false;
+  int decode_vocab = 0;  // nonzero when all ranks see the same decode residual
   CXevent ev_ready[MAX_W][2] = {{nullptr}};
   CXevent ev_done[MAX_W][2] = {{nullptr}};
   uint64_t step_seq[MAX_W] = {0};
@@ -4089,6 +4108,48 @@ struct TpAllReduceBus {
     std::fflush(stderr);
   }
 
+  // Expose two FP32 host rows per rank to every local device. CoreX does
+  // not support passing a raw device address to a kernel on another GPU.
+  void init_mapped_decode() {
+    constexpr int kCanMapHostMemory = 19;  // cudaDevAttrCanMapHostMemory
+    for (int r = 0; r < world; ++r) {
+      int can_map = 0;
+      if (corex::detail::cudaDeviceGetAttribute(&can_map, kCanMapHostMemory, devs[r]) || !can_map)
+        return;
+    }
+    for (int r = 0; r < world; ++r) {
+      corex::checkCx(corex::detail::cudaSetDevice(devs[r]), "tp map device");
+      mapped_host[r] = corex::CxPinnedBuffer(2 * kDecodeWidth * sizeof(float),
+          corex::CX_HOST_ALLOC_MAPPED | corex::CX_HOST_ALLOC_PORTABLE);
+    }
+    for (int r = 0; r < world; ++r) {
+      corex::checkCx(corex::detail::cudaSetDevice(devs[r]), "tp map reader");
+      for (int i = 0; i < world; ++i) {
+        void* dev = nullptr;
+        corex::checkCx(corex::detail::cudaHostGetDevicePointer(&dev, mapped_host[i].ptr(), 0),
+                       "tp map host buffer");
+        mapped_device[r][i] = static_cast<float*>(dev);
+      }
+    }
+    mapped_decode = true;
+  }
+
+  // Use alternating slots for attention and MLP. The next phase cannot
+  // finish its waits until every rank has queued its previous read. This
+  // orders reuse of both the row and the event two phases later.
+  void reduce_mapped(int rank, int phase, void* out, corex::CXstream st, CxErrBuf& err) {
+    corex::checkCx(corex::detail::cudaEventRecord(ev_ready[rank][phase], st), "tp record partial");
+    b1.wait(world);
+    const float* parts[MAX_W] = {};
+    for (int i = 0; i < world; ++i) {
+      if (rank != i)
+        corex::checkCx(corex::detail::cudaStreamWaitEvent(st, ev_ready[i][phase], 0), "tp wait partial");
+      parts[i] = mapped_device[rank][i] + phase * kDecodeWidth;
+    }
+    err.check(coffin_tp_add_f32(parts[0], parts[1], parts[2], parts[3], out, kDecodeWidth,
+                                world, st, err.buf, CX_ERR_LEN), "tp mapped sum");
+  }
+
   void ensure_rank_bufs(int rank, size_t n_elems, TpCommMode eff) {
     corex::detail::cudaSetDevice(devs[rank]);
     if (eff == TpCommMode::PeerF32) {
@@ -4115,7 +4176,9 @@ struct TpAllReduceBus {
     } else {
       const size_t bytes = n_elems * sizeof(float);
       if (host_in[rank].bytes() < bytes) host_in[rank] = corex::CxPinnedBuffer(bytes);
-      if (rank == 0 && host_sum.size() < n_elems) host_sum.resize(n_elems);
+      if (rank == 0 && n_elems == 2048 && !decode_sum.ptr())
+        decode_sum = corex::CxPinnedBuffer(bytes);
+      if (rank == 0 && n_elems != 2048 && host_sum.size() < n_elems) host_sum.resize(n_elems);
     }
   }
 
@@ -4243,24 +4306,30 @@ struct TpAllReduceBus {
                      "tp_host D2H");
       corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_host sync_d2h");
       b1.wait(world);
+      // The pinned buffer has fixed capacity. The next D2H sync and b1 barrier
+      // protect it from reuse until every rank has consumed the preceding sum.
+      const bool single = n == 2048;
+      auto* sum = single ? static_cast<float*>(decode_sum.ptr()) : host_sum.data();
       const int chunk = (n + world - 1) / world;
       const int i0 = rank * chunk;
       const int i1 = std::min(n, i0 + chunk);
       const float* p0 = static_cast<const float*>(host_in[0].ptr());
       const float* p1 = static_cast<const float*>(host_in[1].ptr());
       if (world == 2) {
-        for (int i = i0; i < i1; ++i) host_sum[i] = p0[i] + p1[i];
+        for (int i = i0; i < i1; ++i) sum[i] = p0[i] + p1[i];
       } else {
         const float* p2 = static_cast<const float*>(host_in[2].ptr());
         const float* p3 = static_cast<const float*>(host_in[3].ptr());
-        for (int i = i0; i < i1; ++i) host_sum[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]);
+        for (int i = i0; i < i1; ++i) sum[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]);
       }
       b2.wait(world);
-      corex::checkCx(corex::detail::cudaMemcpyAsync(h_d, host_sum.data(), bytes,
+      corex::checkCx(corex::detail::cudaMemcpyAsync(h_d, sum, bytes,
                                                     corex::CX_MEMCPY_HOST_TO_DEVICE, st),
                      "tp_host H2D");
-      corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_host sync_h2d");
-      b1.wait(world);
+      if (!single) {
+        corex::checkCx(corex::detail::cudaStreamSynchronize(st), "tp_host sync_h2d");
+        b1.wait(world);
+      }
     }
   }
 };
@@ -4842,6 +4911,9 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
   // prefix points at slots this runner never wrote.
   void verify_kv_prefix_resident(const int32_t* slot_row, int count);
 
+  // The tile borrows pf_c_i32_ until the next GEMM on this stream.
+  struct I32Tile { void* data; int ldc; };
+  I32Tile gemm_i8_tile(const CachedWeight& cw, const void* xq, int64_t m, int64_t n0);
   // Run INT8 prefill GEMM from already-quantized (xq, xs) using NN+ldc32 (or TN fallback).
   void gemm_i8_preq(const CachedWeight& cw, const void* xq, const void* xs,
                     int64_t m, void* y_f32, CxErrBuf& err);
@@ -4865,7 +4937,7 @@ class CorexQwen4Runner : public Qwen4DeviceRunner {
   int out_tpr_ = 0;           // 0=TPR32 (faster on BI-V100!), 1=TPR128 for lin_out/o_proj
   int moe_down_mode_ = 2;     // 0=TPR64 loop, 1=split top_k + reduce, 2=TPR32 loop (fastest!)
   int moe_prefill_mode_ = 1;  // 0=grouped W4 BM=4, 1=dequant F16+cublas, 2=dequant I8+cublas
-  int moe_cb_min_ = 32;       // prefill: cnt < moe_cb_min_ runs fused W4 BM=4 one-range!
+  int moe_cb_min_ = 32;       // Smaller experts use four-row W4 tiles.
   int moe_batch_dq_ = 1;      // prefill: 1=batched multi-expert dequant (L2-hot)
   bool moe_gu_f16_ = false;   // prefill: F32 output beat F16 output by +58 ms on BI-V100!
   bool moe_gu_tpr32_ = true;  // decode: TPR32 beat TPR64 (49.15 vs 46.91 tok/s!)
@@ -5046,7 +5118,7 @@ void CorexQwen4Runner::init_weights_and_state() {
     moe_prefill_mode_ = std::atoi(v);
   }
   if (const char* v = std::getenv("COFFIN_CX_Q4_MOE_CB_MIN"); v && *v) {
-    moe_cb_min_ = std::atoi(v);
+    moe_cb_min_ = std::max(1, std::atoi(v));
   }
   if (const char* v = std::getenv("COFFIN_CX_Q4_MOE_BATCH_DQ"); v && *v) {
     moe_batch_dq_ = std::atoi(v);
@@ -5623,36 +5695,43 @@ bool CorexQwen4Runner::import_kv_block_from_host(int block_id, const void* src) 
   return true;
 }
 
-void CorexQwen4Runner::gemm_i8_preq(const CachedWeight& cw, const void* xq, const void* xs,
-                                    int64_t m, void* y_f32, CxErrBuf& err) {
-  void* st = be_.device().stream();
+CorexQwen4Runner::I32Tile CorexQwen4Runner::gemm_i8_tile(
+    const CachedWeight& cw, const void* xq, int64_t m, int64_t n0) {
   const int64_t N = cw.n;
   const int64_t K = cw.k;
   const W8Mode mode = get_w8_mode();
   const int8_t* w_kn = (mode != W8Mode::TN && N <= CX_LIB_MAX_N) ? be_.ensure_w_kn(cw) : nullptr;
-  const int64_t max_nb = std::min<int64_t>(N, CX_LIB_MAX_N);
-  const int64_t ldc = (w_kn != nullptr) ? pick_i8_ldc(N, K) : max_nb;
+  const int64_t nb = std::min<int64_t>(N - n0, CX_LIB_MAX_N);
+  const int64_t ldc = (w_kn != nullptr) ? pick_i8_ldc(N, K) : nb;
   void* cbuf = pf_c_i32_.ptr(static_cast<size_t>(m) * ldc * sizeof(int32_t));
+  int grc = -1;
+  if (mode == W8Mode::NN && w_kn != nullptr) {
+    grc = be_.cublas().gemm_ex_i8_nn(w_kn + n0, static_cast<const int8_t*>(xq),
+                                     static_cast<int32_t*>(cbuf), static_cast<int>(m),
+                                     static_cast<int>(nb), static_cast<int>(K),
+                                     static_cast<int>(ldc), be_.device().stream());
+  } else {
+    grc = be_.cublas().gemm_ex_i8_tn(
+        static_cast<const int8_t*>(cw.w.ptr()) + n0 * K,
+        static_cast<const int8_t*>(xq), static_cast<int32_t*>(cbuf),
+        static_cast<int>(m), static_cast<int>(nb), static_cast<int>(K),
+        be_.device().stream());
+  }
+  if (grc != 0) throw corex::CxError("CorexQwen4Runner: cublas int8 GEMM failed");
+  const int64_t cur_ldc = (mode == W8Mode::NN && w_kn != nullptr) ? ldc : nb;
+  return {cbuf, static_cast<int>(cur_ldc)};
+}
+
+void CorexQwen4Runner::gemm_i8_preq(const CachedWeight& cw, const void* xq, const void* xs,
+                                    int64_t m, void* y_f32, CxErrBuf& err) {
+  void* st = be_.device().stream();
+  const int64_t N = cw.n;
   for (int64_t n0 = 0; n0 < N; n0 += CX_LIB_MAX_N) {
     const int64_t nb = std::min<int64_t>(CX_LIB_MAX_N, N - n0);
-    int grc = -1;
-    if (mode == W8Mode::NN && w_kn != nullptr) {
-      grc = be_.cublas().gemm_ex_i8_nn(w_kn + n0, static_cast<const int8_t*>(xq),
-                                       static_cast<int32_t*>(cbuf), static_cast<int>(m),
-                                       static_cast<int>(nb), static_cast<int>(K),
-                                       static_cast<int>(ldc), be_.device().stream());
-    } else {
-      grc = be_.cublas().gemm_ex_i8_tn(
-          static_cast<const int8_t*>(cw.w.ptr()) + n0 * K,
-          static_cast<const int8_t*>(xq), static_cast<int32_t*>(cbuf),
-          static_cast<int>(m), static_cast<int>(nb), static_cast<int>(K),
-          be_.device().stream());
-    }
-    if (grc != 0) throw corex::CxError("CorexQwen4Runner: cublas int8 GEMM failed");
-    const int64_t cur_ldc = (mode == W8Mode::NN && w_kn != nullptr) ? ldc : nb;
+    const auto tile = gemm_i8_tile(cw, xq, m, n0);
     err.check(coffin_w8a8_epilogue_ldc(
-                  cbuf, xs, static_cast<const float*>(cw.s.ptr()) + n0,
-                  static_cast<float*>(y_f32) + n0, m, nb, cur_ldc, N, CX_KF32,
+                  tile.data, xs, static_cast<const float*>(cw.s.ptr()) + n0,
+                  static_cast<float*>(y_f32) + n0, m, nb, tile.ldc, N, CX_KF32,
                   st, err.buf, CX_ERR_LEN),
               "w8a8_epilogue_ldc");
   }
@@ -5673,8 +5752,10 @@ void CorexQwen4Runner::lin_decode(const CachedWeight& cw, const void* x_f16, con
                 "gemv_i4_g128_h2");
     }
   } else if (x_f32 != nullptr) {
+    const bool o_proj = cw.n == 2048 && cw.k == 4096;
     err.check(coffin_gemv_nk_i8(cw.w.ptr(), x_f32, CX_KF32, cw.s.ptr(),
-                                cw.n, cw.k, y_f32, 128, 4, (cw.n >= 2560 ? 2 : 1),
+                                cw.n, cw.k, y_f32, o_proj ? 256 : 128, 4,
+                                (o_proj || cw.n >= 2560) ? 2 : 1,
                                 st, err.buf, CX_ERR_LEN),
               "gemv_nk_i8");
   } else if (x_f16 != nullptr) {
@@ -5713,7 +5794,8 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   const int hc = spec_.hc_count;
   const int hcH = hc * H;
   const int R = spec_.hc_lowrank;
-  const int V = spec_.vocab;
+  const bool split_vocab = T == 1 && tp_bus_ && tp_bus_->decode_vocab;
+  const int V = split_vocab ? tp_bus_->decode_vocab : spec_.vocab;
   const int nh = spec_.nh;
   const int nkv = spec_.nkv;
   const int hd = spec_.hd;
@@ -5788,13 +5870,14 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   void* low_f32_d = (T > 1) ? hc_low_f32_.ptr(static_cast<size_t>(T) * R * sizeof(float)) : nullptr;
   void* low_q_d = (T > 1) ? hc_low_q_.ptr(static_cast<size_t>(T) * R) : nullptr;
   void* low_s_d = (T > 1) ? hc_low_s_.ptr(static_cast<size_t>(T) * sizeof(float)) : nullptr;
-  void* up_f32_d = (T > 1) ? hc_up_f32_.ptr(static_cast<size_t>(T) * hcH * sizeof(float)) : nullptr;
   void* inj_d = hc_inject_.ptr(static_cast<size_t>(T) * hc * sizeof(float));
   void* mix_d = mixed_.ptr(static_cast<size_t>(T) * H * sizeof(float));
   void* mix_f16_d = mixed_f16_.ptr(static_cast<size_t>(T) * H * 2);
   void* mix_q_d = (T > 1) ? mixed_q_.ptr(static_cast<size_t>(T) * H) : nullptr;
   void* mix_s_d = (T > 1) ? mixed_s_.ptr(static_cast<size_t>(T) * sizeof(float)) : nullptr;
-  void* h_d = h_.ptr(static_cast<size_t>(T) * H * sizeof(float));
+  const bool mapped = T == 1 && tp_bus_ && tp_bus_->mapped_decode;
+  void* reduced = h_.ptr(static_cast<size_t>(T) * H * sizeof(float));
+  void* h_d = mapped ? tp_bus_->mapped_device[tp_rank_][tp_rank_] : reduced;
 
   auto dbg_dump = [&](const char* name, const void* ptr, int n) {
     static const bool dbg = env_flag_default("COFFIN_CX_Q4_DBG", false);
@@ -5904,7 +5987,18 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       err.check(coffin_silu_scale_quant_i8(low_f32_d, 1.0f / static_cast<float>(hc),
                                            low_q_d, low_s_d, T, R, st, err.buf, CX_ERR_LEN),
                 "silu_scale_quant_i8");
-      gemm_i8_preq(hc_w.up.cw, low_q_d, low_s_d, T, up_f32_d, err);
+      // Keep the original FP32 epilogue for short sequences and the terminal mixer.
+      const bool fuse_up = want_mix_q && hc == 4 && H == 2048;
+      void* up_f32_d = nullptr;
+      if (fuse_up) {
+        const auto up = gemm_i8_tile(hc_w.up.cw, low_q_d, T, 0);
+        err.check(coffin_q4_hc_mix_i32(up.data, up.ldc, low_s_d, hc_w.up.cw.s.ptr(), xn_d,
+                                       mix_d, mix_f16_d, mix_q_d, mix_s_d, T, st, err.buf, CX_ERR_LEN),
+                  "q4_hc_mix_i32");
+      } else {
+        up_f32_d = hc_up_f32_.ptr(static_cast<size_t>(T) * hcH * sizeof(float));
+        gemm_i8_preq(hc_w.up.cw, low_q_d, low_s_d, T, up_f32_d, err);
+      }
       if (hc_w.has_write) {
         if (be_.cublas().gemm_ex_f32_tn(static_cast<const float*>(hc_w.write.ptr()),
                                         static_cast<const float*>(xn_d),
@@ -5916,11 +6010,13 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
                                                   st, err.buf, CX_ERR_LEN),
                   "hc_write_sigmoid_inplace");
       }
-      err.check(coffin_hc_up_mix_prefill(up_f32_d, xn_d, mix_d, mix_f16_d,
+      if (!fuse_up) {
+        err.check(coffin_hc_up_mix_prefill(up_f32_d, xn_d, mix_d, mix_f16_d,
                                          want_mix_q ? mix_q_d : nullptr,
                                          want_mix_q ? mix_s_d : nullptr,
                                          T, hc, H, st, err.buf, CX_ERR_LEN),
-                "hc_up_mix_prefill");
+                  "hc_up_mix_prefill");
+      }
     } else {
       if (!xn_ready) {
         err.check(coffin_grouped_rms_zero_multi(x_d, hc_w.gain.ptr(), xn_d, xn_f16_d,
@@ -5967,7 +6063,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
     void* xo = (T == 1) ? x_d : x_next_d;
     p_start();
     err.check(coffin_hc_inject_grouped_rms_multi(
-                  h_d, x_d, inj_d, next_hc.gain.ptr(), xo, xn_d,
+                  reduced, x_d, inj_d, next_hc.gain.ptr(), xo, xn_d,
                   nullptr, nullptr,  // INT8 hyper-connections only read xn_d.
                   (T > 1) ? xn_q_d : nullptr, (T > 1) ? xn_s_d : nullptr,
                   T, hc, H, spec_.rms_eps, st, err.buf, CX_ERR_LEN),
@@ -6447,7 +6543,12 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
     // TP all-reduce after mixer (lin_out / o_proj)
     if (tp_world_ > 1 && tp_bus_ != nullptr) {
       p_start();
-      tp_bus_->all_reduce_sum_f32(tp_rank_, h_d, T * H, be_.device().stream(), err);
+      if (mapped) {
+        tp_bus_->reduce_mapped(tp_rank_, 0, reduced, be_.device().stream(), err);
+        h_d = tp_bus_->mapped_device[tp_rank_][tp_rank_] + H;
+      } else {
+        tp_bus_->all_reduce_sum_f32(tp_rank_, h_d, T * H, be_.device().stream(), err);
+      }
       p_end(P_AR_A);
     }
 
@@ -6597,22 +6698,22 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
         p_end(P_MOE_DN);
       } else if (did_fuse_shared_i8) {
         // Mixed-precision fused MoE: routed experts W4G128 + shared expert INT8 per-row (full precision!)
-        void* sinter_f32_d = sgu_f32_.ptr(static_cast<size_t>(I) * sizeof(float));
+        void* sinter_f32_d = sgu_f32_.ptr(static_cast<size_t>(I + 1) * sizeof(float));
         p_start();
-        err.check(coffin_moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32(
+        err.check(coffin_q4_moe_gu_gate_decode(
                       dl.gu_w4.ptr(), dl.gu_gs.ptr(),
                       dl.shared_gu.cw.w.ptr(), dl.shared_gu.cw.s.ptr(),
-                      mix_f16_d, mix_d, sel_d, inter_d, sinter_f32_d,
+                      mix_f16_d, mix_d, sel_d, inter_d, sinter_f32_d, dl.shared_gate.ptr(),
                       top_k, I, H, st, err.buf, CX_ERR_LEN),
-                  "moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32");
+                  "q4_moe_gu_gate_decode");
         p_end(P_MOE_GU);
         p_start();
-        err.check(coffin_moe_w4g128_down_fused_sh_i8_decode_tpr32(
+        err.check(coffin_q4_moe_down_decode(
                       dl.dn_w4.ptr(), dl.dn_gs.ptr(),
                       dl.shared_down.cw.w.ptr(), dl.shared_down.cw.s.ptr(),
-                      inter_d, sinter_f32_d, sel_d, wgt_d, mix_d, dl.shared_gate.ptr(),
+                      inter_d, sinter_f32_d, sel_d, wgt_d,
                       h_d, top_k, H, I, st, err.buf, CX_ERR_LEN),
-                  "moe_w4g128_down_fused_sh_i8_decode_tpr32");
+                  "q4_moe_down_decode");
         p_end(P_MOE_DN);
       } else {
         void* part_d = (moe_down_mode_ == 1)
@@ -6648,20 +6749,98 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
       void* off_d = moe_offsets_.ptr(static_cast<size_t>(E + 1) * sizeof(int32_t));
       void* cur_d = moe_cursor_.ptr(static_cast<size_t>(E) * sizeof(int32_t));
       void* pos_d = moe_pos_.ptr(static_cast<size_t>(Ntot) * sizeof(int32_t));
-      void* ws_d = moe_wgt_sorted_.ptr(static_cast<size_t>(Ntot) * sizeof(float));
-      void* xs_d = moe_x_sorted_f16_.ptr(static_cast<size_t>(Ntot) * H * 2);
-      void* is_d = moe_inter_sorted_f16_.ptr(static_cast<size_t>(Ntot) * I * 2);
-      void* os_d = moe_out_sorted_f32_.ptr(static_cast<size_t>(Ntot) * H * sizeof(float));
-
+      const bool mixed = T >= 32 && moe_prefill_mode_ == 1 && be_.cublas().available();
+      void* xs_d = nullptr;
+      void* is_d = nullptr;
+      void* os_d = nullptr;
       p_start();
-      err.check(coffin_moe_build_groups(sel_d, wgt_d, mix_f16_d, mix_d,
-                                        cnt_d, off_d, cur_d, pos_d, xs_d, ws_d,
-                                        T, E, top_k, H, st, err.buf, CX_ERR_LEN),
-                "moe_build_groups");
-      if (T >= 32 && (moe_prefill_mode_ == 1 || moe_prefill_mode_ == 2 || moe_prefill_mode_ == 3) && be_.cublas().available()) {
-        // Active-expert L2-hot dequant + libcublas Tensor Core GEMM!
-        // Mode 1: W4->FP16 (exact, 4 MB/expert L2-hot) + FP16->FP32 GEMM (~38 TF).
-        // Mode 2: W4->INT8 per-row (2 MB/expert L2-hot) + INT8->I32 GEMM (~55 TOPS).
+      if (mixed) {
+        err.check(coffin_q4_moe_counts(sel_d, cnt_d, Ntot, E, st, err.buf, CX_ERR_LEN),
+                  "q4_moe_counts");
+        std::vector<int32_t> counts(E);
+        if (corex::detail::cudaMemcpyAsync(counts.data(), cnt_d, E * sizeof(int32_t),
+                                          corex::CX_MEMCPY_DEVICE_TO_HOST, be_.device().stream()) != 0)
+          throw corex::CxError("CorexQwen4Runner: failed to read expert counts");
+        be_.device().synchronize();
+
+        const bool use_gu_f16 = moe_gu_f16_ && H <= 2048;
+        const int limit = moe_batch_dq_ ? 4 * tp_world_ : 1;
+        const bool strided = !use_gu_f16 && be_.cublas().has_strided_batched() &&
+                             env_flag_default("COFFIN_CX_Q4_MOE_STRIDED", true);
+        const corex::Q4ExpertPlan plan(counts, moe_cb_min_, limit, strided);
+        const size_t bytes = plan.data.size() * sizeof(int32_t);
+        auto* cursor = static_cast<int32_t*>(moe_dq_ids_.ptr(bytes));
+        if (corex::detail::cudaMemcpy(cursor, plan.data.data(), bytes,
+                                      corex::CX_MEMCPY_HOST_TO_DEVICE) != 0)
+          throw corex::CxError("CorexQwen4Runner: failed to upload expert plan");
+        const int32_t* ids = cursor + E;
+        const int32_t* tiles = ids + plan.hot;
+        const size_t rows = plan.rows;
+        const bool grew = rows * H * 2 > moe_x_sorted_f16_.cap;
+        xs_d = moe_x_sorted_f16_.ptr(rows * H * 2);
+        is_d = moe_inter_sorted_f16_.ptr(rows * I * 2);
+        os_d = moe_out_sorted_f32_.ptr(rows * H * sizeof(float));
+        // All real rows are overwritten. Padding is never scattered back,
+        // so initialize it only on allocation, not once for every layer.
+        if (grew && plan.rows > Ntot)
+          moe_x_sorted_f16_.buf.zero_async(rows * H * 2, be_.device().stream());
+        err.check(coffin_q4_moe_gather(sel_d, mix_f16_d, cursor, pos_d, xs_d, T, top_k, H,
+                                       st, err.buf, CX_ERR_LEN), "q4_moe_gather");
+        auto* dq = static_cast<uint16_t*>(moe_dq_w_f16_.ptr(static_cast<size_t>(limit) * 2 * I * H * 2));
+        void* gu_out = moe_dq_y_f32_.ptr(static_cast<size_t>(plan.hot_rows) * 2 * I * (use_gu_f16 ? 2 : 4));
+
+        auto project = [&](bool down) {
+          const int n = down ? H : 2 * I, k = down ? I : H;
+          const void* w4 = down ? dl.dn_w4.ptr() : dl.gu_w4.ptr();
+          const void* gs = down ? dl.dn_gs.ptr() : dl.gu_gs.ptr();
+          const auto* x = static_cast<const uint16_t*>(down ? is_d : xs_d);
+          void* out = down ? os_d : gu_out;
+          for (const auto& batch : plan.batches) {
+            err.check(coffin_dequant_w4g128_batch_to_f16(w4, gs, ids + batch.first,
+                                                         batch.count, dq, n, k, st, err.buf, CX_ERR_LEN),
+                      "q4_dequant_batch");
+            if (batch.rows) {
+              const auto start = static_cast<size_t>(batch.start);
+              if (be_.cublas().gemm_sb_f16_tn_f32(dq, x + start * k, static_cast<float*>(out) + start * n,
+                                                  batch.rows, n, k, batch.count, be_.device().stream()) != 0)
+                throw corex::CxError("CorexQwen4Runner: batched expert GEMM failed");
+            } else {
+              for (int j = 0; j < batch.count; ++j) {
+                const int e = plan.data[E + batch.first + j];
+                const auto start = static_cast<size_t>(plan.data[e]);
+                const auto* w = dq + static_cast<size_t>(j) * n * k;
+                const int rc = !down && use_gu_f16
+                    ? be_.cublas().gemm_ex_f16_tn_f16(w, x + start * k, static_cast<uint16_t*>(out) + start * n,
+                                                      counts[e], n, k, be_.device().stream())
+                    : be_.cublas().gemm_ex_f16_tn_f32(w, x + start * k, static_cast<float*>(out) + start * n,
+                                                      counts[e], n, k, be_.device().stream());
+                if (rc) throw corex::CxError("CorexQwen4Runner: expert GEMM failed");
+              }
+            }
+          }
+          if (!down && plan.hot_rows) {
+            auto silu = use_gu_f16 ? coffin_moe_shared_gate_silu_f16_from_f16 : coffin_moe_shared_gate_silu_f16;
+            err.check(silu(gu_out, is_d, plan.hot_rows, I, st, err.buf, CX_ERR_LEN), "q4_expert_silu");
+          }
+          if (plan.tiles())
+            err.check(coffin_q4_moe_small_tiles(w4, gs, x, down ? os_d : is_d, tiles, plan.tiles(),
+                                                 down, I, H, st, err.buf, CX_ERR_LEN), "q4_moe_small_tiles");
+        };
+        project(false);
+        p_end(P_MOE_GU);
+        p_start();
+        project(true);
+      } else {
+        void* ws_d = moe_wgt_sorted_.ptr(static_cast<size_t>(Ntot) * sizeof(float));
+        xs_d = moe_x_sorted_f16_.ptr(static_cast<size_t>(Ntot) * H * 2);
+        is_d = moe_inter_sorted_f16_.ptr(static_cast<size_t>(Ntot) * I * 2);
+        os_d = moe_out_sorted_f32_.ptr(static_cast<size_t>(Ntot) * H * sizeof(float));
+        err.check(coffin_moe_build_groups(sel_d, wgt_d, mix_f16_d, mix_d,
+                                          cnt_d, off_d, cur_d, pos_d, xs_d, ws_d,
+                                          T, E, top_k, H, st, err.buf, CX_ERR_LEN),
+                  "moe_build_groups");
+      }
+      if (!mixed && T >= 32 && (moe_prefill_mode_ == 2 || moe_prefill_mode_ == 3) && be_.cublas().available()) {
         std::vector<int32_t> off_h(E + 1);
         corex::detail::cudaMemcpyAsync(off_h.data(), off_d, (E + 1) * sizeof(int32_t),
                                        corex::CX_MEMCPY_DEVICE_TO_HOST, be_.device().stream());
@@ -6673,127 +6852,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
         }();
         const int gu_k8 = H / 8, gu_ng = H / 128;
         const int dn_k8 = I / 8, dn_ng = I / 128;
-        if (moe_prefill_mode_ == 1) {
-          // Collect large (cublas) vs small (fused W4 one-range) active experts.
-          struct ExpRange { int e, p0, cnt; };
-          std::vector<ExpRange> big_exps, small_exps;
-          big_exps.reserve(E);
-          small_exps.reserve(E);
-          for (int e = 0; e < E; ++e) {
-            const int p0 = off_h[e], cnt = off_h[e + 1] - p0;
-            if (cnt <= 0) continue;
-            if (cnt >= moe_cb_min_) big_exps.push_back({e, p0, cnt});
-            else small_exps.push_back({e, p0, cnt});
-          }
-
-          // Pass 1 (GU big): batched L2-hot dequant (B=4 -> 16 MB in 32 MB L2!) + cublas -> gu_out[Ntot, 2*I]
-          // Followed by ONE single silu kernel for ALL Ntot tokens (saves 3,700 launches / ~48 ms!)
-          // Pass 2 (GU small): fused W4 one-range overwrites small expert slots directly into is_d!
-          const int gu_stride_f16 = (2 * I) * H;
-          const int dn_stride_f16 = H * I;
-          const int B_GU = (moe_batch_dq_ != 0) ? (4 * tp_world_) : 1;  // 16 MB L2-hot across TP1/2/4!
-          const int B_DN = (moe_batch_dq_ != 0) ? (8 * tp_world_) : 1;  // 8 MB L2-hot across TP1/2/4!
-          const bool use_gu_f16 = (moe_gu_f16_ && H <= 2048);
-          void* gu_out = moe_dq_y_f32_.ptr(static_cast<size_t>(Ntot) * 2 * I * (use_gu_f16 ? 2 : 4));
-          void* dq_w = moe_dq_w_f16_.ptr(static_cast<size_t>(B_GU) * gu_stride_f16 * 2);
-          void* ids_d = moe_dq_ids_.ptr(static_cast<size_t>(E) * sizeof(int32_t));
-          if (!big_exps.empty() && moe_batch_dq_ != 0) {
-            std::vector<int32_t> all_ids(big_exps.size());
-            for (size_t i = 0; i < big_exps.size(); ++i) all_ids[i] = big_exps[i].e;
-            corex::detail::cudaMemcpy(ids_d, all_ids.data(), all_ids.size() * sizeof(int32_t),
-                                      corex::CX_MEMCPY_HOST_TO_DEVICE);
-          }
-
-          for (size_t i0 = 0; i0 < big_exps.size(); i0 += static_cast<size_t>(B_GU)) {
-            const int B = static_cast<int>(std::min(static_cast<size_t>(B_GU), big_exps.size() - i0));
-            if (B > 1) {
-              err.check(coffin_dequant_w4g128_batch_to_f16(
-                            dl.gu_w4.ptr(), dl.gu_gs.ptr(),
-                            static_cast<const int32_t*>(ids_d) + i0,
-                            B, dq_w, 2 * I, H, st, err.buf, CX_ERR_LEN),
-                        "dequant_gu_batch_f16");
-            } else {
-              const int e = big_exps[i0].e;
-              err.check(coffin_dequant_w4g128_to_f16(
-                            static_cast<const uint32_t*>(dl.gu_w4.ptr()) + static_cast<size_t>(e) * (2 * I) * gu_k8,
-                            static_cast<const uint16_t*>(dl.gu_gs.ptr()) + static_cast<size_t>(e) * (2 * I) * gu_ng,
-                            dq_w, 2 * I, H, st, err.buf, CX_ERR_LEN),
-                        "dequant_gu_f16");
-            }
-            for (int b = 0; b < B; ++b) {
-              const auto& er = big_exps[i0 + b];
-              const uint16_t* wb = static_cast<const uint16_t*>(dq_w) + static_cast<size_t>(b) * gu_stride_f16;
-              if (use_gu_f16) {
-                if (be_.cublas().gemm_ex_f16_tn_f16(
-                        wb, static_cast<const uint16_t*>(xs_d) + static_cast<size_t>(er.p0) * H,
-                        static_cast<uint16_t*>(gu_out) + static_cast<size_t>(er.p0) * (2 * I),
-                        er.cnt, 2 * I, H, be_.device().stream()) != 0) {
-                  throw corex::CxError("CorexQwen4Runner: moe gu f16->f16 cublas failed");
-                }
-              } else {
-                if (be_.cublas().gemm_ex_f16_tn_f32(
-                        wb, static_cast<const uint16_t*>(xs_d) + static_cast<size_t>(er.p0) * H,
-                        static_cast<float*>(gu_out) + static_cast<size_t>(er.p0) * (2 * I),
-                        er.cnt, 2 * I, H, be_.device().stream()) != 0) {
-                  throw corex::CxError("CorexQwen4Runner: moe gu f16 cublas failed");
-                }
-              }
-            }
-          }
-          if (!big_exps.empty()) {
-            // Single fused silu across all Ntot tokens (small slots overwritten below!).
-            if (use_gu_f16) {
-              err.check(coffin_moe_shared_gate_silu_f16_from_f16(gu_out, is_d, Ntot, I, st, err.buf, CX_ERR_LEN),
-                        "moe_gu_silu_f16_from_f16(batched)");
-            } else {
-              err.check(coffin_moe_shared_gate_silu_f16(gu_out, is_d, Ntot, I, st, err.buf, CX_ERR_LEN),
-                        "moe_gu_silu_f16(batched)");
-            }
-          }
-          for (const auto& er : small_exps) {
-            err.check(coffin_moe_w4g128_gu_silu_one_range(
-                          dl.gu_w4.ptr(), dl.gu_gs.ptr(), xs_d, is_d,
-                          er.e, er.p0, er.cnt, I, H, st, err.buf, CX_ERR_LEN),
-                      "moe_gu_one_range");
-          }
-          p_end(P_MOE_GU);
-          p_start();
-
-          void* dq_dn = moe_dq_w_f16_.ptr(static_cast<size_t>(B_DN) * dn_stride_f16 * 2);
-          for (size_t i0 = 0; i0 < big_exps.size(); i0 += static_cast<size_t>(B_DN)) {
-            const int B = static_cast<int>(std::min(static_cast<size_t>(B_DN), big_exps.size() - i0));
-            if (B > 1) {
-              err.check(coffin_dequant_w4g128_batch_to_f16(
-                            dl.dn_w4.ptr(), dl.dn_gs.ptr(),
-                            static_cast<const int32_t*>(ids_d) + i0,
-                            B, dq_dn, H, I, st, err.buf, CX_ERR_LEN),
-                        "dequant_dn_batch_f16");
-            } else {
-              const int e = big_exps[i0].e;
-              err.check(coffin_dequant_w4g128_to_f16(
-                            static_cast<const uint32_t*>(dl.dn_w4.ptr()) + static_cast<size_t>(e) * H * dn_k8,
-                            static_cast<const uint16_t*>(dl.dn_gs.ptr()) + static_cast<size_t>(e) * H * dn_ng,
-                            dq_dn, H, I, st, err.buf, CX_ERR_LEN),
-                        "dequant_dn_f16");
-            }
-            for (int b = 0; b < B; ++b) {
-              const auto& er = big_exps[i0 + b];
-              const uint16_t* wb = static_cast<const uint16_t*>(dq_dn) + static_cast<size_t>(b) * dn_stride_f16;
-              if (be_.cublas().gemm_ex_f16_tn_f32(
-                      wb, static_cast<const uint16_t*>(is_d) + static_cast<size_t>(er.p0) * I,
-                      static_cast<float*>(os_d) + static_cast<size_t>(er.p0) * H,
-                      er.cnt, H, I, be_.device().stream()) != 0) {
-                throw corex::CxError("CorexQwen4Runner: moe dn f16 cublas failed");
-              }
-            }
-          }
-          for (const auto& er : small_exps) {
-            err.check(coffin_moe_w4g128_down_one_range(
-                          dl.dn_w4.ptr(), dl.dn_gs.ptr(), is_d, os_d,
-                          er.e, er.p0, er.cnt, H, I, st, err.buf, CX_ERR_LEN),
-                      "moe_dn_one_range");
-          }
-        } else if (moe_prefill_mode_ == 3) {
+        if (moe_prefill_mode_ == 3) {
           // ATG Mode 3: Batched W4->INT8 [K, N] transposed (L2-hot!) + chord-routed libcublas INT8 NN!
           // Proven in q4_chord_bench: moe_gu_128: 0.100ms FP16 -> 0.058ms INT8+32 (+72%!),
           //                           moe_dn_128: 0.033ms FP16 -> 0.027ms INT8+96 (+22%!).
@@ -6960,12 +7019,7 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
                       "w8a8_epi(moe)");
           }
         }
-        err.check(coffin_moe_scatter_reduce_f32(os_d, pos_d, wgt_d, mix_d,
-                                                dl.shared_gate.ptr(), sout_d, h_d,
-                                                T, top_k, H, st, err.buf, CX_ERR_LEN),
-                  "moe_scatter_reduce_f32");
-        p_end(P_MOE_DN);
-      } else {
+      } else if (!mixed) {
         err.check(coffin_moe_w4g128_gu_silu_prefill(dl.gu_w4.ptr(), dl.gu_gs.ptr(), xs_d,
                                                     off_d, is_d, E, I, H,
                                                     st, err.buf, CX_ERR_LEN),
@@ -6976,29 +7030,34 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
                                                  off_d, os_d, E, H, I,
                                                  st, err.buf, CX_ERR_LEN),
                   "moe_w4g128_down_prefill");
-        err.check(coffin_moe_scatter_reduce_f32(os_d, pos_d, wgt_d, mix_d,
-                                                dl.shared_gate.ptr(), sout_d, h_d,
-                                                T, top_k, H, st, err.buf, CX_ERR_LEN),
-                  "moe_scatter_reduce_f32");
-        p_end(P_MOE_DN);
       }
+      err.check(coffin_moe_scatter_reduce_f32(os_d, pos_d, wgt_d, mix_d,
+                                              dl.shared_gate.ptr(), sout_d, h_d,
+                                              T, top_k, H, st, err.buf, CX_ERR_LEN),
+                "moe_scatter_reduce_f32");
+      p_end(P_MOE_DN);
     }
 
     // TP all-reduce after MoE (shared + routed)
     if (tp_world_ > 1 && tp_bus_ != nullptr) {
       p_start();
-      tp_bus_->all_reduce_sum_f32(tp_rank_, h_d, T * H, be_.device().stream(), err);
+      if (mapped) {
+        tp_bus_->reduce_mapped(tp_rank_, 1, reduced, be_.device().stream(), err);
+        h_d = tp_bus_->mapped_device[tp_rank_][tp_rank_];
+      } else {
+        tp_bus_->all_reduce_sum_f32(tp_rank_, h_d, T * H, be_.device().stream(), err);
+      }
       p_end(P_AR_M);
     }
 
     // Fused MLP write-back + NEXT layer's attn grouped RMSNorm (or terminal mixer!).
-    const bool skip_last_inj = (tp_world_ > 1 && tp_rank_ != 0 && li + 1 == spec_.num_layers);
+    const bool skip_last_inj = (!split_vocab && tp_rank_ != 0 && li + 1 == spec_.num_layers);
     const OwnedHyper& next_hc = (li + 1 < spec_.num_layers) ? layers_[li + 1].attn_hc : terminal_;
     if (skip_last_inj) {
-      // Non-zero ranks skip terminal mixer + lm_head.
+      // Only rank zero computes logits when the vocabulary is not split.
     } else if (li + 1 < spec_.num_layers && has_ple_ && !skip_ple && (li + 1) == ple_layer_idx_ && ple_emb_f32_d != nullptr) {
       // PLE mutates x_d before layer 1's attn_hc, so inject into un-normalized x_d.
-      err.check(coffin_hc_inject_f32(h_d, x_d, inj_d, x_next_d, T, hc, H,
+      err.check(coffin_hc_inject_f32(reduced, x_d, inj_d, x_next_d, T, hc, H,
                                      st, err.buf, CX_ERR_LEN),
                 "hc_inject_f32");
       std::swap(x_d, x_next_d);
@@ -7019,10 +7078,8 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   }
 
   VerifyResult res;
-  if (tp_world_ > 1 && tp_rank_ != 0) {
-    return res;
-  }
-  if (want_hidden) {
+  if (!split_vocab && tp_rank_ != 0) return res;
+  if (want_hidden && tp_rank_ == 0) {
     res.hidden.resize(T);
     std::vector<float> h_host(static_cast<size_t>(T) * hcH);
     corex::detail::cudaMemcpyAsync(h_host.data(), x_d, h_host.size() * sizeof(float),
@@ -7062,7 +7119,14 @@ VerifyResult CorexQwen4Runner::run(const ForwardRequest& req, int keep, bool wan
   if (keep == 1) {
     const void* mf16 = static_cast<const uint16_t*>(mix_f16_d) + static_cast<size_t>(l_off) * H;
     const void* mf32 = static_cast<const float*>(mix_d) + static_cast<size_t>(l_off) * H;
-    lin_decode(lm_head_.cw, mf16, mf32, logits_d, false, err);
+    if (split_vocab) {
+      // Rank zero keeps the full matrix for prefill. Its decode slice starts at row 0.
+      err.check(coffin_gemv_nk_i8(lm_head_.cw.w.ptr(), mf32, CX_KF32, lm_head_.cw.s.ptr(),
+                                  V, H, logits_d, 128, 4, 2, st, err.buf, CX_ERR_LEN),
+                "q4_lm_shard");
+    } else {
+      lin_decode(lm_head_.cw, mf16, mf32, logits_d, false, err);
+    }
   } else {
     const void* mf32 = static_cast<const float*>(mix_d) + static_cast<size_t>(l_off) * H;
     lin_prefill(lm_head_.cw, mf32, keep, logits_d, err);
@@ -7142,7 +7206,27 @@ class CorexQwen4TpRunner : public Qwen4DeviceRunner {
       }
     }
     bus_.init(world_, dev_ids);
+    const bool ordered_decode = full_spec.hidden == TpAllReduceBus::kDecodeWidth &&
+        (bus_.mode == TpCommMode::Auto || bus_.mode == TpCommMode::HostPinned);
+    if (bus_.mode == TpCommMode::Auto && ordered_decode && bus_.all_p2p &&
+        env_flag_default("COFFIN_CX_Q4_TP_MAPPED", true)) {
+      try {
+        bus_.init_mapped_decode();
+      } catch (const corex::CxError& e) {
+        std::fprintf(stderr, "[tp%d] using host reduction after mapping failed (%s)\n",
+                     world_, e.what());
+      }
+    }
+    // Auto uses an identical FP32 sum on every rank for T=1. Other
+    // reductions may accumulate operands in different orders across ranks.
+    if (ordered_decode && full_spec.lm_head.n == full_spec.vocab &&
+        full_spec.vocab % world_ == 0 && full_spec.lm_head.q && full_spec.lm_head.s &&
+        env_flag_default("COFFIN_CX_Q4_TP_LM_HEAD", true)) {
+      bus_.decode_vocab = full_spec.vocab / world_;
+    }
 
+    std::fprintf(stderr, "[tp%d] decode mapped=%d vocab_per_rank=%d\n",
+                 world_, bus_.mapped_decode ? 1 : 0, bus_.decode_vocab);
     // 1. Construct per-rank CorexBackend + sharded CorexQwen4Runner
     backends_.resize(world_);
     runners_.resize(world_);
@@ -7153,6 +7237,11 @@ class CorexQwen4TpRunner : public Qwen4DeviceRunner {
       TpSlicedHost host;
       int kh0 = 0;
       Qwen4DeviceSpec sp = slice_qwen4_spec_for_tp(full_spec, r, world_, host, &kh0);
+      if (r && bus_.decode_vocab) {
+        const int n = bus_.decode_vocab;
+        sp.lm_head = host.slice_lin_rows(full_spec.lm_head, {{r * n, (r + 1) * n}});
+        sp.terminal = full_spec.terminal;
+      }
       kh_starts[r] = kh0;
       runners_[r] = std::make_unique<CorexQwen4Runner>(
           *backends_[r], sp, r, world_, full_spec.nkv, kh0, &bus_);
@@ -7298,6 +7387,14 @@ class CorexQwen4TpRunner : public Qwen4DeviceRunner {
       cv_done_.wait(lk, [&]() { return done_cnt_ == world_ - 1; });
     }
     if (!cur_err_.empty()) throw std::runtime_error(cur_err_);
+    if (req.tokens.size() == 1 && bus_.decode_vocab) {
+      auto& out = res.logits.front();
+      out.reserve(bus_.decode_vocab * world_);
+      for (int r = 1; r < world_; ++r) {
+        const auto& part = worker_logits_[r];
+        out.insert(out.end(), part.begin(), part.end());
+      }
+    }
     return res;
   }
 
@@ -7344,7 +7441,12 @@ class CorexQwen4TpRunner : public Qwen4DeviceRunner {
   void exec_op(int r) {
     CorexQwen4Runner& rn = *runners_[r];
     switch (cur_op_) {
-      case Op::Run: rn.run(*cur_req_, cur_keep_, cur_want_hidden_, cur_ple_); break;
+      case Op::Run: {
+        auto result = rn.run(*cur_req_, cur_keep_, cur_want_hidden_, cur_ple_);
+        if (cur_req_->tokens.size() == 1 && bus_.decode_vocab)
+          worker_logits_[r] = std::move(result.logits.front());
+        break;
+      }
       case Op::ResetAll: rn.reset_all(); break;
       case Op::ResetRow: rn.reset_row(cur_arg_); break;
       case Op::MarkDirty: rn.mark_kv_dirty(); break;
@@ -7411,6 +7513,7 @@ class CorexQwen4TpRunner : public Qwen4DeviceRunner {
 
   int world_ = 1;
   TpAllReduceBus bus_;
+  std::vector<float> worker_logits_[TpAllReduceBus::MAX_W];
   std::vector<std::unique_ptr<CorexBackend>> backends_;
   std::vector<std::unique_ptr<CorexQwen4Runner>> runners_;
   std::vector<std::thread> workers_;

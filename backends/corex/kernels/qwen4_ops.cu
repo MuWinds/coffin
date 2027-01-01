@@ -4,7 +4,7 @@
 // Strictly follows BI-V100 hardware constraints:
 //   - No CUDA graphs, no cp.async, no fp64.
 //   - Coalesced 4B/lane loads for GEMV, __hfma2 + 0x6400 magic bias for W4G128.
-//   - Zero host sync in MoE routing/grouped execution.
+//   - Prefill uses a host plan for the batched path. Decode routes on device.
 //   - FP16 subnormal FTZ on intermediate outputs feeding __hfma2 kernels.
 
 #include "corex_tensor.h"
@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <type_traits>
 
 namespace coffin {
 namespace corex {
@@ -357,6 +358,48 @@ __global__ void grouped_rms_zero_multi_kernel(
       }
     }
   }
+}
+
+// Prefill has one quantization scale per token across all four streams.
+// Eight warps per stream preserve the reduction tree of the generic kernel.
+// Keep both the residual and the normalized vector in registers.
+__global__ void hc_inject_rms_quant_kernel(
+    const float* __restrict__ h, const float* prev, const float* __restrict__ inject,
+    const float* __restrict__ gain, float* out, float* __restrict__ xn,
+    int8_t* __restrict__ q, float* __restrict__ scale, float eps) {
+  const int t = blockIdx.x, tid = threadIdx.x, c = tid / 256, d = tid % 256;
+  const int base = t * 8192 + c * 2048 + d;
+  const float g = inject[t * 4 + c];
+  float x[8], ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    x[j] = prev[base + j * 256] + g * h[t * 2048 + d + j * 256];
+    out[base + j * 256] = x[j];
+    ss = fmaf(x[j], x[j], ss);
+  }
+  __shared__ float red[32];
+  __shared__ float inv[4];
+  ss = q4_warp_sum(ss);
+  if ((tid & 31) == 0) red[tid >> 5] = ss;
+  __syncthreads();
+  if (d < 32) {
+    float tot = q4_warp_sum(d < 8 ? red[c * 8 + d] : 0.f);
+    if (d == 0) inv[c] = rsqrtf(tot / 2048.f + eps);
+  }
+  __syncthreads();
+  float am = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    x[j] = x[j] * inv[c] * gain[c * 2048 + d + j * 256];
+    xn[base + j * 256] = x[j];
+    am = fmaxf(am, fabsf(x[j]));
+  }
+  const float sc = fmaxf(q4_block_max(am, red), 1e-5f) / 127.f;
+  if (tid == 0) scale[t] = sc;
+  const float inv_sc = 1.f / sc;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    q[base + j * 256] = static_cast<int8_t>(min(127, max(-127, __float2int_rn(x[j] * inv_sc))));
 }
 
 // 4-block parallel hc=4 RMSNorm: grid=(4, T), 1 block per stream!
@@ -707,6 +750,47 @@ __global__ void hc_write_gate_f32_kernel(const float* __restrict__ write_w,
   const float tot = q4_block_sum(acc, red);
   if (threadIdx.x == 0) {
     inject[static_cast<size_t>(t) * hc + c] = 2.0f * q4_sig(tot / static_cast<float>(hc));
+  }
+}
+
+// Preserve the W8A8 scale order and the four-stream FMA chain. A row stays
+// in registers through quantization, so the [T,8192] fp32 up buffer is unused.
+__global__ void hc_mix_i32_kernel(const int32_t* __restrict__ up, int ldc,
+                                   const float* __restrict__ xs, const float* __restrict__ ws,
+                                   const float* __restrict__ xn, float* __restrict__ mixed,
+                                   __half* __restrict__ mixed_f16, int8_t* __restrict__ q,
+                                   float* __restrict__ scales) {
+  const int t = blockIdx.x, tid = threadIdx.x;
+  const float sx = xs[t];
+  const int32_t* u = up + static_cast<size_t>(t) * ldc;
+  const float* x = xn + static_cast<size_t>(t) * 8192;
+  const size_t off = static_cast<size_t>(t) * 2048 + tid;
+  float v[8], amax = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float sum = 0.f;
+    // CoreX clang changes rounding in this FMA chain if it is unrolled.
+#pragma unroll 1
+    for (int c = 0; c < 4; ++c) {
+      const int j = c * 2048 + i * 256 + tid;
+      const float gate = static_cast<float>(u[j]) * sx * ws[j];
+      sum = fmaf(q4_sig(gate), x[j], sum);
+    }
+    v[i] = sum * 0.25f;
+    mixed[off + i * 256] = v[i];
+    mixed_f16[off + i * 256] = q4_f32_to_f16_ftz(v[i]);
+    amax = fmaxf(amax, fabsf(v[i]));
+  }
+  {
+    __shared__ float red[8];
+    const float sc = fmaxf(q4_block_max(amax, red), 1e-5f) / 127.f;
+    if (tid == 0) scales[t] = sc;
+    const float inv = 1.f / sc;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int val = __float2int_rn(v[i] * inv);
+      q[off + i * 256] = static_cast<int8_t>(max(-127, min(127, val)));
+    }
   }
 }
 
@@ -1218,17 +1302,26 @@ __global__ void moe_w4g128_gu_silu_fused_decode_tpr32_kernel(
 }
 
 // Single-expert range W4G128 kernels for tiny cnt (<32) experts in prefill (BM=4 weight reuse!).
+template <bool TILED>
 __global__ void moe_w4g128_gu_silu_one_range_kernel(
     const uint32_t* __restrict__ gu_w4,
     const __half* __restrict__ gu_gs,
     const __half* __restrict__ x_sorted,
     __half* __restrict__ inter_sorted,
-    int p0, int cnt, int I, int H) {
+    int p0, int cnt, int I, int H, const int32_t* tiles) {
   constexpr int BM = 4;
+  if (TILED) {
+    const int32_t* tile = tiles + blockIdx.y * 3;
+    const size_t row = static_cast<size_t>(tile[0]) * (2 * I);
+    gu_w4 += row * (H >> 3);
+    gu_gs += row * (H >> 7);
+    p0 = tile[1];
+    cnt = tile[2];
+  }
   const int rloc = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int i = static_cast<int>(blockIdx.x) * 8 + rloc;
-  const int m0 = static_cast<int>(blockIdx.y) * BM;
+  const int m0 = TILED ? 0 : static_cast<int>(blockIdx.y) * BM;
   if (i >= I || m0 >= cnt) return;
   const int mcnt = min(BM, cnt - m0);
   const int k8 = H >> 3;
@@ -1290,17 +1383,26 @@ __global__ void moe_w4g128_gu_silu_one_range_kernel(
   }
 }
 
+template <bool TILED>
 __global__ void moe_w4g128_down_one_range_kernel(
     const uint32_t* __restrict__ dn_w4,
     const __half* __restrict__ dn_gs,
     const __half* __restrict__ inter_sorted,
     float* __restrict__ out_sorted,
-    int p0, int cnt, int H, int I) {
+    int p0, int cnt, int H, int I, const int32_t* tiles) {
   constexpr int BM = 4;
+  if (TILED) {
+    const int32_t* tile = tiles + blockIdx.y * 3;
+    const size_t row = static_cast<size_t>(tile[0]) * H;
+    dn_w4 += row * (I >> 3);
+    dn_gs += row * (I >> 7);
+    p0 = tile[1];
+    cnt = tile[2];
+  }
   const int rloc = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int d = static_cast<int>(blockIdx.x) * 8 + rloc;
-  const int m0 = static_cast<int>(blockIdx.y) * BM;
+  const int m0 = TILED ? 0 : static_cast<int>(blockIdx.y) * BM;
   if (d >= H || m0 >= cnt) return;
   const int mcnt = min(BM, cnt - m0);
   const int k8 = I >> 3;
@@ -1349,25 +1451,20 @@ __global__ void dequant_w4g128_batch_to_f16_kernel(
     const int32_t* __restrict__ exp_ids,
     __half* __restrict__ out_f16,
     int rows, int K) {
-  const int k8 = K >> 3;
-  const int ng = K >> 7;
-  const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-  const int r = static_cast<int>(blockIdx.y);
-  const int bi = static_cast<int>(blockIdx.z);
-  if (r >= rows || c >= k8) return;
-  const int e = exp_ids[bi];
-  const size_t e_w = static_cast<size_t>(e) * rows * k8;
-  const size_t e_s = static_cast<size_t>(e) * rows * ng;
-  const size_t e_o = static_cast<size_t>(bi) * rows * K;
+  // Flatten each expert: K=512 used only 64 of 256 threads per block.
+  const int bi = blockIdx.y;
+  const size_t words = static_cast<size_t>(rows) * (K >> 3);
+  const size_t c = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= words) return;
+  const size_t u = exp_ids[bi] * words + c;
   const __half2 h_bias = __floats2half2_rn(-1032.f, -1032.f);
-  const __half g = gs_base[e_s + static_cast<size_t>(r) * ng + (c >> 4)];
-  const __half2 g2 = __half2half2(g);
-  const uint32_t pk = w4_base[e_w + static_cast<size_t>(r) * k8 + c];
+  const __half2 g2 = __half2half2(gs_base[u >> 4]);
+  const uint32_t pk = w4_base[u];
   uint32_t u0 = ((pk & 0xFu) | ((pk & 0xF0u) << 12)) | 0x64006400u;
   uint32_t u1 = (((pk >> 8) & 0xFu) | (((pk >> 8) & 0xF0u) << 12)) | 0x64006400u;
   uint32_t u2 = (((pk >> 16) & 0xFu) | (((pk >> 16) & 0xF0u) << 12)) | 0x64006400u;
   uint32_t u3 = (((pk >> 24) & 0xFu) | (((pk >> 24) & 0xF0u) << 12)) | 0x64006400u;
-  __half2* dst = reinterpret_cast<__half2*>(out_f16 + e_o + (static_cast<size_t>(r) * k8 + c) * 8);
+  __half2* dst = reinterpret_cast<__half2*>(out_f16 + (bi * words + c) * 8);
   dst[0] = __hmul2(__hadd2(*reinterpret_cast<__half2*>(&u0), h_bias), g2);
   dst[1] = __hmul2(__hadd2(*reinterpret_cast<__half2*>(&u1), h_bias), g2);
   dst[2] = __hmul2(__hadd2(*reinterpret_cast<__half2*>(&u2), h_bias), g2);
@@ -2137,7 +2234,7 @@ __global__ void moe_scatter_assign_kernel(const int32_t* __restrict__ sel,
   const int e = sel[idx];
   const int pos = atomicAdd(cursor + e, 1);
   pos_of[idx] = pos;
-  wgt_sorted[pos] = wgt[idx];
+  if (wgt_sorted) wgt_sorted[pos] = wgt[idx];
 }
 
 __global__ void moe_gather_x_f16_kernel(const int32_t* __restrict__ pos_of,
@@ -2150,7 +2247,11 @@ __global__ void moe_gather_x_f16_kernel(const int32_t* __restrict__ pos_of,
   const int t = idx / top_k;
   const int pos = pos_of[idx];
   __half* dst = x_sorted_f16 + static_cast<size_t>(pos) * H;
-  if (x_f16) {
+  if (x_f16 && H == 2048) {
+    const auto* src = reinterpret_cast<const __half2*>(x_f16) + t * 1024;
+    auto* row = reinterpret_cast<__half2*>(dst);
+    for (int d = threadIdx.x; d < 1024; d += blockDim.x) row[d] = src[d];
+  } else if (x_f16) {
     const __half* src = x_f16 + static_cast<size_t>(t) * H;
     for (int d = static_cast<int>(threadIdx.x); d < H; d += static_cast<int>(blockDim.x)) {
       dst[d] = src[d];
@@ -2441,15 +2542,10 @@ __global__ void attn_decode_gqa8_split_kernel(
     float* __restrict__ part_acc,
     float* __restrict__ part_ml,
     int n, int nh, int nkv, int hd, int split, float scale) {
-  // grid = (nkv, split), block = 256 (8 warps, 1 warp per Q head in the KV group!)
-  const int kvh = static_cast<int>(blockIdx.x);
+  const int h = static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 5);
+  const int kvh = h / 8;
   const int sp = static_cast<int>(blockIdx.y);
-  if (kvh >= nkv || sp >= split) return;
-  const int rep = 8;
-  const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  if (wid >= rep) return;
-  const int h = kvh * rep + wid;
   const int chunk = (n + split - 1) / split;
   const int t0 = sp * chunk;
   const int t1 = min(n, t0 + chunk);
@@ -2466,31 +2562,16 @@ __global__ void attn_decode_gqa8_split_kernel(
   }
   float m = -1e30f;
   float l = 0.f;
-  const size_t kv_stride = static_cast<size_t>(nkv) * 256;
 
-  // Shared memory caches 1 K/V token vector per iteration -> loaded ONCE across 8 warps!
-  __shared__ int8_t s_k[256];
-  __shared__ int8_t s_v[256];
-  __shared__ float s_ks, s_vs;
-
+  // Two heads per block. Independent L2 reads let each warp advance
+  // without synchronizing the whole KV group twice per cached token.
   for (int t = t0; t < t1; ++t) {
-    const int64_t sl = slots[t];
-    // Cooperatively load K and V (256 bytes = 16 int4 loads, 16 threads!).
-    const int tid = static_cast<int>(threadIdx.x);
-    if (tid < 16) {
-      reinterpret_cast<int4*>(s_k)[tid] =
-          reinterpret_cast<const int4*>(kc + static_cast<size_t>(sl) * kv_stride + static_cast<size_t>(kvh) * 256)[tid];
-      reinterpret_cast<int4*>(s_v)[tid] =
-          reinterpret_cast<const int4*>(vc + static_cast<size_t>(sl) * kv_stride + static_cast<size_t>(kvh) * 256)[tid];
-    }
-    if (tid == 0) {
-      s_ks = ks[static_cast<size_t>(sl) * nkv + kvh];
-      s_vs = vs[static_cast<size_t>(sl) * nkv + kvh];
-    }
-    __syncthreads();
-
+    const size_t row = static_cast<size_t>(slots[t]) * nkv + kvh;
+    const int2 kb = reinterpret_cast<const int2*>(kc + row * 256)[lane];
+    const int2 vb8 = reinterpret_cast<const int2*>(vc + row * 256)[lane];
+    const float s_ks = ks[row], s_vs = vs[row];
     float dot = 0.f;
-    const int8_t* kp = s_k + lane * 8;
+    const int8_t* kp = reinterpret_cast<const int8_t*>(&kb);
 #pragma unroll
     for (int i = 0; i < 8; ++i) dot = fmaf(qv[i], static_cast<float>(kp[i]), dot);
 #pragma unroll
@@ -2501,11 +2582,10 @@ __global__ void attn_decode_gqa8_split_kernel(
     const float beta = __expf(sc - m_new);
     l = l * alpha + beta;
     const float vb = beta * s_vs;
-    const int8_t* vp = s_v + lane * 8;
+    const int8_t* vp = reinterpret_cast<const int8_t*>(&vb8);
 #pragma unroll
     for (int i = 0; i < 8; ++i) acc[i] = fmaf(vb, static_cast<float>(vp[i]), acc[i] * alpha);
     m = m_new;
-    __syncthreads();
   }
   float* ao = part_acc + (static_cast<size_t>(h) * split + sp) * 256;
 #pragma unroll
@@ -2609,7 +2689,9 @@ __global__ void ple_gate_norm_kernel(const float* __restrict__ key_in,
   const float* nq = norm_query + static_cast<size_t>(c) * H;
   const float* nc = norm_conv + static_cast<size_t>(c) * H;
   const float* vr = val_in + static_cast<size_t>(t) * H;
-  __shared__ float red[32];
+  // Each 256-thread reduction needs eight warp sums. A faster warp can
+  // enter the next reduction before every warp has read the previous sum.
+  __shared__ float red[4][8];
 
   float sk = 0.f, sq = 0.f;
   for (int d = static_cast<int>(threadIdx.x); d < H; d += static_cast<int>(blockDim.x)) {
@@ -2617,8 +2699,8 @@ __global__ void ple_gate_norm_kernel(const float* __restrict__ key_in,
     sk = fmaf(kv, kv, sk);
     sq = fmaf(qv, qv, sq);
   }
-  const float inv_k = rsqrtf(q4_block_sum(sk, red) / static_cast<float>(H) + eps);
-  const float inv_q = rsqrtf(q4_block_sum(sq, red) / static_cast<float>(H) + eps);
+  const float inv_k = rsqrtf(q4_block_sum(sk, red[0]) / static_cast<float>(H) + eps);
+  const float inv_q = rsqrtf(q4_block_sum(sq, red[1]) / static_cast<float>(H) + eps);
 
   float dot = 0.f;
   for (int d = static_cast<int>(threadIdx.x); d < H; d += static_cast<int>(blockDim.x)) {
@@ -2626,7 +2708,7 @@ __global__ void ple_gate_norm_kernel(const float* __restrict__ key_in,
     const float qn = qr[d] * inv_q * nq[d];
     dot = fmaf(kn, qn, dot);
   }
-  float g = q4_block_sum(dot, red) * rsqrtf(static_cast<float>(H));
+  float g = q4_block_sum(dot, red[2]) * rsqrtf(static_cast<float>(H));
   const float sign = (g > 0.f) ? 1.f : ((g < 0.f) ? -1.f : 0.f);
   g = sign * sqrtf(fmaxf(fabsf(g), 1e-6f));
   const float sg = q4_sig(g);
@@ -2637,7 +2719,7 @@ __global__ void ple_gate_norm_kernel(const float* __restrict__ key_in,
     gated_out[base + d] = gv;
     sv = fmaf(gv, gv, sv);
   }
-  const float inv_v = rsqrtf(q4_block_sum(sv, red) / static_cast<float>(H) + eps);
+  const float inv_v = rsqrtf(q4_block_sum(sv, red[3]) / static_cast<float>(H) + eps);
   for (int d = static_cast<int>(threadIdx.x); d < H; d += static_cast<int>(blockDim.x)) {
     gnorm_out[base + d] = gated_out[base + d] * inv_v * nc[d];
   }
@@ -3808,6 +3890,14 @@ extern "C" int coffin_hc_inject_grouped_rms_multi(
     }
     return cx::finish(e);
   }
+  if (hc == 4 && H == 2048 && xn_q && xn_s && xn_f32 && x_out_f32 && !xn_f16 && !xn_bf16) {
+    hc_inject_rms_quant_kernel<<<T, 1024, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(h_f32), static_cast<const float*>(prev_xn_f32),
+        static_cast<const float*>(inject_f32), static_cast<const float*>(gain_f32),
+        static_cast<float*>(x_out_f32), static_cast<float*>(xn_f32),
+        static_cast<int8_t*>(xn_q), static_cast<float*>(xn_s), eps);
+    return cx::finish(e);
+  }
   grouped_rms_zero_multi_kernel<true><<<dim3(static_cast<unsigned>(T)), 256, 0,
       reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<const float*>(h_f32), static_cast<const float*>(prev_xn_f32),
@@ -3898,6 +3988,19 @@ extern "C" int coffin_hc_write_gate_f32(
       reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<const float*>(write_w_f32), static_cast<const float*>(xn_f32),
       static_cast<float*>(inject_f32), T, hc, hcH);
+  return cx::finish(e);
+}
+
+extern "C" int coffin_q4_hc_mix_i32(const void* up_i32, int ldc, const void* xs, const void* ws,
+                         const void* xn, void* mixed, void* mixed_f16, void* mixed_q,
+                         void* mixed_s, int T, void* stream, char* err, int errlen) {
+  cx::Err e{err, errlen};
+  if (!up_i32 || !xs || !ws || !xn || !mixed || !mixed_f16 || ldc < 8192 || T <= 0 ||
+      !mixed_q || !mixed_s) return cx::fail(e, "q4_hc_mix_i32 bad args");
+  hc_mix_i32_kernel<<<T, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const int32_t*>(up_i32), ldc, static_cast<const float*>(xs),
+      static_cast<const float*>(ws), static_cast<const float*>(xn), static_cast<float*>(mixed),
+      static_cast<__half*>(mixed_f16), static_cast<int8_t*>(mixed_q), static_cast<float*>(mixed_s));
   return cx::finish(e);
 }
 
@@ -4199,6 +4302,30 @@ extern "C" int coffin_moe_w4g128_down_fused_decode(
   return cx::finish(e);
 }
 
+extern "C" int coffin_q4_moe_small_tiles(const void* w4, const void* gs, const void* x, void* out,
+                              const int32_t* tiles, int tile_count, int down, int I, int H,
+                              void* stream, char* err, int errlen) {
+  cx::Err er{err, errlen};
+  if (tile_count == 0) return 0;
+  if (!w4 || !gs || !x || !out || !tiles || tile_count < 0 || I <= 0 || H <= 0 ||
+      (I & 127) || (H & 127)) return cx::fail(er, "q4_moe_small_tiles bad args");
+  const auto cs = reinterpret_cast<cudaStream_t>(stream);
+  const auto* weights = static_cast<const uint32_t*>(w4);
+  const auto* scales = static_cast<const __half*>(gs);
+  const auto* input = static_cast<const __half*>(x);
+  for (int i = 0; i < tile_count; i += 1024) {
+    const int n = tile_count - i < 1024 ? tile_count - i : 1024;
+    if (down) {
+      moe_w4g128_down_one_range_kernel<true><<<dim3(H / 8, n), 256, 0, cs>>>(
+          weights, scales, input, static_cast<float*>(out), 0, 0, H, I, tiles + i * 3);
+    } else {
+      moe_w4g128_gu_silu_one_range_kernel<true><<<dim3(I / 8, n), 256, 0, cs>>>(
+          weights, scales, input, static_cast<__half*>(out), 0, 0, I, H, tiles + i * 3);
+    }
+  }
+  return cx::finish(er);
+}
+
 extern "C" int coffin_moe_w4g128_gu_silu_one_range(
     const void* gu_w4, const void* gu_gs, const void* x_sorted_f16, void* inter_sorted_f16,
     int e, int p0, int cnt, int I, int H, void* stream, char* err, int errlen) {
@@ -4208,12 +4335,12 @@ extern "C" int coffin_moe_w4g128_gu_silu_one_range(
   const int k8 = H >> 3, ng = H >> 7;
   const int blocks = (I + 7) / 8;
   const int mblk = (cnt + 3) / 4;
-  moe_w4g128_gu_silu_one_range_kernel<<<dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(mblk)),
+  moe_w4g128_gu_silu_one_range_kernel<false><<<dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(mblk)),
       256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint32_t*>(gu_w4) + static_cast<size_t>(e) * (2 * I) * k8,
       static_cast<const __half*>(gu_gs) + static_cast<size_t>(e) * (2 * I) * ng,
       static_cast<const __half*>(x_sorted_f16), static_cast<__half*>(inter_sorted_f16),
-      p0, cnt, I, H);
+      p0, cnt, I, H, nullptr);
   return cx::finish(er);
 }
 
@@ -4226,12 +4353,12 @@ extern "C" int coffin_moe_w4g128_down_one_range(
   const int k8 = I >> 3, ng = I >> 7;
   const int blocks = (H + 7) / 8;
   const int mblk = (cnt + 3) / 4;
-  moe_w4g128_down_one_range_kernel<<<dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(mblk)),
+  moe_w4g128_down_one_range_kernel<false><<<dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(mblk)),
       256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint32_t*>(dn_w4) + static_cast<size_t>(e) * H * k8,
       static_cast<const __half*>(dn_gs) + static_cast<size_t>(e) * H * ng,
       static_cast<const __half*>(inter_sorted_f16), static_cast<float*>(out_sorted_f32),
-      p0, cnt, H, I);
+      p0, cnt, H, I, nullptr);
   return cx::finish(er);
 }
 
@@ -4297,13 +4424,39 @@ extern "C" int coffin_dequant_w4g128_batch_to_f16(
   cx::Err er{err, errlen};
   if (err && errlen > 0) err[0] = 0;
   if (B <= 0) return 0;
-  const int k8 = K >> 3;
-  const int bx = (k8 + 255) / 256;
-  dequant_w4g128_batch_to_f16_kernel<<<dim3(static_cast<unsigned>(bx), static_cast<unsigned>(rows),
-      static_cast<unsigned>(B)), 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+  if (rows <= 0 || K <= 0 || (K & 127)) return cx::fail(er, "bad W4G128 batch shape");
+  const size_t bx = (static_cast<size_t>(rows) * (K >> 3) + 255) / 256;
+  dequant_w4g128_batch_to_f16_kernel<<<dim3(static_cast<unsigned>(bx), static_cast<unsigned>(B)),
+      256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<const uint32_t*>(w4_base), static_cast<const __half*>(gs_base),
       exp_ids, static_cast<__half*>(out_f16), rows, K);
   return cx::finish(er);
+}
+
+extern "C" int coffin_q4_moe_counts(const void* sel, void* counts, int n, int E,
+                         void* stream, char* err, int errlen) {
+  cx::Err e{err, errlen};
+  auto cs = reinterpret_cast<cudaStream_t>(stream);
+  if (cudaMemsetAsync(counts, 0, static_cast<size_t>(E) * sizeof(int32_t), cs) != cudaSuccess)
+    return cx::fail(e, "failed to zero expert counts");
+  moe_count_kernel<<<(n + 255) / 256, 256, 0, cs>>>(
+      static_cast<const int32_t*>(sel), static_cast<int32_t*>(counts), n);
+  return cx::finish(e);
+}
+
+extern "C" int coffin_q4_moe_gather(const void* sel, const void* x_f16, void* cursor,
+                         void* pos, void* sorted, int T, int top_k, int H,
+                         void* stream, char* err, int errlen) {
+  cx::Err e{err, errlen};
+  auto cs = reinterpret_cast<cudaStream_t>(stream);
+  const int n = T * top_k;
+  moe_scatter_assign_kernel<<<(n + 255) / 256, 256, 0, cs>>>(
+      static_cast<const int32_t*>(sel), nullptr, static_cast<int32_t*>(cursor),
+      static_cast<int32_t*>(pos), nullptr, T, top_k);
+  moe_gather_x_f16_kernel<<<n, 256, 0, cs>>>(
+      static_cast<const int32_t*>(pos), static_cast<const __half*>(x_f16), nullptr,
+      static_cast<__half*>(sorted), T, top_k, H);
+  return cx::finish(e);
 }
 
 extern "C" int coffin_moe_build_groups(
@@ -4414,8 +4567,8 @@ extern "C" int coffin_attn_decode_gqa8_split(
   cx::Err e{err, errlen};
   if (err && errlen > 0) err[0] = 0;
   if (hd != 256 || nh != nkv * 8) return cx::fail(e, "attn_decode_gqa8_split requires hd=256 rep=8");
-  attn_decode_gqa8_split_kernel<<<dim3(static_cast<unsigned>(nkv), static_cast<unsigned>(split)),
-      256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+  attn_decode_gqa8_split_kernel<<<dim3(static_cast<unsigned>(nh / 2), static_cast<unsigned>(split)),
+      64, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<const float*>(q), static_cast<const int8_t*>(kc),
       static_cast<const int8_t*>(vc), static_cast<const float*>(ks),
       static_cast<const float*>(vs), static_cast<const int64_t*>(slots),
@@ -4798,7 +4951,7 @@ extern "C" int coffin_conv_delta_rms_gated_sig_bf16_decode(
 // ---------------------------------------------------------------------------
 // Step 1:
 //   blocks 0..R-1:             low_f32[b] = silu(dot_i8(down[b], xn_f32) * down_s[b] / hc)
-//   blocks 0..hc-1 (piggyback): inject[c] = 2 * sigmoid(dot_f32(write[c], xn_f32) / hc)
+//   blocks R..R+hc-1:           inject[c] = 2 * sigmoid(dot_f32(write[c], xn_f32) / hc)
 // Coalesced 4B int8 loads on down[b] + 4x unrolled coalesced float loads on write[c].
 __global__ void hc_down_write_i8_decode_kernel(
     const int8_t* __restrict__ down_i8,
@@ -4835,7 +4988,7 @@ __global__ void hc_down_write_i8_decode_kernel(
       low_f32[b] = q4_silu(tot * down_s[b] * inv_hc);
     }
   }
-  const int wc = (b < hc) ? b : -1;
+  const int wc = b - R;
   if (wc >= 0 && write_f32 && inject_f32) {
     const float* wr = write_f32 + static_cast<size_t>(wc) * hcH;
     float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
@@ -4928,7 +5081,7 @@ __global__ void hc_up_mix_i8_decode_kernel(
 //   Routed experts = W4G128 (unchanged), Shared expert = INT8 per-row (full precision!)
 // Eliminates separate shared_gu + shared_down + shared_gate_add launches (120 launches/tok!).
 // ---------------------------------------------------------------------------
-template <int BLOCK_TH>
+template <int WIDTH>
 __global__ void moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32_kernel(
     const uint32_t* __restrict__ gu_w4,
     const __half* __restrict__ gu_gs,
@@ -4939,14 +5092,29 @@ __global__ void moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32_kernel(
     const int32_t* __restrict__ sel,
     __half* __restrict__ inter_f16,
     float* __restrict__ sh_inter_f32,
-    int top_k, int I, int H) {
-  constexpr int RPB = BLOCK_TH / 32;
-  const int j = static_cast<int>(blockIdx.y);
+    const float* __restrict__ sh_gate_w_f32, int routes, int width, int hidden) {
+  constexpr int RPB = 8;
+  const int I = WIDTH ? WIDTH : width;
+  const int H = WIDTH ? 2048 : hidden;
+  const int top_k = WIDTH ? 8 : routes;
+  // Block zero computes the shared gate once, with the original 256-thread
+  // reduction order. The following projection reads it from the last slot.
+  if (blockIdx.x == 0) {
+    __shared__ float red[8];
+    float dot = 0.f;
+    for (int k = threadIdx.x; k < H; k += 256)
+      dot = fmaf(x_f32[k], sh_gate_w_f32[k], dot);
+    const float total = q4_block_sum(dot, red);
+    if (threadIdx.x == 0) sh_inter_f32[I] = q4_sig(total);
+    return;
+  }
+  const int blocks = (I + RPB - 1) / RPB;
+  const int j = (blockIdx.x - 1) / blocks;
   const bool is_shared = (j == top_k);
   if (j > top_k) return;
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int i = static_cast<int>(blockIdx.x) * RPB + wid;
+  const int i = ((blockIdx.x - 1) % blocks) * RPB + wid;
   float ag = 0.f, au = 0.f;
   if (i < I) {
     if (is_shared) {
@@ -4996,7 +5164,7 @@ __global__ void moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32_kernel(
   }
 }
 
-template <int BLOCK_TH>
+template <int WIDTH>
 __global__ void moe_w4g128_down_fused_sh_i8_decode_tpr32_kernel(
     const uint32_t* __restrict__ dn_w4,
     const __half* __restrict__ dn_gs,
@@ -5006,11 +5174,12 @@ __global__ void moe_w4g128_down_fused_sh_i8_decode_tpr32_kernel(
     const float* __restrict__ sh_inter_f32,
     const int32_t* __restrict__ sel,
     const float* __restrict__ wgt,
-    const float* __restrict__ x_f32,
-    const float* __restrict__ sh_gate_w_f32,
     float* __restrict__ out_f32,
-    int top_k, int H, int I) {
-  constexpr int RPB = BLOCK_TH / 32;
+    int routes, int hidden, int width) {
+  constexpr int RPB = 8;
+  const int I = WIDTH ? WIDTH : width;
+  const int H = WIDTH ? 2048 : hidden;
+  const int top_k = WIDTH ? 8 : routes;
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -5020,22 +5189,7 @@ __global__ void moe_w4g128_down_fused_sh_i8_decode_tpr32_kernel(
   const int k4 = I >> 2;
   const __half2 h_bias = __floats2half2_rn(-1032.f, -1032.f);
 
-  __shared__ float s_red[32];
-  __shared__ float s_gs;
-  float gdot = 0.f;
-  for (int k = tid; k < H; k += BLOCK_TH) {
-    gdot = fmaf(x_f32[k], sh_gate_w_f32[k], gdot);
-  }
-  gdot = q4_warp_sum(gdot);
-  if (lane == 0) s_red[wid] = gdot;
-  __syncthreads();
-  if (wid == 0) {
-    float tot = (lane < RPB) ? s_red[lane] : 0.f;
-    tot = q4_warp_sum(tot);
-    if (lane == 0) s_gs = q4_sig(tot);
-  }
-  __syncthreads();
-
+  const float s_gs = sh_inter_f32[I];
   float total = 0.f;
   if (d < H) {
     // 1. Shared expert (INT8 per-row, full precision)
@@ -5054,6 +5208,7 @@ __global__ void moe_w4g128_down_fused_sh_i8_decode_tpr32_kernel(
       total = fmaf(s_gs * sh_dn_s[d], acc, total);
     }
     // 2. Routed experts j=0..top_k-1 (W4G128)
+#pragma unroll 2
     for (int j = 0; j < top_k; ++j) {
       const int e = sel[j];
       const uint32_t* wd = dn_w4 + (static_cast<size_t>(e) * H + d) * k8;
@@ -5081,7 +5236,7 @@ extern "C" int coffin_hc_down_write_i8_decode(
   if (!down_i8 || !down_s || !xn_f32 || !low_f32 || R <= 0 || hc <= 0 || (hcH & 3) != 0) {
     return cx::fail(er, "hc_down_write_i8_decode bad args");
   }
-  const int blocks = (hc <= R) ? R : (R + hc);
+  const int blocks = R + (write_f32 && inject_f32 ? hc : 0);
   hc_down_write_i8_decode_kernel<<<dim3(static_cast<unsigned>(blocks)), 256, 0,
       reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<const int8_t*>(down_i8), static_cast<const float*>(down_s),
@@ -5109,47 +5264,58 @@ extern "C" int coffin_hc_up_mix_i8_decode(
   return cx::finish(er);
 }
 
-extern "C" int coffin_moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32(
+extern "C" int coffin_q4_moe_gu_gate_decode(
     const void* gu_w4, const void* gu_gs, const void* sh_gu_i8, const void* sh_gu_s,
     const void* x_f16, const void* x_f32, const void* sel_i32,
-    void* inter_f16, void* sh_inter_f32,
+    void* inter_f16, void* sh_inter_f32, const void* sh_gate_w_f32,
     int top_k, int I, int H, void* stream, char* err, int errlen) {
   cx::Err er{err, errlen};
   if (err && errlen > 0) err[0] = 0;
-  if (!gu_w4 || !gu_gs || !sh_gu_i8 || !sh_gu_s || !x_f16 || !x_f32 || !sel_i32 || !inter_f16 || !sh_inter_f32) {
-    return cx::fail(er, "moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32 bad args");
+  if (!gu_w4 || !gu_gs || !sh_gu_i8 || !sh_gu_s || !x_f16 || !x_f32 || !sel_i32 || !inter_f16 || !sh_inter_f32 || !sh_gate_w_f32 || I <= 0) {
+    return cx::fail(er, "q4_moe_gu_gate_decode bad args");
   }
-  const int blocks = (I + 7) / 8;
-  moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32_kernel<256><<<dim3(static_cast<unsigned>(blocks),
-      static_cast<unsigned>(top_k + 1)), 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-      static_cast<const uint32_t*>(gu_w4), static_cast<const __half*>(gu_gs),
-      static_cast<const int8_t*>(sh_gu_i8), static_cast<const float*>(sh_gu_s),
-      static_cast<const __half*>(x_f16), static_cast<const float*>(x_f32),
-      static_cast<const int32_t*>(sel_i32), static_cast<__half*>(inter_f16),
-      static_cast<float*>(sh_inter_f32), top_k, I, H);
+  const int blocks = 1 + ((I + 7) / 8) * (top_k + 1);
+  auto launch = [&](auto width) {
+    moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32_kernel<decltype(width)::value>
+        <<<blocks, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+          static_cast<const uint32_t*>(gu_w4), static_cast<const __half*>(gu_gs),
+          static_cast<const int8_t*>(sh_gu_i8), static_cast<const float*>(sh_gu_s),
+          static_cast<const __half*>(x_f16), static_cast<const float*>(x_f32),
+          static_cast<const int32_t*>(sel_i32), static_cast<__half*>(inter_f16),
+          static_cast<float*>(sh_inter_f32), static_cast<const float*>(sh_gate_w_f32), top_k, I, H);
+  };
+  if (H == 2048 && top_k == 8 && I == 512) launch(std::integral_constant<int, 512>{});
+  else if (H == 2048 && top_k == 8 && I == 256) launch(std::integral_constant<int, 256>{});
+  else if (H == 2048 && top_k == 8 && I == 128) launch(std::integral_constant<int, 128>{});
+  else launch(std::integral_constant<int, 0>{});
   return cx::finish(er);
 }
 
-extern "C" int coffin_moe_w4g128_down_fused_sh_i8_decode_tpr32(
+extern "C" int coffin_q4_moe_down_decode(
     const void* dn_w4, const void* dn_gs, const void* sh_dn_i8, const void* sh_dn_s,
     const void* inter_f16, const void* sh_inter_f32, const void* sel_i32,
-    const void* wgt_f32, const void* x_f32, const void* sh_gate_w_f32,
+    const void* wgt_f32,
     void* out_f32, int top_k, int H, int I, void* stream, char* err, int errlen) {
   cx::Err er{err, errlen};
   if (err && errlen > 0) err[0] = 0;
   if (!dn_w4 || !dn_gs || !sh_dn_i8 || !sh_dn_s || !inter_f16 || !sh_inter_f32 ||
-      !sel_i32 || !wgt_f32 || !x_f32 || !sh_gate_w_f32 || !out_f32) {
-    return cx::fail(er, "moe_w4g128_down_fused_sh_i8_decode_tpr32 bad args");
+      !sel_i32 || !wgt_f32 || !out_f32) {
+    return cx::fail(er, "q4_moe_down_decode bad args");
   }
   const int blocks = (H + 7) / 8;
-  moe_w4g128_down_fused_sh_i8_decode_tpr32_kernel<256><<<dim3(static_cast<unsigned>(blocks)), 256, 0,
-      reinterpret_cast<cudaStream_t>(stream)>>>(
-      static_cast<const uint32_t*>(dn_w4), static_cast<const __half*>(dn_gs),
-      static_cast<const int8_t*>(sh_dn_i8), static_cast<const float*>(sh_dn_s),
-      static_cast<const __half*>(inter_f16), static_cast<const float*>(sh_inter_f32),
-      static_cast<const int32_t*>(sel_i32), static_cast<const float*>(wgt_f32),
-      static_cast<const float*>(x_f32), static_cast<const float*>(sh_gate_w_f32),
-      static_cast<float*>(out_f32), top_k, H, I);
+  auto launch = [&](auto width) {
+    moe_w4g128_down_fused_sh_i8_decode_tpr32_kernel<decltype(width)::value>
+        <<<blocks, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+          static_cast<const uint32_t*>(dn_w4), static_cast<const __half*>(dn_gs),
+          static_cast<const int8_t*>(sh_dn_i8), static_cast<const float*>(sh_dn_s),
+          static_cast<const __half*>(inter_f16), static_cast<const float*>(sh_inter_f32),
+          static_cast<const int32_t*>(sel_i32), static_cast<const float*>(wgt_f32),
+          static_cast<float*>(out_f32), top_k, H, I);
+  };
+  if (H == 2048 && top_k == 8 && I == 512) launch(std::integral_constant<int, 512>{});
+  else if (H == 2048 && top_k == 8 && I == 256) launch(std::integral_constant<int, 256>{});
+  else if (H == 2048 && top_k == 8 && I == 128) launch(std::integral_constant<int, 128>{});
+  else launch(std::integral_constant<int, 0>{});
   return cx::finish(er);
 }
 

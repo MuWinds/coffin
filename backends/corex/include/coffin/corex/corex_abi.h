@@ -606,6 +606,11 @@ int coffin_hc_write_gate_f32(const void* write_w_f32, const void* xn_f32,
                              void* inject_f32, int T, int hc, int hcH,
                              void* stream, char* err, int errlen);
 
+// Qwen4 hc=4, hidden=2048. Consume the padded INT32 GEMM result directly.
+int coffin_q4_hc_mix_i32(const void* up_i32, int ldc, const void* xs, const void* ws,
+                         const void* xn, void* mixed, void* mixed_f16, void* mixed_q,
+                         void* mixed_s, int T, void* stream, char* err, int errlen);
+
 int coffin_hc_up_mix_prefill(const void* up_f32, const void* xn_f32,
                              void* mixed_f32, void* mixed_f16,
                              void* mixed_q, void* mixed_s,
@@ -674,16 +679,17 @@ int coffin_hc_up_mix_i8_decode(
     const void* xn_f32, void* mixed_f16, void* mixed_f32,
     int hc, int H, int R, void* stream, char* err, int errlen);
 
-int coffin_moe_w4g128_gu_silu_fused_sh_i8_decode_tpr32(
+// Shared intermediate holds I activations followed by the scalar gate.
+int coffin_q4_moe_gu_gate_decode(
     const void* gu_w4, const void* gu_gs, const void* sh_gu_i8, const void* sh_gu_s,
     const void* x_f16, const void* x_f32, const void* sel_i32,
-    void* inter_f16, void* sh_inter_f32,
+    void* inter_f16, void* sh_inter_f32, const void* sh_gate_w_f32,
     int top_k, int I, int H, void* stream, char* err, int errlen);
 
-int coffin_moe_w4g128_down_fused_sh_i8_decode_tpr32(
+int coffin_q4_moe_down_decode(
     const void* dn_w4, const void* dn_gs, const void* sh_dn_i8, const void* sh_dn_s,
     const void* inter_f16, const void* sh_inter_f32, const void* sel_i32,
-    const void* wgt_f32, const void* x_f32, const void* sh_gate_w_f32,
+    const void* wgt_f32,
     void* out_f32, int top_k, int H, int I, void* stream, char* err, int errlen);
 
 // Fused MoE routed + shared expert decode (eliminates shared_gu + shared_dn + shared_gate_add launches!)
@@ -815,6 +821,17 @@ int coffin_moe_build_groups(const void* sel_i32, const void* wgt_f32,
                             void* pos_of_i32, void* x_sorted_f16, void* wgt_sorted_f32,
                             int T, int E, int top_k, int H,
                             void* stream, char* err, int errlen);
+
+int coffin_q4_moe_counts(const void* sel, void* counts, int n, int E,
+                         void* stream, char* err, int errlen);
+int coffin_q4_moe_gather(const void* sel, const void* x_f16, void* cursor,
+                         void* pos, void* sorted, int T, int top_k, int H,
+                         void* stream, char* err, int errlen);
+
+// Each small expert tile is (expert index, first sorted row, 1..4 valid rows).
+int coffin_q4_moe_small_tiles(const void* w4, const void* gs, const void* x, void* out,
+                              const int32_t* tiles, int tile_count, int down, int I, int H,
+                              void* stream, char* err, int errlen);
 
 int coffin_moe_w4g128_gu_silu_prefill(const void* gu_w4, const void* gu_gs,
                                       const void* x_sorted_f16, const void* offsets_i32,

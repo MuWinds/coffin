@@ -41,6 +41,38 @@ extern "C" int coffin_attn_slice_split(const void* q, const void* kc, const void
   return cx::finish(e);
 }
 
+// A warp obtains all split statistics at once. Accumulate in the original
+// split order so the only parallel reduction here is the exact maximum.
+__global__ void attn_combine_256_kernel(const float* __restrict__ part_acc,
+                                       const float* __restrict__ part_ml,
+                                       const float* __restrict__ gate,
+                                       float* __restrict__ out, int split) {
+  const int h = blockIdx.x;
+  const int d = blockIdx.y * 64 + threadIdx.x;
+  const int lane = threadIdx.x & 31;
+  const int at = h * split;
+  const float ms = lane < split ? part_ml[(at + lane) * 2] : CX_NO_MAX;
+  const float ls = lane < split ? part_ml[(at + lane) * 2 + 1] : 0.f;
+  float m = ms;
+#pragma unroll
+  for (int i = 16; i > 0; i >>= 1)
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, i));
+  const float w = ls > 0.f ? __expf(ms - m) : 0.f;
+  float l = 0.f, num = 0.f;
+#pragma unroll 8
+  for (int i = 0; i < split; ++i) {
+    const float wi = __shfl_sync(0xffffffffu, w, i);
+    const float li = __shfl_sync(0xffffffffu, ls, i);
+    if (li > 0.f) {
+      l += li * wi;
+      num = fmaf(part_acc[(at + i) * 256 + d], wi, num);
+    }
+  }
+  const float inv_l = l > 0.f ? 1.f / l : 0.f;
+  const float g = 1.f / (1.f + __expf(-gate[h * 256 + d]));
+  out[h * 256 + d] = (num * inv_l) * g;
+}
+
 extern "C" int coffin_attn_combine(const void* part_acc, const void* part_ml,
                                    const void* gate, void* out, int nh, int hd,
                                    int split, void* stream, char* err, int errlen) {
@@ -52,6 +84,12 @@ extern "C" int coffin_attn_combine(const void* part_acc, const void* part_ml,
     return cx::fail(e, "attn_combine bad dims nh=%d hd=%d split=%d", nh, hd, split);
   }
   const int threads = attn_threads(hd);
+  if (hd == 256 && split <= 32) {
+    attn_combine_256_kernel<<<dim3(nh, 4), 64, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(part_acc), static_cast<const float*>(part_ml),
+        static_cast<const float*>(gate), static_cast<float*>(out), split);
+    return cx::finish(e);
+  }
   attn_combine_kernel<<<dim3(static_cast<unsigned>(nh)), threads, 0,
                         reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<const float*>(part_acc), static_cast<const float*>(part_ml),
@@ -422,7 +460,7 @@ __global__ void attn_prefill_gqa_kernel(const float* __restrict__ q,
   }
 }
 
-template <int REP, int KB>
+template <int REP, int KB, int GROUPS = 1>
 __global__ void attn_decode_gqa_split_kernel(const float* __restrict__ q,
                                              const int8_t* __restrict__ kc,
                                              const int8_t* __restrict__ vc,
@@ -433,7 +471,7 @@ __global__ void attn_decode_gqa_split_kernel(const float* __restrict__ q,
                                              float* __restrict__ part_ml,
                                              int n, int nh, int nkv, int hd,
                                              int split, float scale, int aligned16) {
-  const int kh = blockIdx.x;
+  const int kh = blockIdx.x / GROUPS;
   const int s = blockIdx.y;
   const int t = threadIdx.x;
   const int nt = blockDim.x;
@@ -449,7 +487,7 @@ __global__ void attn_decode_gqa_split_kernel(const float* __restrict__ q,
 
   for (int r = 0; r < REP; ++r) {
     for (int d = t; d < hd; d += nt) {
-      qs[r * hd + d] = q[static_cast<size_t>(kh * REP + r) * hd + d];
+      qs[r * hd + d] = q[static_cast<size_t>(blockIdx.x * REP + r) * hd + d];
     }
   }
   float m[REP], l[REP], acc[REP];
@@ -532,7 +570,7 @@ __global__ void attn_decode_gqa_split_kernel(const float* __restrict__ q,
 
 #pragma unroll
   for (int r = 0; r < REP; ++r) {
-    const int h = kh * REP + r;
+    const int h = blockIdx.x * REP + r;
     const size_t at = static_cast<size_t>(h) * split + s;
     if (t == 0) {
       part_ml[at * 2 + 0] = m[r];
@@ -588,12 +626,24 @@ extern "C" int coffin_attn_decode_gqa4_split(const void* q, const void* kc,
   const int threads = attn_threads(hd);
   const size_t smem = static_cast<size_t>(4 * hd + 4 * KB + KB + threads) * sizeof(float);
   const int aligned16 = ((hd & 15) == 0 && (reinterpret_cast<uintptr_t>(kc) & 15u) == 0) ? 1 : 0;
-  attn_decode_gqa_split_kernel<4, KB><<<dim3(static_cast<unsigned>(nkv), static_cast<unsigned>(split)),
-                                        threads, smem, reinterpret_cast<cudaStream_t>(stream)>>>(
+  // TP4 on Qwen4 has just one KV head. Give each query head its own
+  // block while retaining the same dot products and softmax reductions.
+  if (nkv == 1 && hd == 256) {
+    attn_decode_gqa_split_kernel<1, KB, 4><<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(split)),
+        threads, (hd + 2 * KB + threads) * sizeof(float), reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<const float*>(q), static_cast<const int8_t*>(kc),
       static_cast<const int8_t*>(vc), static_cast<const float*>(ks),
       static_cast<const float*>(vs), static_cast<const int64_t*>(slots),
       static_cast<float*>(part_acc), static_cast<float*>(part_ml),
       n, nh, nkv, hd, split, scale, aligned16);
+  } else {
+    attn_decode_gqa_split_kernel<4, KB><<<dim3(static_cast<unsigned>(nkv), static_cast<unsigned>(split)),
+        threads, smem, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<const float*>(q), static_cast<const int8_t*>(kc),
+      static_cast<const int8_t*>(vc), static_cast<const float*>(ks),
+      static_cast<const float*>(vs), static_cast<const int64_t*>(slots),
+      static_cast<float*>(part_acc), static_cast<float*>(part_ml),
+      n, nh, nkv, hd, split, scale, aligned16);
+  }
   return cx::finish(e);
 }

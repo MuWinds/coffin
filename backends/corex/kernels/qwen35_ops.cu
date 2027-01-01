@@ -2154,6 +2154,9 @@ __global__ void softmax_causal_f16_rect_pad_kernel(__half* __restrict__ sc,
   const int qpos = q_off + r;
   __half* row = sc + (static_cast<size_t>(b) * q_pad + r) * k_pad;
   __shared__ float red[32];
+  // Warp 0 can publish its partial sum before another warp has read
+  // the maximum. Keep that broadcast separate from the sum scratch.
+  __shared__ float row_max;
   const int lane = t & 31;
   const int wid = t >> 5;
   const int nw = static_cast<int>(blockDim.x) >> 5;
@@ -2169,10 +2172,10 @@ __global__ void softmax_causal_f16_rect_pad_kernel(__half* __restrict__ sc,
   if (wid == 0) {
     float v = lane < nw ? red[lane] : -1e30f;
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
-    if (lane == 0) red[0] = v;
+    if (lane == 0) row_max = v;
   }
   __syncthreads();
-  const float mx = red[0];
+  const float mx = row_max;
 
   float lsum = 0.f;
   for (int c = t; c < k_pad; c += static_cast<int>(blockDim.x)) {
@@ -2281,6 +2284,9 @@ __global__ void softmax_causal_f16_rect_pad_reg512_kernel(__half* __restrict__ s
   const int qpos = q_off + r;
   __half* row = sc + (static_cast<size_t>(b) * q_pad + r) * k_pad;
   __shared__ float red[32];
+  // Warp 0 can publish its partial sum before another warp has read
+  // the maximum. Keep that broadcast separate from the sum scratch.
+  __shared__ float row_max;
   const int lane = t & 31;
   const int wid = t >> 5;
   constexpr int NT = 512;
@@ -2297,10 +2303,10 @@ __global__ void softmax_causal_f16_rect_pad_reg512_kernel(__half* __restrict__ s
   if (wid == 0) {
     float v = lane < NW ? red[lane] : -1e30f;
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
-    if (lane == 0) red[0] = v;
+    if (lane == 0) row_max = v;
   }
   __syncthreads();
-  const float mx = red[0];
+  const float mx = row_max;
 
   float eb[8];
   float lsum = 0.f;

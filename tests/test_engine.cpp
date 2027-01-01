@@ -151,6 +151,36 @@ TEST(eos_stop) {
   CHECK_EQ(reason, std::string("eos"));
 }
 
+TEST(greedy_handles_ties_and_partial_vectors) {
+  class TiedLogits : public FakeModel {
+   public:
+    TiedLogits() : FakeModel(19) {}
+    std::vector<float> forward(const ForwardRequest& req) override {
+      std::vector<float> v(19, -4.f);
+      if (req.tokens.back() == 1) v[7] = v[8] = v[18] = 2.f;
+      else v[18] = 3.f;
+      return v;
+    }
+  };
+  LLMEngine engine(make_cfg(4, 8, false), std::make_unique<TiedLogits>());
+  engine.build();
+  const auto out = engine.generate({1}, greedy_params(2));
+  CHECK(out == std::vector<int>({7, 18}));
+}
+
+TEST(uncached_prefill_only_splits_at_budget) {
+  for (int quantum : {4, 64}) {
+    LLMEngine engine(make_cfg(4, 8, false, quantum), std::make_unique<FakeModel>());
+    engine.build();
+    auto* model = static_cast<FakeModel*>(engine.model());
+    auto result = engine.generate({1, 2, 3, 4, 5, 6, 7, 8, 9}, greedy_params(1));
+    CHECK_EQ(result.front(), 10);
+    CHECK_EQ(model->forward_tokens, 9);
+    CHECK_EQ(model->forward_calls, quantum == 4 ? 3 : 1);
+    CHECK_EQ(model->snapshot_calls, 0);
+  }
+}
+
 TEST(chunked_prefill_matches_atomic) {
   // Small quantum: prefill is split across multiple steps.
   EngineConfig cfg_chunk = make_cfg(4, 8, true, 2);

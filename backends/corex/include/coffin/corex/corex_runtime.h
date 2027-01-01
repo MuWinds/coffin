@@ -248,9 +248,12 @@ class CxDeviceBuffer {
 class CxPinnedBuffer {
  public:
   CxPinnedBuffer() = default;
-  explicit CxPinnedBuffer(size_t bytes) : bytes_(bytes) {
+  explicit CxPinnedBuffer(size_t bytes, unsigned flags = 0) : bytes_(bytes) {
     if (bytes == 0) return;
-    checkCx(detail::cudaMallocHost(&ptr_, bytes_), "cudaMallocHost");
+    if (flags)
+      checkCx(detail::cudaHostAlloc(&ptr_, bytes_, flags), "cudaHostAlloc");
+    else
+      checkCx(detail::cudaMallocHost(&ptr_, bytes_), "cudaMallocHost");
   }
   ~CxPinnedBuffer() { release(); }
 
