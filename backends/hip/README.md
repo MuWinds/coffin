@@ -1,6 +1,6 @@
 # coffin.cpp HIP backend
 
-AMD ROCm/HIP 后端的 kernel 与 host 包装层。数值口径与 `src/backend_cpu.cpp`
+AMD ROCm/HIP 后端的 kernel 与 host 包装层。数值口径与 `backends/cpu/backend_cpu.cpp`
 （CPU 参考后端）逐行对齐：fp32 累加、逐行 int8-nk 权重 scale、kv_quant 就近偶数
 舍入、分页注意力在 softmax 加权 V 之后逐元素乘 `sigmoid(gate)`、delta 各步按
 CPU 语义递推。
@@ -9,9 +9,9 @@ CPU 语义递推。
 
 | 文件 | 职责 |
 |---|---|
-| `hip_ops.h` | 纯 C++17 的 launcher 声明，不含任何 HIP 头；host 指针由 `src/backend_hip.cpp` 负责分配/拷贝 |
+| `hip_ops.h` | 纯 C++17 的 launcher 声明，不含任何 HIP 头；host 指针由 `backends/hip/backend_hip.cpp` 负责分配/拷贝 |
 | `hip_ops.hip` | `__global__` 内核 + 启动器；由 hipcc 编译，只依赖 HIP SDK 运行时 |
-| `src/backend_hip.cpp`（上级目录） | `HipBackend : Backend`；RAII device 缓冲、拷入/拷出；`create_hip_backend` 工厂 |
+| `backend_hip.cpp`（本目录） | `HipBackend : Backend`；RAII device 缓冲、拷入/拷出；`create_hip_backend` 工厂 |
 
 ## 构建
 
@@ -32,7 +32,7 @@ cmake --build build
 
 - `ROCM_PATH` / `HIP_PATH`：ROCm 安装前缀（非标准路径时显式设置）。
 - `COFFIN_ENABLE_HIP`（`cmake/hip.cmake` 内 `option`，默认 `OFF`）。
-- 定义 `COFFIN_HAVE_HIP=1` 后，`backend_hip.cpp` 才会包含 HIP 头并实例化
+- 定义 `COFFIN_HAVE_HIP=1` 后，`backends/hip/backend_hip.cpp` 才会包含 HIP 头并实例化
   `HipBackend`；未定义时工厂返回 `nullptr` 并给出可操作诊断。
 
 ## 内核实现映射

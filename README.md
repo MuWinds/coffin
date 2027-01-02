@@ -25,14 +25,16 @@ build/bin/bench_backend                                         # 后端性能�
   支持纯 TP / 纯 EP / 纯 PP 及 TP×EP、TP×PP、EP×PP、TP×EP×PP 组合（tiny 夹具上 fp32 误差 1e-4 内对齐单卡）。
   CLI/server 通过 `--tp/--ep/--pp/--rank/--world` 或 `COFFIN_TP/COFFIN_EP/COFFIN_PP/COFFIN_RANK/COFFIN_WORLD` 配置。
   当前传输为进程内线程总线（跨机 socket 传输、多 microbatch 流水、Qwen4-Exp 并行、MTP 与并行叠加尚未实现）。
-* **三种计算后端**（`include/coffin/backend.hpp` 的 `Backend` 纯虚接口 + 运行时选择）：
-  * `cpu`：内置单线程 fp32 参考后端（默认，已完整验证）。
-  * `hip`：AMD HIP 后端，`src/backend_hip.cpp` + `backends/hip/*.hip` 内核，覆盖全部 16 个算子；
+* **三种计算后端**（`include/coffin/backend.hpp` 的 `Backend` 纯虚接口 + 运行时选择，
+  宿主实现各自放在 `backends/<name>/` 下）：
+  * `cpu`：内置单线程 fp32 参考后端（默认，已完整验证），`backends/cpu/backend_cpu.cpp`。
+  * `hip`：AMD HIP 后端，`backends/hip/backend_hip.cpp` + `backends/hip/*.hip` 内核，覆盖全部 16 个算子；
     权重按 host 标识驻留设备缓存、激活缓冲复用，含整批 GEMM 与多 token 因果 prefill 注意力。
     需 `-DCOFFIN_ENABLE_HIP=ON` 且本机有 HIP 工具链才会编入；**代码已完成，尚未在 GPU 上编译/验证**。
-  * `corex`：CoreX 设备后端，`src/backend_corex.cpp` + `backends/corex/**`（整批 GEMM、设备 mRoPE、
-    decode/prefill 注意力）；权重驻留缓存与缓冲复用。需 `-DCOFFIN_ENABLE_COREX=ON` 与 CoreX SDK；
-    **代码已完成，尚未在设备上编译/验证**。
+  * `corex`：CoreX 设备后端，`backends/corex/**`（`corex_backend.*` 通用算子 + `corex_linear.cpp`
+    权重驻留 GEMM + `runner_qwen35*` / `runner_qwen4*` 常驻前向 + `corex_tp_comm.hpp` TP 通信，
+    整批 GEMM、设备 mRoPE、decode/prefill 注意力）；需 `-DCOFFIN_ENABLE_COREX=ON` 与 CoreX SDK；
+    依赖方向见 `backends/corex/README.md`。
   * 选择方式：CLI/server 的 `--backend cpu|hip|corex`，或环境变量 `COFFIN_BACKEND`（默认 `cpu`）。
     未编入的加速后端会返回清晰报错并列出可用后端。
 * **模型族**（`coffin/models/` 全部四族均已移植到 C++）：

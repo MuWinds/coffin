@@ -1,12 +1,12 @@
 // Coffin.cpp -- HIP kernel launcher declarations (host-callable).
 //
 // Module: coffin/backends/hip。本头文件是纯 C++17 声明，不包含任何 HIP/系统 GPU
-// 头；backend_hip.cpp 在 COFFIN_HAVE_HIP 打开时包含它。
+// 头；backends/hip/backend_hip.cpp 在 COFFIN_HAVE_HIP 打开时包含它。
 //
 // 约束：
 //   * 所有指针参数均为 device 指针；host 侧的临时分配 / 拷入拷出由 backend_hip.cpp
 //     的 RAII 缓冲封装负责，launcher 只负责选择网格并启动内核。
-//   * 数值口径与 src/backend_cpu.cpp 逐行对齐：fp32 累加、逐行 int8 scale、
+//   * 数值口径与 backends/cpu/backend_cpu.cpp 逐行对齐：fp32 累加、逐行 int8 scale、
 //     kv_quant 就近偶数舍入、attn 门控在加权 V 之后逐元素乘 sigmoid。
 //   * 无第三方依赖；仅使用 HIP SDK 运行时。
 #pragma once

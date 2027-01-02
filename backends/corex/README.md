@@ -21,9 +21,20 @@ Python `coffin/backends/corex/` backend, ported kernel-by-kernel.
 
 ```
 .
-├── src/backend_corex.cpp                 # CorexBackend : Backend + factory
 ├── cmake/corex.cmake                      # option(COFFIN_ENABLE_COREX OFF)
-└── backends/corex/
+└── backends/corex/                        # host side (C++17, per-file split below)
+    ├── corex_common.hpp                   # shared include prelude (no declarations)
+    ├── corex_types.hpp                    # CxErrBuf / GrowBuf / CachedWeight / shape heuristics
+    ├── corex_cublas.hpp                   # libcublas dlopen wrapper + i8 layout heuristics
+    ├── corex_backend.hpp / .cpp           # CorexBackend: 16 generic Backend ops + weight residency
+    ├── corex_linear.cpp                   # cached-weight GEMM dispatch, fused gu-SiLU-prequant, GEMM prof
+    ├── runner_qwen35.hpp / .cpp           # CorexQwen35Runner: resident Qwen3.5 forward
+    ├── runner_qwen35_mtp.cpp              # Qwen3.5 device-side MTP draft head
+    ├── runner_qwen4.hpp / .cpp            # CorexQwen4Runner: resident Qwen4-35B-A3B forward
+    ├── runner_qwen4_vision.hpp            # CorexVisionEngine: f32 ViT tower
+    ├── corex_tp_comm.hpp                  # TP all-reduce bus, spin barrier, host weight sharding
+    ├── runner_qwen4_tp.hpp                # CorexQwen4TpRunner: TP2/TP4 multi-GPU driver
+    ├── corex_factory.cpp                  # create_corex_* factories + "not compiled in" stubs
     ├── include/coffin/corex/
     │   ├── corex_abi.h                    # extern "C" kernel entry declarations
     │   └── corex_runtime.h                # host RAII device/stream/buffer runtime
@@ -41,6 +52,21 @@ Python `coffin/backends/corex/` backend, ported kernel-by-kernel.
         ├── delta.cuh / delta.cu           # gated delta step + replay commit
         └── delta_prologue.cuh / delta_prologue.cu
 ```
+
+The host side is split along the dependency direction below; a file only
+includes what sits above it, so a kernel-ABI change touches `corex_backend.*`,
+a tuning change touches `corex_linear.cpp`, and a model change touches exactly
+one runner.
+
+```
+corex_common.hpp -> corex_types.hpp -> corex_cublas.hpp -> corex_backend.hpp
+  -> runner_qwen35.hpp / runner_qwen4_vision.hpp -> runner_qwen4.hpp
+  -> corex_tp_comm.hpp -> runner_qwen4_tp.hpp -> corex_factory.cpp
+```
+
+All host code lives in `coffin::corex_detail` (an internal namespace, not
+installed into `include/coffin/`) and is reached from outside only through
+`Backend` plus the `create_corex_*` factories in `backend_accel.hpp`.
 
 ## Build
 
@@ -71,11 +97,12 @@ cmake --build build
   cluster; if the default host compiler is g++, the per-source CUDA flags in
   `cmake/corex.cmake` must be wired to the CoreX clang explicitly.
 - On success the target defines `COFFIN_HAVE_COREX=1` and links the CoreX
-  runtime; `backend_corex.cpp` then compiles the real `CorexBackend`.
+  runtime; the host sources under `backends/corex/` then compile the real
+  `CorexBackend` and runners.
 
 ## Kernel ↔ Backend method mapping
 
-All arithmetic matches `src/backend_cpu.cpp` (guard conditions, gate order,
+All arithmetic matches `backends/cpu/backend_cpu.cpp` (guard conditions, gate order,
 rounding). The C++ engine holds fp32 activations; device kernels are
 instantiated on fp32.
 
@@ -157,7 +184,7 @@ instantiated on fp32.
   - `gemv.cuh` / `gemv.cu`：冷 L2（BI-V100 实测 L2 = 32 MB、纯只读 HBM = 501.7 GB/s）冠军 `gemv_tpr_bf16x_kernel`（`TPR=64/128` + 4B int8 权重 + 8B bf16 激活，`lm_head` 达 **507.7 GB/s**、`gate_up` **460.6 GB/s**、`qkvzb_a` **435.6 GB/s**、`qkv` **423.4 GB/s**、`down` **403.1 GB/s**）。
   - `delta.cuh` / `delta.cu`：零屏障、零共享内存 warp-shuffle `delta`：decode `delta_warp_kernel<4,8,32>`（`39.28 → 18.91 us/layer`，**2.08x**）；融合 `delta_rms_gated_bf16_kernel`（省全部 24 次 `rms_norm_gated`）；prefill `delta_warp_f4_kernel<16,2,8>` `float4` 寄存器常驻（`T=512: 361.0 → 28.9 ms` **12.5x**，`T=2048: 1443.2 → 119.6 ms` **12.1x**）。
   - `attn_slice.cuh` / `attn_slice.cu`：流式 `KEY_BLOCK` 在线 softmax + `int4` 16B K 加载；`attn_decode_short_bf16` 缓存 `rows[]` 直出 `bf16`（省 8 次 `f32_to_bf16`）；`attn_prefill_gqa4`（`T=2041: 923.9 → 507.0 ms`，**1.82x**）；`attn_decode_gqa4_split`（`ctx=2041 split=32: 3.279 → 1.333 ms`，**2.46x**）。
-  - `w8a8.cu` + `backend_corex.cpp` `CublasGemm`（`dlopen` `libcublas`）：零拷贝 TN W8A8 预填充（`CUDA_R_8I = 3`，`legacy` computeType = `10/0`，`K % 128 == 0` 保护，`N > 131072` 分块）；`CX_EPI_BLOCKS = 16*16`（`1.33x`）；`quant_act_i8` warp-shuffle；融合 `w8a8_gu_silu_quant_i8` 零 smem 寄存器版 `reg_t512_k18`（`37.90 → 15.47 ms`，**2.45x**，**398.8 GB/s**）。
+  - `w8a8.cu` + `corex_cublas.hpp` `CublasGemm`（`dlopen` `libcublas`）：零拷贝 TN W8A8 预填充（`CUDA_R_8I = 3`，`legacy` computeType = `10/0`，`K % 128 == 0` 保护，`N > 131072` 分块）；`CX_EPI_BLOCKS = 16*16`（`1.33x`）；`quant_act_i8` warp-shuffle；融合 `w8a8_gu_silu_quant_i8` 零 smem 寄存器版 `reg_t512_k18`（`37.90 → 15.47 ms`，**2.45x**，**398.8 GB/s**）。
   - `qwen35_ops.cu` + `CorexQwen35Runner`：全显存驻留单流前向（每步仅 1 次同步）、融合 `full_attn_prep_decode`（7 合 1）、融合 `full_attn_prep_prefill_f16_pad`（7 合 1，直写 8-对齐 `q/k/v` fp16 与 paged int8 池，`11.09 → 3.15 ms`，**3.52x**）、`libcublas` FP16 StridedBatched prefill 注意力（支持 `start_pos == 0` 与 `start_pos > 0` 分块预填充，`T_pad`/`K_pad` 8-对齐避开 BI-V100 奇数回退：`T=2041: 507.0 → 46.8 → 22.8 ms` **22.2x**，`T=4000` 第 2 块 `23,594 → 93.5 → 53.9 ms` **437x**；跳过 `split_qkvzba_f32` 直读跨步 `fused_d`）、**融合 `C=64` Block-Schur Tensor Core WY GDN**（直读 `conv_out` 16 Q/K 头、去掉 `Kb`/`KGh`、`KK`/`A` 原地复用，`delta_pro + delta` `T=2041: 128.68 → 93.99 ms` **1.37x**，`T=4000: 248.3 → 181.9 ms` **1.37x**，强衰减 `g~-1.06/tok` 下 `max_o=2.33e-05`）、**预填充融合 Norm+int8 量化**（`rms_norm_quant_i8`、`add_rms_norm_quant_i8`、`rms_norm_gated_oh_f16_quant_i8` 寄存器缓存版，`quant` 总耗时 `9.75 → 1.10 ms`）、双缓冲零竞态 `conv_delta_prologue_decode`（2 合 1）、`silu_mul_to_bf16` 与 `add_rms_norm_to_bf16`。
   - `cmake/corex.cmake`：显式用 `${COREX_ROOT}/bin/clang++` 编译 `.cu` 到 `.o` 并链接 `libcudart` + `libdl`，兼容默认主机编译器为 `g++` 的集群节点。
   - **ATG 算术张量几何优化（`cx4b36`–`cx4b44` 实测通过）**：

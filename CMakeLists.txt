@@ -25,10 +25,14 @@ find_package(Threads REQUIRED)
 # image-model pipelines. Missing OpenMP is non-fatal; the build keeps threads only.
 find_package(OpenMP)
 
+# Engine core lives in src/, accelerator backends live in backends/<name>/.
+# Every backend TU is internally guarded (COFFIN_HAVE_<NAME>) so the default
+# CPU-only build compiles the factory stubs and nothing else from them.
 file(GLOB COFFIN_LIB_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/models/*.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/*/*.cpp")
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/models/*/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/backends/*/*.cpp")
 file(GLOB COFFIN_LIB_HEADERS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/include/coffin/*.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/coffin/models/*/*.hpp")
@@ -65,8 +69,8 @@ endif()
 # Optional accelerator backends. Each cmake/<name>.cmake snippet owns its own
 # option (COFFIN_ENABLE_<NAME>, default OFF) and adds the kernel sources /
 # compile definitions to the `coffin` target. The host-side factory
-# (src/backend_<name>.cpp) always compiles and returns a clear error when the
-# SDK was not enabled.
+# (backends/<name>/) always compiles and returns a clear error when the SDK was
+# not enabled.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/hip.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/hip.cmake")
 endif()

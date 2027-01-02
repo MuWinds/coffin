@@ -384,7 +384,7 @@ class MossImageDeviceRunner {
 std::unique_ptr<MossImageDeviceRunner> create_corex_mossimage_runner(
     const std::string& model_dir, std::string* err);
 
-// ---- Q4 CoreX runner 默认量化策略（host 可测；与 backend_corex.cpp 初始化保持一致）----
+// ---- Q4 CoreX runner 默认量化策略（host 可测；与 backends/corex/corex_backend.cpp 初始化保持一致）----
 // 默认高精度稠密路径：稠密层保持 INT8 per-row、lm_head 保 INT8、router 保 F32；
 // W4 只作用于路由专家（experts_w4.bin）。下列 env 显式 =1 才开对应低精度路径。
 struct Q4CorexDefaultFlags {

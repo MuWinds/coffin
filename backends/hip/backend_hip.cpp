@@ -8,7 +8,7 @@
 //   * COFFIN_HAVE_HIP 关闭时，本 TU 不包含任何 HIP 头，工厂返回 nullptr 并给出
 //     可操作的诊断；默认 g++ 构建不依赖 HIP SDK。
 //   * C++17、零第三方依赖；异常安全：RAII 缓冲在抛出时释放 device 内存。
-//   * 数值口径与 src/backend_cpu.cpp 对齐。
+//   * 数值口径与 backends/cpu/backend_cpu.cpp 对齐。
 
 #include "coffin/backend_accel.hpp"
 #include "coffin/ops.hpp"

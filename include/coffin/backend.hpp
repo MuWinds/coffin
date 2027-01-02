@@ -156,7 +156,7 @@ inline void Backend::attn_prefill(const float* q, const float* gate,
 Backend& backend();
 void set_backend(Backend* b);
 
-// Built-in single-threaded reference CPU backend (implemented in backend_cpu.cpp).
+// Built-in single-threaded reference CPU backend (implemented in backends/cpu/backend_cpu.cpp).
 class CpuBackend : public Backend {
  public:
   const char* name() const override { return "cpu"; }

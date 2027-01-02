@@ -1,12 +1,12 @@
 // Coffin.cpp -- HIP kernels for the coffin backend.
 //
 // Module: coffin/backends/hip。由 hipcc（或带 HIP 语言支持的 CMake）编译；
-// 数值口径与 src/backend_cpu.cpp 对齐。正确性优先：小 M/N 下每线程做归约，
+// 数值口径与 backends/cpu/backend_cpu.cpp 对齐。正确性优先：小 M/N 下每线程做归约，
 // 后续再按 shape 切分块/共享内存。
 //
 // Constraints:
 //   * 只依赖 HIP SDK 运行时，无第三方库。
-//   * 启动器只接受 device 指针；host 拷贝见 src/backend_hip.cpp。
+//   * 启动器只接受 device 指针；host 拷贝见 backends/hip/backend_hip.cpp。
 //   * 本文件在未安装 HIP SDK 的机器上不参与默认 g++ 构建。
 
 #include <hip/hip_runtime.h>

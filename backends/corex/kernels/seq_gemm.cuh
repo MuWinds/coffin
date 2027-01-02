@@ -1,7 +1,7 @@
 // @file seq_gemm.cuh
 // @brief 批量 GEMM 回退核：每 warp 覆盖 (BM=8, BN=4) 分块，4 字节合并读 + warp shuffle。
 //
-// 大 M 且 K 满足 libcublas 32 对齐时由 backend_corex.cpp 直接走 libcublas TN (W8A8
+// 大 M 且 K 满足 libcublas 32 对齐时由 corex_cublas.hpp 直接走 libcublas TN (W8A8
 // 39.5 TOPS / f32 12.6 TF)；本核用于小 M (<=8 委托 gemv_nk_i8_fast_kernel) 或非对齐
 // 形状回退，相比旧版「每输出标量一个 128 线程块」减少百倍块数与 8x 权重带宽。
 

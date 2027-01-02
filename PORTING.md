@@ -46,7 +46,7 @@ g++ -std=c++17 -Iinclude -Itests -fsyntax-only src/<file>.cpp
 ```powershell
 g++ -std=c++17 -O2 -Iinclude -Itests tests/test_main.cpp tests/test_ops.cpp `
     src/json.cpp src/dtype.cpp src/tensor.cpp src/quant.cpp `
-    src/backend_cpu.cpp src/ops.cpp -o $env:TEMP/test_ops.exe
+    backends/cpu/backend_cpu.cpp src/ops.cpp -o $env:TEMP/test_ops.exe
 & $env:TEMP/test_ops.exe
 ```
 
@@ -63,7 +63,7 @@ g++ -std=c++17 -O2 -Iinclude -Itests tests/test_main.cpp tests/test_ops.cpp `
 
 | Python | C++ | 说明 |
 |---|---|---|
-| `coffin/ops/{dtypes,gemv,norm,rope,mrope,embed,delta,conv,attn}.py` + `backends/reference/__init__.py` | `backend.hpp`, `backend_cpu.cpp`, `ops.hpp`, `ops.cpp` | 算子与 CPU 参考后端 |
+| `coffin/ops/{dtypes,gemv,norm,rope,mrope,embed,delta,conv,attn}.py` + `backends/reference/__init__.py` | `backend.hpp`, `backends/cpu/backend_cpu.cpp`, `ops.hpp`, `ops.cpp` | 算子与 CPU 参考后端 |
 | `coffin/int8_weights.py`, `tools/quant_disk.py`, `quantized_load.py`, `models/qwen35/weights.py` | `quant.hpp/cpp`, `safetensors.hpp/cpp`, `weights.hpp`, `weights.cpp`, `tools/coffin-quantize.cpp` | int8-nk 权重、safetensors、加载/量化 |
 | `coffin/cache/paged_cache.py`, `cache/radix_cache.py`, `engine/block_manager.py` | `kv_cache.hpp/cpp`, `radix_cache.hpp/cpp`, `block_manager.hpp/cpp` | 分页 KV 池、基数前缀树、块引用计数 |
 | `coffin/engine/{config,sequence,scheduler,llm_engine,model_runner,prefix_engine}.py` | `engine.hpp`, `engine.cpp` | 调度、采样、预填充/解码循环、前缀复用 |
@@ -71,7 +71,7 @@ g++ -std=c++17 -O2 -Iinclude -Itests tests/test_main.cpp tests/test_ops.cpp `
 | `coffin/models/qwen4exp/*` | `include/coffin/models/qwen4exp/{qwen4exp,qwen4exp_vision}.hpp`, `src/models/qwen4exp/*.cpp` | Qwen4-Exp 模型族 |
 | `coffin/models/qwenimage/*` | `include/coffin/models/qwenimage/*.hpp`, `src/models/qwenimage/*.cpp`, `tools/coffin-qwenimage.cpp` | Qwen-Image-2.1 扩散管线（调度器/文本塔/DiT/VAE/Pipeline/图像 IO） |
 | `coffin/models/mossimage/*` | `include/coffin/models/mossimage/mossimage*.hpp`, `src/models/mossimage/*.cpp`, `tools/coffin-mossimage.cpp` | MOSS-Image 扩散管线（Scheduler/TextTower/DiT/VAE/Pipeline/图像 IO） |
-| `coffin/backends/{corex,hip}/*` | `backend.hpp`, `backend_cpu.cpp`, `backend_hip.cpp` + `backends/hip/**`, `backend_corex.cpp` + `backends/corex/**`, `backend_registry.hpp/cpp` | CPU / HIP / CoreX 三后端与运行时选择 |
+| `coffin/backends/{corex,hip}/*` | `backend.hpp`, `backends/cpu/backend_cpu.cpp`, `backends/hip/backend_hip.cpp` + `backends/hip/**`, `backends/corex/**`（host 侧按层拆分，见 `backends/corex/README.md`）, `backend_registry.hpp/cpp` | CPU / HIP / CoreX 三后端与运行时选择 |
 | `tokenizer`（HF `tokenizer.json`）+ `utils/chat_protocol.py` | `tokenizer.hpp/cpp`, `protocol.hpp/cpp` | 字节级 BPE、ChatML 模板、think/tool 解析、OpenAI JSON |
 | `coffin/entrypoints/{cli,openai}/*`, `serving/*` | `server.hpp/cpp`, `tools/coffin-cli.cpp`, `tools/coffin-server.cpp` | OpenAI 兼容 HTTP/SSE 服务、CLI |
 
@@ -134,7 +134,7 @@ HIP/CoreX 的 GPU 路径与真实大权重推理属于未验证区域，已在�
 
 ## 任务分工（文件 ownership）
 
-* **A 算子/CPU 后端**：`src/backend_cpu.cpp`, `src/ops.cpp`, `tests/test_ops.cpp`, `tests/golden/ops_*.json`
+* **A 算子/CPU 后端**：`backends/cpu/backend_cpu.cpp`, `src/ops.cpp`, `tests/test_ops.cpp`, `tests/golden/ops_*.json`
 * **B 权重/量化**：`src/safetensors.cpp`, `src/weights.cpp`, `tools/coffin-quantize.cpp`, `tests/test_quant.cpp`, `tests/test_weights.cpp`
 * **C 缓存**：`src/kv_cache.cpp`, `src/radix_cache.cpp`, `src/block_manager.cpp`, `tests/test_cache.cpp`, `tests/test_radix.cpp`
 * **D 引擎**：`src/engine.cpp`, `tests/test_engine.cpp`
